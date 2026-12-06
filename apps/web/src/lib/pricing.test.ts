@@ -22,8 +22,8 @@ describe("plans (PRD 20.2)", () => {
     expect(PLANS.filter((p) => p.recommended).map((p) => p.id)).toEqual(["pro"]);
   });
 
-  it("keeps the Founding Pass offer from PRD 20.3", () => {
-    expect(FOUNDING_PASS).toEqual({ priceUsd: 79, seatLimit: 500, termMonths: 12 });
+  it("keeps the Founding Pass offer: $79 for 12 months, first 100 members (seat decision 2026-12-01)", () => {
+    expect(FOUNDING_PASS).toEqual({ priceUsd: 79, seatLimit: 100, termMonths: 12 });
     expect(CREDIT_PACKS.map((pack) => [pack.credits, pack.priceUsd])).toEqual([
       [500, 5],
       [2000, 15],

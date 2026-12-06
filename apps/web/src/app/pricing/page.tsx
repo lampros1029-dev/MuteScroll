@@ -207,7 +207,7 @@ const PRICING_FAQ: ReadonlyArray<{ readonly question: string; readonly answer: s
   {
     question: "Do you offer a discount?",
     answer:
-      "Annual billing costs less than paying monthly. The Founding Pass is $79 for 12 months of Pro, for the first 500 members, and that price stays while the subscription stays.",
+      `Annual billing costs less than paying monthly. The Founding Pass is $${FOUNDING_PASS.priceUsd} for ${FOUNDING_PASS.termMonths} months of Pro, for the first ${FOUNDING_PASS.seatLimit} members, and that price stays while the subscription stays.`,
   },
   {
     question: "What if a transcription fails?",

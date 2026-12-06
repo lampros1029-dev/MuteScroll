@@ -115,7 +115,7 @@ export const PLANS: readonly Plan[] = [
 
 export const FOUNDING_PASS = {
   priceUsd: 79,
-  seatLimit: 500,
+  seatLimit: 100,
   termMonths: 12,
 } as const;
 
