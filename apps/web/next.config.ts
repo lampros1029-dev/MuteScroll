@@ -15,6 +15,21 @@ import {
  */
 const apiBase = (process.env.API_BASE_URL ?? "http://localhost:8080").replace(/\/+$/, "");
 
+/**
+ * Short links for social profiles: mutescroll.xyz/ig and the rest send a visitor to /try with the
+ * UTM tags the profiles used to carry in full, so analytics still see where the visit came from.
+ * Temporary (307) redirects, so a target can change without browsers holding on to the old one.
+ */
+export const BIO_LINKS: ReadonlyArray<{ readonly path: string; readonly utmSource: string }> = [
+  { path: "/ig", utmSource: "instagram" },
+  { path: "/th", utmSource: "threads" },
+  { path: "/bs", utmSource: "bluesky" },
+  { path: "/fb", utmSource: "facebook" },
+  { path: "/yt", utmSource: "youtube" },
+  { path: "/li", utmSource: "linkedin" },
+  { path: "/tt", utmSource: "tiktok" },
+];
+
 const paddleHosts = "https://cdn.paddle.com https://*.paddle.com";
 const paddleCheckoutHosts = `${paddleHosts} https://buy.paddle.com https://sandbox-buy.paddle.com`;
 /** script.js is served here. With no data-host-url, that file posts to gateway.umami.is/api/send. */
@@ -64,6 +79,13 @@ export default function nextConfig(phase: string): NextConfig {
     poweredByHeader: false,
     experimental: {
       agentUpgrade: "security",
+    },
+    async redirects() {
+      return BIO_LINKS.map(({ path, utmSource }) => ({
+        source: path,
+        destination: `/try?utm_source=${utmSource}&utm_medium=bio&utm_campaign=bio`,
+        permanent: false,
+      }));
     },
     async rewrites() {
       return {
