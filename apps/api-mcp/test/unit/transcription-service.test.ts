@@ -57,7 +57,7 @@ async function accountCaller(fixture: Fixture): Promise<AccountCaller> {
     plan: "free",
     createdAt: OCT_15_2026,
   });
-  return { kind: "account", userId: user.id, plan: user.plan };
+  return { kind: "account", userId: user.id, plan: user.plan, operator: user.isOperator };
 }
 
 /** Waits until the runner has finished every run, including the credit settlement. */
@@ -309,9 +309,9 @@ describe("TranscriptionService upload continuation", () => {
 describe("dedupeKeyFor", () => {
   it("scopes account keys per user and keeps anonymous requests in one shared scope", () => {
     expect(dedupeKeyFor(ANON("1.2.3.4"), URL_A, "auto")).toBe(dedupeKeyFor(ANON("9.9.9.9"), URL_A, "auto"));
-    expect(dedupeKeyFor({ kind: "account", userId: "usr_1", plan: "free" }, URL_A, "auto")).not.toBe(
-      dedupeKeyFor({ kind: "account", userId: "usr_2", plan: "free" }, URL_A, "auto"),
+    expect(dedupeKeyFor({ kind: "account", userId: "usr_1", plan: "free", operator: false }, URL_A, "auto")).not.toBe(
+      dedupeKeyFor({ kind: "account", userId: "usr_2", plan: "free", operator: false }, URL_A, "auto"),
     );
-    expect(dedupeKeyFor({ kind: "account", userId: "usr_1", plan: "free" }, URL_A, "auto")).not.toBe(dedupeKeyFor(ANON("x"), URL_A, "auto"));
+    expect(dedupeKeyFor({ kind: "account", userId: "usr_1", plan: "free", operator: false }, URL_A, "auto")).not.toBe(dedupeKeyFor(ANON("x"), URL_A, "auto"));
   });
 });

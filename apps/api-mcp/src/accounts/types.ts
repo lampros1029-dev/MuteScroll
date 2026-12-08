@@ -20,10 +20,19 @@ export interface UserRecord {
   /** When the address was confirmed. Null until the verification link is used. */
   readonly emailVerifiedAt: number | null;
   readonly createdAt: number;
+  /**
+   * The operator's own account: no credit limit and the server's longest video. Independent of `plan`.
+   * Read-only for the application: no store method, route, sign-in path or webhook writes it. It is set
+   * by hand in the database.
+   */
+  readonly isOperator: boolean;
 }
 
-/** `emailVerifiedAt` defaults to null. Bonus credits and extra seats default to 0. */
-export type NewUser = Omit<UserRecord, "emailVerifiedAt" | "bonusCredits" | "extraSeats" | "billingInterval"> & {
+/**
+ * `emailVerifiedAt` defaults to null. Bonus credits and extra seats default to 0.
+ * `isOperator` cannot be given: every new account is created without it.
+ */
+export type NewUser = Omit<UserRecord, "emailVerifiedAt" | "bonusCredits" | "extraSeats" | "billingInterval" | "isOperator"> & {
   readonly emailVerifiedAt?: number | null;
   readonly bonusCredits?: number;
   readonly extraSeats?: number;

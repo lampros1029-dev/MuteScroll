@@ -24,6 +24,7 @@ interface UserRow {
   readonly extra_seats: number | string;
   readonly email_verified_at: Date | null;
   readonly created_at: Date;
+  readonly is_operator: boolean;
 }
 
 interface SessionRow {
@@ -233,6 +234,8 @@ function toUser(row: UserRow): UserRecord {
     extraSeats: wholeNumber(row.extra_seats),
     emailVerifiedAt: row.email_verified_at === null ? null : row.email_verified_at.getTime(),
     createdAt: row.created_at.getTime(),
+    // Only the boolean true counts. Anything else, including a missing column, is not an operator.
+    isOperator: row.is_operator === true,
   };
 }
 

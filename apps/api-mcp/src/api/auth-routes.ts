@@ -141,14 +141,16 @@ export async function me(req: IncomingMessage, res: ServerResponse, ctx: AppCont
   const caller = callerOf(requester);
   if (caller.kind !== "account") throw new ApiError(401, "unauthorized", "Sign in to see this account.");
   const user = await rememberBillingInterval(ctx.stores.users, ctx.billingProvider, requester.user);
-  sendJson(res, 200, meView(user, await ctx.billing.accountSnapshot(caller.userId, caller.plan)));
+  sendJson(res, 200, meView(user, await ctx.billing.accountSnapshot(caller.userId, caller.plan, caller.operator)));
 }
 
 async function openAccountSession(ctx: AppContext, res: ServerResponse, user: UserRecord, status: number): Promise<void> {
   const token = await openSession({ store: ctx.stores.sessions, ttlMs: ctx.config.sessionTtlMs, now: ctx.now }, user.id);
   const cookies = sessionCookies(token, newCsrfToken(), cookieSettingsFor(ctx));
-  const caller: Caller = { kind: "account", userId: user.id, plan: user.plan };
-  sendJson(res, status, meView(user, await ctx.billing.accountSnapshot(caller.userId, caller.plan)), { "set-cookie": cookies });
+  const caller: Caller = { kind: "account", userId: user.id, plan: user.plan, operator: user.isOperator };
+  sendJson(res, status, meView(user, await ctx.billing.accountSnapshot(caller.userId, caller.plan, caller.operator)), {
+    "set-cookie": cookies,
+  });
 }
 
 function invalidCredentials(): ApiError {

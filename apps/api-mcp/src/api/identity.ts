@@ -71,7 +71,7 @@ export async function identify(req: IncomingMessage, res: ServerResponse, ctx: A
     const userId = presented === undefined ? undefined : await userIdForApiKey({ store: ctx.stores.apiKeys, now: ctx.now }, presented);
     const user = userId === undefined ? undefined : await ctx.stores.users.findById(userId);
     // A key whose owner is not on Team is refused exactly like an unknown key. The row stays.
-    if (user === undefined || user.plan !== "team") {
+    if (user === undefined || !mayUseApiKeys(user)) {
       throw new ApiError(401, "unauthorized", "The API key is not valid. Check the key or create a new one.");
     }
     return { kind: "account", clientKey, user, cookieAuth: false };
@@ -116,8 +116,13 @@ export function requireCsrf(req: IncomingMessage, requester: Requester): void {
 
 export function callerOf(requester: Requester): Caller {
   return requester.kind === "account"
-    ? { kind: "account", userId: requester.user.id, plan: requester.user.plan }
+    ? { kind: "account", userId: requester.user.id, plan: requester.user.plan, operator: requester.user.isOperator }
     : { kind: "anonymous", clientKey: requester.clientKey };
+}
+
+/** REST API keys are for the Team plan and for the operator's own account. */
+export function mayUseApiKeys(user: UserRecord): boolean {
+  return user.plan === "team" || user.isOperator;
 }
 
 export function cookieSettingsFor(ctx: AppContext): CookieSettings {

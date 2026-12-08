@@ -231,6 +231,33 @@ describe.skipIf(!POSTGRES_AVAILABLE)("Postgres stores against a real database", 
     }
   });
 
+  it("maps users.is_operator: false for every created account, true only after a direct update, and safe to re-apply", async () => {
+    const fixture = await openPostgresFixture(TTL, () => OCT_15);
+    try {
+      const users = fixture.stores.users;
+      const created = await users.create({ id: "usr_op", email: "op@example.test", passwordHash: "x", plan: "free", createdAt: OCT_15 });
+      expect(created.isOperator).toBe(false);
+      // A caller that smuggles the field past the type still gets an ordinary account: the INSERT does not name the column.
+      const smuggled = { id: "usr_smuggle", email: "smuggle@example.test", passwordHash: "x", plan: "free" as const, createdAt: OCT_15, isOperator: true };
+      expect((await users.create(smuggled)).isOperator).toBe(false);
+
+      await fixture.pool.query("UPDATE users SET is_operator = true WHERE id = $1", ["usr_op"]);
+      await users.setPlan("usr_op", "team");
+      await users.addBonusCredits("usr_op", 5);
+      expect(await users.findById("usr_op")).toMatchObject({ isOperator: true, plan: "team", bonusCredits: 5 });
+      expect((await users.findByEmail("op@example.test"))?.isOperator).toBe(true);
+      expect((await users.findById("usr_smuggle"))?.isOperator).toBe(false);
+
+      const file = (await loadMigrations()).find((migration) => migration.name === "013_operator_flag.sql");
+      if (file === undefined) throw new Error("migration missing");
+      await fixture.pool.query(file.sql);
+      expect((await users.findById("usr_op"))?.isOperator).toBe(true);
+      await expect(fixture.pool.query("UPDATE users SET is_operator = NULL WHERE id = $1", ["usr_op"])).rejects.toThrow(/not-null/);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   it("round-trips sessions and removes expired ones", async () => {
     const fixture = await openPostgresFixture(TTL, () => OCT_15);
     try {

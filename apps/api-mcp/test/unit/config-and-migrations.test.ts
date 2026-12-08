@@ -104,6 +104,7 @@ describe("migration files", () => {
       "010_attribution.sql",
       "011_job_client.sql",
       "012_job_outcomes.sql",
+      "013_operator_flag.sql",
     ]);
     const [first] = migrations;
     const onDisk = await readFile(join(MIGRATIONS_DIR, "001_init.sql"), "utf8");
@@ -126,6 +127,18 @@ describe("migration files", () => {
     const jobOutcomes = migrations.find((migration) => migration.name === "012_job_outcomes.sql");
     expect(jobOutcomes?.sql).toContain("CREATE TABLE IF NOT EXISTS job_outcome_counts");
     expect(jobOutcomes?.sql).not.toMatch(/\b(ALTER|DROP|DELETE|TRUNCATE)\b/);
+  });
+
+  it("adds the operator flag additively: off by default, and nothing is dropped or rewritten", async () => {
+    const migrations = await loadMigrations();
+    const operator = migrations.find((migration) => migration.name === "013_operator_flag.sql");
+    const statements = (operator?.sql ?? "")
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("--"))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    expect(statements).toBe("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_operator BOOLEAN NOT NULL DEFAULT FALSE;");
   });
 
   describe("with a scratch directory", () => {

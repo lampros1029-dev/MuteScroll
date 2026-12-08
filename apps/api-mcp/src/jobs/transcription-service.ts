@@ -200,7 +200,7 @@ export class TranscriptionService {
   }
 
   private maxSecondsFor(caller: Caller): number {
-    if (caller.kind === "anonymous") return this.deps.mediaMaxSeconds;
+    if (caller.kind === "anonymous" || caller.operator) return this.deps.mediaMaxSeconds;
     return Math.min(this.deps.mediaMaxSeconds, planDefinition(caller.plan).maxVideoSeconds);
   }
 
@@ -208,7 +208,7 @@ export class TranscriptionService {
   private async payerFor(job: Job, clientKey: string): Promise<Caller | undefined> {
     if (job.ownerUserId === null) return { kind: "anonymous", clientKey };
     const owner = await this.deps.users.findById(job.ownerUserId);
-    return owner === undefined ? undefined : { kind: "account", userId: owner.id, plan: owner.plan };
+    return owner === undefined ? undefined : { kind: "account", userId: owner.id, plan: owner.plan, operator: owner.isOperator };
   }
 }
 

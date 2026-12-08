@@ -24,10 +24,23 @@ export class MemoryUserStore implements UserStore {
       bonusCredits: input.bonusCredits ?? 0,
       extraSeats: input.extraSeats ?? 0,
       billingInterval: input.billingInterval ?? null,
+      // Set after the spread, so an input object that carries the field at runtime cannot turn it on.
+      isOperator: false,
     };
     this.byId.set(user.id, user);
     this.idByEmail.set(user.email, user.id);
     return { ...user };
+  }
+
+  /**
+   * Stands in for the manual `UPDATE users SET is_operator = ...` on the Postgres store. It is not part
+   * of `UserStore`, so application code, which only sees that interface, cannot call it.
+   */
+  markOperator(id: string, isOperator: boolean): boolean {
+    const user = this.byId.get(id);
+    if (user === undefined) return false;
+    this.byId.set(id, { ...user, isOperator });
+    return true;
   }
 
   async findByEmail(email: string): Promise<UserRecord | undefined> {

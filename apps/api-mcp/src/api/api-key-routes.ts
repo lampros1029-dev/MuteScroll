@@ -4,7 +4,7 @@ import { issueApiKey } from "../accounts/api-keys.js";
 import type { AppContext } from "../context.js";
 import { sendJson } from "../http/respond.js";
 import { ApiError } from "./errors.js";
-import { identify, requireAccount, requireCsrf, type AccountRequester } from "./identity.js";
+import { identify, mayUseApiKeys, requireAccount, requireCsrf, type AccountRequester } from "./identity.js";
 import { sendNoContent } from "./send.js";
 import { apiKeyView } from "./views.js";
 
@@ -21,7 +21,7 @@ export async function listApiKeys(req: IncomingMessage, res: ServerResponse, ctx
  */
 export async function createApiKey(req: IncomingMessage, res: ServerResponse, ctx: AppContext): Promise<void> {
   const account = await sessionAccount(req, res, ctx);
-  if (account.user.plan !== "team") {
+  if (!mayUseApiKeys(account.user)) {
     throw new ApiError(403, "plan_required", "API keys are available on the Team plan.");
   }
   const issued = await issueApiKey({ store: ctx.stores.apiKeys, now: ctx.now }, account.user.id);

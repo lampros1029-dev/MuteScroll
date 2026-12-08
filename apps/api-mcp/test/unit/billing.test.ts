@@ -9,7 +9,7 @@ import { CreditQuota } from "../../src/quota/credit-quota.js";
 
 const OCT_15 = Date.UTC(2026, 9, 15, 12);
 const DAY = 86_400_000;
-const ACCOUNT: Caller = { kind: "account", userId: "usr_1", plan: "free" };
+const ACCOUNT: Caller = { kind: "account", userId: "usr_1", plan: "free", operator: false };
 
 describe("plans (PRD 20.2)", () => {
   it("maps each plan to its monthly credits and longest video", () => {

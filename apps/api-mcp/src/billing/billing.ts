@@ -12,6 +12,15 @@ import { planDefinition, type PlanId } from "./plans.js";
  */
 export const RUN_HOLD_CREDITS = 1;
 
+/**
+ * The monthly allowance reported for an operator account. Operator runs are never refused, so this is
+ * only a finite number for the credits bar and for `quota.remaining_this_period`.
+ */
+export const OPERATOR_ALLOWANCE_CREDITS = 1_000_000;
+
+/** The ledger refuses a hold only when usage would pass the allowance. Usage can never pass this. */
+const NO_LIMIT = Number.MAX_SAFE_INTEGER;
+
 export interface Hold {
   /** Ends the hold: releases it and charges `creditsCharged` (0 for a failed or unused run). Idempotent. */
   readonly settle: (creditsCharged: number) => Promise<void>;
@@ -55,18 +64,21 @@ export class Billing {
 
   async hold(caller: Caller, jobId: string): Promise<HoldOutcome> {
     if (caller.kind === "anonymous") return this.holdAnonymous(caller.clientKey);
-    return this.holdAccount(caller.userId, caller.plan, jobId);
+    return this.holdAccount(caller.userId, caller.plan, jobId, caller.operator);
   }
 
   async remaining(caller: Caller): Promise<number> {
     if (caller.kind === "anonymous") return this.deps.quota.remaining(caller.clientKey);
-    return (await this.accountSnapshot(caller.userId, caller.plan)).remaining;
+    return (await this.accountSnapshot(caller.userId, caller.plan, caller.operator)).remaining;
   }
 
-  /** Monthly allowance, period usage, and pack credits for a signed-in account. */
-  async accountSnapshot(userId: string, plan: PlanId): Promise<AccountCreditSnapshot> {
+  /**
+   * Monthly allowance, period usage, and pack credits for a signed-in account. An operator account
+   * reports `OPERATOR_ALLOWANCE_CREDITS` in place of the plan's allowance; its usage is the real figure.
+   */
+  async accountSnapshot(userId: string, plan: PlanId, operator = false): Promise<AccountCreditSnapshot> {
     const used = await this.deps.ledger.used(userId, periodKey(this.deps.now()));
-    const allowance = planDefinition(plan).monthlyCredits;
+    const allowance = operator ? OPERATOR_ALLOWANCE_CREDITS : planDefinition(plan).monthlyCredits;
     const bonus = Math.max(0, await this.bonus.get(userId));
     return {
       remaining: Math.max(0, allowance - used) + bonus,
@@ -88,10 +100,11 @@ export class Billing {
     return { ok: true, hold };
   }
 
-  private async holdAccount(userId: string, plan: PlanId, jobId: string): Promise<HoldOutcome> {
+  private async holdAccount(userId: string, plan: PlanId, jobId: string, operator: boolean): Promise<HoldOutcome> {
     const now = this.deps.now();
     const period = periodKey(now);
     const runKey = randomUUID();
+    if (operator) return this.holdOperator(userId, jobId, runKey, period, now);
     const monthly = planDefinition(plan).monthlyCredits;
     const bonus = Math.max(0, await this.bonus.get(userId));
     const budget = monthly + bonus;
@@ -123,6 +136,28 @@ export class Billing {
         const monthlyRoom = Math.max(0, monthly - committedBefore);
         const fromBonus = Math.max(0, charged - monthlyRoom);
         if (fromBonus > 0) await this.bonus.consume(userId, fromBonus);
+      },
+    };
+    return { ok: true, hold };
+  }
+
+  /**
+   * An operator run is written to the ledger like any other, so its usage stays visible, but it is held
+   * against no limit: it is never refused, the charge is not capped, and pack credits are not spent.
+   */
+  private async holdOperator(userId: string, jobId: string, runKey: string, period: string, now: number): Promise<HoldOutcome> {
+    await this.deps.ledger.reserve({ userId, jobId, runKey, period, credits: RUN_HOLD_CREDITS, allowance: NO_LIMIT, now });
+    const hold: Hold = {
+      settle: async (creditsCharged) => {
+        await this.deps.ledger.settle({
+          userId,
+          jobId,
+          runKey,
+          period,
+          reserved: RUN_HOLD_CREDITS,
+          charged: Math.max(0, creditsCharged),
+          now: this.deps.now(),
+        });
       },
     };
     return { ok: true, hold };
