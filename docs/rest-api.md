@@ -18,10 +18,10 @@ Messages are copy from `apps/api-mcp/src/mcp/messages.ts` (PRD 13). Responses ne
 | 400 | `invalid_request`, `invalid_url`, `unsupported_url`, `unsafe_url`, `invalid_language`, `blocked` | Bad body, field, query or link. No work is started. |
 | 401 | `unauthorized`, `invalid_credentials` | A presented API key is unknown or malformed, or the endpoint needs an account. Wrong email or password gives the same answer for unknown addresses. |
 | 402 | `quota_exceeded` | Account has too few credits left this period. |
-| 403 | `forbidden`, `csrf_failed`, `plan_required`, `insufficient_scope` | API keys cannot manage API keys. A cookie-authenticated write lacks a matching `x-csrf-token`. Creating an API key requires the Team plan. An OAuth token lacks the scope that call needs. |
+| 403 | `forbidden`, `csrf_failed`, `plan_required`, `insufficient_scope` | API keys cannot manage API keys. A cookie-authenticated write lacks a matching `x-csrf-token`. Creating an API key requires the Team plan. An OAuth token lacks the scope that call needs. `email_not_verified` (403): a team invite was opened by an account whose address is not confirmed. |
 | 404 | `not_found` | Unknown id, or a job the caller may not see. Never 403. |
 | 405 | `method_not_allowed` | `Allow` header lists the methods. |
-| 409 | `email_taken`, `not_ready`, `job_failed` | Address already registered. Export or delete while a job runs. Export of a failed job. |
+| 409 | `email_taken`, `not_ready`, `job_failed`, `already_in_team`, `seats_full` | Address already registered. Export or delete while a job runs. Export of a failed job. The person is already in a team, or holds their own Team plan. The team has no free seat. |
 | 413 | `too_large`, `too_long` | Body or upload over its limit. Video longer than the plan allows. |
 | 415 | `unsupported_media_type`, `unsupported_file_type` | Wrong request `Content-Type`. Upload extension, MIME type or file bytes not supported. |
 | 422 | `no_speech`, `no_audio_track`, `media_error`, `live_stream`, `drm_protected` | The media cannot be transcribed. Nothing is charged. |
@@ -58,9 +58,53 @@ Messages are copy from `apps/api-mcp/src/mcp/messages.ts` (PRD 13). Responses ne
 
 Rules: email is trimmed and lower-cased, and must be a plausible address. Password is 10 to 128 characters. Passwords are stored as scrypt hashes with a per-user salt. Sign-ups are limited per IP (`AUTH_SIGNUPS_PER_IP_PER_HOUR`, default 5). Log-in attempts are limited per IP (`AUTH_LOGINS_PER_IP_PER_MINUTE`, default 10).
 
-`Me` body: `{ "email", "plan", "credits": { "remaining", "resets_at" }, "created_at" }`. `resets_at` is the next UTC month start.
+`Me` body: `{ "email", "plan", "credits": { "remaining", "resets_at" }, "team", "created_at" }`. `resets_at` is the next UTC month start. `plan` is always the account's own plan. `team` is the `Team` object below, or `null`. For a member whose membership is in effect, `credits` is the team's pool, not the member's own allowance.
 
 Keys have the form `msk_` plus 43 random base64url characters. Only a SHA-256 hash is stored.
+
+## Teams
+
+The Team plan holds three people: the owner and two members. Each extra seat the owner buys adds one. Members are other MuteScroll accounts that the owner invited by email.
+
+Every route here needs the signed-in website session (the cookie). An API key or an OAuth token gets 403 `forbidden`. Writes need the CSRF header. No route takes an owner id or a user id: the team is always the session account's own, and a membership is always the session account's own.
+
+| Method and path | Who | Response |
+|---|---|---|
+| `GET /v1/team` | any account | `{ "team": Team \| null }` |
+| `POST /v1/team/invites` `{ email }` | account on the Team plan | 201 `{ "invite": { id, email, expires_at } }`. Sends one mail with a link to `/team/join?token=...` on the website. The answer is the same whether or not the address has an account. 403 `plan_required` on any other plan. 400 for the owner's own address. 409 `already_in_team` when that address is already a member of this team. 409 `seats_full` when members plus pending invites fill every seat. 429 over the mail limit (`AUTH_MAIL_PER_IP_PER_HOUR`, counted per IP and per owner). 503 `email_not_configured` when no mailer is set up, and 502 `unavailable` when delivery fails: in both cases nothing is stored. A second invite to the same address replaces the first, and the first link stops working. |
+| `DELETE /v1/team/invites/:id` | the owner who sent it | 204. 404 for an id that is not one of this account's pending invites. |
+| `DELETE /v1/team/members/:id` | the team's owner | 204. 404 for an id that is not a member of this account's team. |
+| `POST /v1/team/accept` `{ token }` | the invited account | 200 `{ "team": Team }`. 400 `invalid_request` for a token that is malformed, unknown, used, revoked or older than 7 days, and when the inviting account is no longer on Team. 403 `forbidden` when the signed-in address is not the invited one. 403 `email_not_verified` when it is not confirmed. 409 `already_in_team` when the account is already in a team or holds its own Team plan. 409 `seats_full` when the team has no free seat. Only a successful join uses the token. |
+| `POST /v1/team/leave` | a member | 204. 404 when the account is not a member of a team. |
+
+`Team` object:
+
+```json
+{
+  "role": "owner",
+  "owned": {
+    "seats": { "total": 3, "used": 2 },
+    "members": [{ "id": "tm_...", "email": "a@example.com", "joined_at": "...", "status": "active" }],
+    "invites": [{ "id": "tinv_...", "email": "b@example.com", "expires_at": "..." }]
+  },
+  "member_of": null
+}
+```
+
+- `owned` is set for an account on the Team plan. `seats.used` counts the owner. `status` is `active` or `over_limit`.
+- `member_of` is `{ "owner_email", "joined_at", "active" }` for a member, and `role` is then `member`.
+- Other people appear by email and date only. `id` is the handle of the member or invite row, used to remove or revoke it. It is not a user id.
+
+Rules:
+
+- **Invite tokens** are 32 random bytes. Only the SHA-256 hash is stored. A token works once and for 7 days.
+- **One team per person.** An account is a member of at most one team, and an account on the Team plan cannot join another team.
+- **Pooled credits.** While a membership is in effect, the member's runs are held and charged against the owner's monthly Team allowance and then the owner's pack credits. The member gets the Team length limit and the Team export formats. The member's own plan and credits are not used and not changed. A run that started while the person was a member is charged to the team even if they are removed before it finishes.
+- **When a membership is in effect.** Only while the owner is on the Team plan and the member is inside the seat count. Members are counted in the order they joined. If the owner leaves Team, no membership is in effect. If a seat is cancelled, the members who joined last are `over_limit`. In both cases those people are on their own plan and credits at once, nothing is deleted, and the membership is in effect again when the plan or the seat returns. The owner sees who is `over_limit`, and cannot send invites until the team fits its seats.
+- **Removal and leaving** take effect on the next request.
+- **API keys** stay with the account that holds the Team plan. A member cannot create or use them.
+- **Billing** is the owner's. A member cannot see or change it. Anything a member buys is for the member's own account.
+- **Deleting an account** removes its membership, or, for an owner, the whole team and its pending invites. The members then use their own plans.
 
 ## Credits and plans
 
@@ -121,6 +165,7 @@ An identical request from the same account, or from anonymous callers, returns t
 - `204` deleted. Credits are not refunded.
 - `409 not_ready` while the job is still running.
 - `404` as above. Session + CSRF when cookie auth.
+- `403 forbidden` for a teammate's transcription. In a team, the person who created a transcription and the team's owner can delete it.
 
 ### `GET /v1/transcriptions/:job_id/export?format=txt|md|srt|vtt|json|docx`
 
@@ -173,7 +218,7 @@ The single-use upload links from a failed job (`upload_url`, the `/upload/:token
 
 ### `GET /v1/library?limit=&offset=`
 
-Account only. `limit` 1 to 100 (default 50), `offset` 0 or more. Newest first.
+Account only. `limit` 1 to 100 (default 50), `offset` 0 or more. Newest first. The list holds the account's own transcriptions and, while the account is in a team, every transcription made in that team.
 
 `{ "items": [{ "id", "title", "platform", "created_at", "status" }], "limit", "offset" }`
 
@@ -182,6 +227,7 @@ Succeeded jobs are kept for `ACCOUNT_JOB_TTL_DAYS` (default 7). Failed jobs foll
 ## Ownership
 
 - **Account jobs** belong to the account that created them. Only that account can read, export or delete them. Everyone else gets 404.
+- **Team jobs** are jobs created by the owner of a team, or by a member while the membership was in effect. Everyone currently in that team can list, read and export them. The creator and the team's owner can delete them. A person who leaves or is removed keeps the transcriptions they created, and those stay in the team's library. They can no longer see anyone else's. Transcriptions a person made before joining stay private to them. Transcriptions an owner made before this feature existed are not shared.
 - **Anonymous jobs** are capability-by-`job_id`: anyone holding the id can read, export or delete them. `job_id` is a random UUID.
 - The MCP `get_transcription` tool follows the same rule when the MCP request carries a Bearer key.
 
