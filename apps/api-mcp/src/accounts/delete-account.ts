@@ -13,6 +13,8 @@ export async function deleteAccountData(stores: Stores, userId: string): Promise
   await stores.billingLinks.removeForUser(userId);
   await stores.authTokens.removeForUser(userId);
   await stores.identities.removeForUser(userId);
+  // A deleted owner's team ends with the account; a deleted member frees their seat.
+  await stores.teams.removeForUser(userId);
   await stores.billingEvents.clearSchedule(userId);
   return stores.users.delete(userId);
 }

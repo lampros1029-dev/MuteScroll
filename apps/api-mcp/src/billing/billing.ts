@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import type { Caller } from "../caller.js";
+import { payerIdOf, type Caller } from "../caller.js";
 import type { CreditQuota } from "../quota/credit-quota.js";
 import type { CreditLedger } from "./credit-ledger.js";
 import { nextPeriodStart, periodKey } from "./period.js";
@@ -64,12 +64,13 @@ export class Billing {
 
   async hold(caller: Caller, jobId: string): Promise<HoldOutcome> {
     if (caller.kind === "anonymous") return this.holdAnonymous(caller.clientKey);
-    return this.holdAccount(caller.userId, caller.plan, jobId, caller.operator);
+    // A team member's run is held against the team owner, so the whole team draws on one pool.
+    return this.holdAccount(payerIdOf(caller), caller.plan, jobId, caller.operator);
   }
 
   async remaining(caller: Caller): Promise<number> {
     if (caller.kind === "anonymous") return this.deps.quota.remaining(caller.clientKey);
-    return (await this.accountSnapshot(caller.userId, caller.plan, caller.operator)).remaining;
+    return (await this.accountSnapshot(payerIdOf(caller), caller.plan, caller.operator)).remaining;
   }
 
   /**

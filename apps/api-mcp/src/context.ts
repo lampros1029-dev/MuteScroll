@@ -15,6 +15,7 @@ import { SlidingWindowLimiter } from "./quota/sliding-window.js";
 import { createGoogleAuthClient, type GoogleAuthClient } from "./accounts/google-oauth.js";
 import { createMailer, type Mailer } from "./mail/gmail.js";
 import { createStores, type Stores } from "./stores.js";
+import { accountCallerFor } from "./teams/access.js";
 import { UploadTokenStore } from "./upload/tokens.js";
 import { buildWorkerEnv, SubprocessMediaWorker } from "./worker/subprocess-worker.js";
 import type { MediaWorker } from "./worker/types.js";
@@ -100,6 +101,7 @@ export function createContext(config: Config, overrides: ContextOverrides = {}):
     now,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     mediaMaxSeconds: config.mediaMaxSeconds,
+    callerFor: (user) => accountCallerFor(stores, user),
   });
   return {
     config,
@@ -133,6 +135,7 @@ export async function runMaintenance(ctx: AppContext): Promise<void> {
   await ctx.stores.sessions.removeExpired(ctx.now());
   await ctx.stores.oauth.pruneExpired(ctx.now());
   await ctx.stores.mcpSessions.pruneExpired(ctx.now());
+  await ctx.stores.teams.pruneExpired(ctx.now());
   // A run that never settled (the process died mid-job) would hold its credit for the rest of the month.
   // Live runs settle well inside the active-job TTL, so holds older than that are released. A late
   // settle still charges correctly, because it shares the release row.

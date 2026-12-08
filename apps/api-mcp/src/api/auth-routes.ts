@@ -7,7 +7,7 @@ import { newCsrfToken } from "../accounts/secrets.js";
 import { closeSession, openSession } from "../accounts/sessions.js";
 import { EmailTakenError, type UserRecord } from "../accounts/types.js";
 import { rememberBillingInterval } from "../billing/remember-interval.js";
-import type { Caller } from "../caller.js";
+import { payerIdOf } from "../caller.js";
 import type { AppContext } from "../context.js";
 import { clientKeyFor } from "../http/client-key.js";
 import { clearedSessionCookies, sessionCookies } from "../http/cookies.js";
@@ -17,6 +17,8 @@ import { ApiError } from "./errors.js";
 import { rateLimited } from "./failures.js";
 import { callerOf, cookieSettingsFor, identify, requireAccount, requireCsrf } from "./identity.js";
 import { meView } from "./views.js";
+import { accountCaller, resolveTeamAccess } from "../teams/access.js";
+import { teamView } from "../teams/view.js";
 import { attributionFromCookieHeader } from "../attribution/cookie.js";
 import { parseAttributionData } from "../attribution/sanitize.js";
 import { recordSignupConversion, recordUserAttribution } from "../attribution/service.js";
@@ -141,16 +143,17 @@ export async function me(req: IncomingMessage, res: ServerResponse, ctx: AppCont
   const caller = callerOf(requester);
   if (caller.kind !== "account") throw new ApiError(401, "unauthorized", "Sign in to see this account.");
   const user = await rememberBillingInterval(ctx.stores.users, ctx.billingProvider, requester.user);
-  sendJson(res, 200, meView(user, await ctx.billing.accountSnapshot(caller.userId, caller.plan, caller.operator)));
+  const credits = await ctx.billing.accountSnapshot(payerIdOf(caller), caller.plan, caller.operator);
+  sendJson(res, 200, meView(user, credits, await teamView(ctx.stores, user, ctx.now())));
 }
 
 async function openAccountSession(ctx: AppContext, res: ServerResponse, user: UserRecord, status: number): Promise<void> {
   const token = await openSession({ store: ctx.stores.sessions, ttlMs: ctx.config.sessionTtlMs, now: ctx.now }, user.id);
   const cookies = sessionCookies(token, newCsrfToken(), cookieSettingsFor(ctx));
-  const caller: Caller = { kind: "account", userId: user.id, plan: user.plan, operator: user.isOperator };
-  sendJson(res, status, meView(user, await ctx.billing.accountSnapshot(caller.userId, caller.plan, caller.operator)), {
-    "set-cookie": cookies,
-  });
+  const caller = accountCaller(user, await resolveTeamAccess(ctx.stores, user));
+  if (caller.kind !== "account") throw new Error("an account caller was expected");
+  const credits = await ctx.billing.accountSnapshot(payerIdOf(caller), caller.plan, caller.operator);
+  sendJson(res, status, meView(user, credits, await teamView(ctx.stores, user, ctx.now())), { "set-cookie": cookies });
 }
 
 function invalidCredentials(): ApiError {

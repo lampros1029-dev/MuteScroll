@@ -36,8 +36,8 @@ export interface JobStore {
   requeueFailed(id: string): Promise<Job | undefined>;
   /** A live job for this dedupe key, if one exists. Failed jobs are never reused. */
   findReusable(key: string): Promise<Job | undefined>;
-  /** An account's jobs, newest first. */
-  listForUser(userId: string, page: PageRequest): Promise<JobSummary[]>;
+  /** The jobs an account created, plus every job of `teamOwnerId`'s team when given. Newest first. */
+  listForUser(userId: string, page: PageRequest, teamOwnerId?: string | null): Promise<JobSummary[]>;
   /** Deletes a succeeded or failed job. False when it is unknown or still queued or running. */
   removeFinished(id: string): Promise<boolean>;
   /** Deletes every job owned by the user, including ones that are still running. */

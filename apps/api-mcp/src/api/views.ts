@@ -2,6 +2,7 @@ import type { ApiKeyRecord, UserRecord } from "../accounts/types.js";
 import { includedSeats, type PlanDefinition } from "../billing/plans.js";
 import type { Transcription } from "../export/model.js";
 import type { JobSummary } from "../jobs/types.js";
+import type { TeamView } from "../teams/view.js";
 import type { WorkerTranscript } from "../worker/transcript-schema.js";
 
 export function isoTime(epochMs: number): string {
@@ -16,8 +17,11 @@ export interface CreditsView {
   readonly resetsAt: number;
 }
 
-/** GET /v1/me, also returned by sign-up and log-in. */
-export function meView(user: UserRecord, credits: CreditsView) {
+/**
+ * GET /v1/me, also returned by sign-up and log-in. `plan` is the account's own plan. For an active
+ * team member `credits` is the team's pool, and `team` says whose team it is.
+ */
+export function meView(user: UserRecord, credits: CreditsView, team: TeamView = null) {
   return {
     email: user.email,
     email_verified: user.emailVerifiedAt !== null,
@@ -31,6 +35,7 @@ export function meView(user: UserRecord, credits: CreditsView) {
       resets_at: isoTime(credits.resetsAt),
     },
     seats: { included: includedSeats(user.plan), extra: user.extraSeats },
+    team,
     created_at: isoTime(user.createdAt),
   };
 }

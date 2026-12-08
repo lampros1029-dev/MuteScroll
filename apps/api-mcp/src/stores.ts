@@ -17,6 +17,7 @@ import { MemoryOAuthStore } from "./oauth/memory-store.js";
 import type { UserAttributionStore, ConversionEventStore } from "./attribution/types.js";
 import { MemoryUserAttributionStore, MemoryConversionEventStore } from "./attribution/memory-attribution.js";
 import { MemoryMcpClientSessionStore, type McpClientSessionStore } from "./mcp/client-session.js";
+import { MemoryTeamStore, type TeamStore } from "./teams/team-store.js";
 
 /** Everything the server persists. Either all in memory, or all in Postgres (DATABASE_URL). */
 export interface Stores {
@@ -40,6 +41,8 @@ export interface Stores {
   readonly conversionEvents: ConversionEventStore;
   /** MCP initialize clientInfo, keyed by session id or bearer hash. */
   readonly mcpSessions: McpClientSessionStore;
+  /** Team members and pending invites. */
+  readonly teams: TeamStore;
   /** Names of migrations not yet applied. Always empty for memory stores. */
   pendingMigrations(): Promise<string[]>;
   close(): Promise<void>;
@@ -66,6 +69,7 @@ export function createMemoryStores(options: MemoryStoresOptions): Stores {
     userAttribution: new MemoryUserAttributionStore(),
     conversionEvents: new MemoryConversionEventStore(),
     mcpSessions: new MemoryMcpClientSessionStore(),
+    teams: new MemoryTeamStore(),
     pendingMigrations: async () => [],
     close: async () => undefined,
   };

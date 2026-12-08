@@ -8,6 +8,7 @@ import { approveChatgpt, finishGoogle, startChatgpt, startGoogle } from "./provi
 import { billingPortal, checkout, deleteAccount } from "./billing-routes.js";
 import { confirmEmailVerification, forgotPassword, requestEmailVerification, resetPassword } from "./mail-routes.js";
 import { createApiKey, deleteApiKey, listApiKeys } from "./api-key-routes.js";
+import { acceptTeamInvite, createTeamInvite, getTeam, leaveTeam, removeTeamMember, revokeTeamInvite } from "./team-routes.js";
 import { listLibrary, listPlansRoute } from "./library-routes.js";
 import { listOAuthGrants } from "../oauth/http.js";
 import { paddleWebhook } from "./paddle-webhook.js";
@@ -52,6 +53,12 @@ const ROUTES: readonly Route[] = [
   { method: "GET", path: /^\/v1\/api-keys$/, handler: (req, res, ctx) => listApiKeys(req, res, ctx) },
   { method: "POST", path: /^\/v1\/api-keys$/, handler: (req, res, ctx) => createApiKey(req, res, ctx) },
   { method: "DELETE", path: new RegExp(`^/v1/api-keys/${ID}$`), handler: (req, res, ctx, m) => deleteApiKey(req, res, ctx, m[1] ?? "") },
+  { method: "GET", path: /^\/v1\/team$/, handler: (req, res, ctx) => getTeam(req, res, ctx) },
+  { method: "POST", path: /^\/v1\/team\/invites$/, handler: (req, res, ctx) => createTeamInvite(req, res, ctx) },
+  { method: "DELETE", path: new RegExp(`^/v1/team/invites/${ID}$`), handler: (req, res, ctx, m) => revokeTeamInvite(req, res, ctx, m[1] ?? "") },
+  { method: "DELETE", path: new RegExp(`^/v1/team/members/${ID}$`), handler: (req, res, ctx, m) => removeTeamMember(req, res, ctx, m[1] ?? "") },
+  { method: "POST", path: /^\/v1\/team\/accept$/, handler: (req, res, ctx) => acceptTeamInvite(req, res, ctx) },
+  { method: "POST", path: /^\/v1\/team\/leave$/, handler: (req, res, ctx) => leaveTeam(req, res, ctx) },
   { method: "POST", path: /^\/v1\/transcriptions$/, handler: (req, res, ctx) => createTranscription(req, res, ctx) },
   { method: "GET", path: new RegExp(`^/v1/transcriptions/${ID}$`), handler: (req, res, ctx, m) => getTranscription(req, res, ctx, m[1] ?? "") },
   { method: "DELETE", path: new RegExp(`^/v1/transcriptions/${ID}$`), handler: (req, res, ctx, m) => deleteTranscription(req, res, ctx, m[1] ?? "") },

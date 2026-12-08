@@ -26,6 +26,8 @@ export interface Job {
   readonly platform: string | null;
   /** Account that created the job. Null = anonymous: capability by job_id only. */
   readonly ownerUserId: string | null;
+  /** The team whose credits paid for the job, so its people share it. Null outside a team. */
+  readonly teamOwnerId: string | null;
   readonly result: WorkerTranscript | null;
   readonly failure: WorkerErrorCode | null;
   readonly creditsCharged: number;
@@ -41,6 +43,8 @@ export interface NewJob {
   readonly language: string;
   readonly platform: string | null;
   readonly ownerUserId: string | null;
+  /** Omitted outside a team. The store writes null. */
+  readonly teamOwnerId?: string | null;
   /** Omitted by older callers and tests. The store writes nulls. */
   readonly client?: JobClient;
 }

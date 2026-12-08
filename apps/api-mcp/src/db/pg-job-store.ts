@@ -12,6 +12,7 @@ interface JobRow {
   readonly id: string;
   readonly dedupe_key: string;
   readonly owner_user_id: string | null;
+  readonly team_owner_id: string | null;
   readonly status: string;
   readonly language: string;
   readonly platform: string | null;
@@ -56,8 +57,8 @@ export class PgJobStore implements JobStore {
         await client.query("DELETE FROM jobs WHERE dedupe_key = $1 AND expires_at <= $2", [input.key, at(now)]);
         const clientInfo = jobClientFrom(input.client);
         const inserted = await client.query<JobRow>(
-          `INSERT INTO jobs (id, dedupe_key, owner_user_id, status, language, platform, credits_charged, created_at, updated_at, expires_at, source, client_name, client_version, oauth_client_id, user_agent)
-           VALUES ($1, $2, $3, 'queued', $4, $5, 0, $6, $6, $7, $8, $9, $10, $11, $12)
+          `INSERT INTO jobs (id, dedupe_key, owner_user_id, status, language, platform, credits_charged, created_at, updated_at, expires_at, source, client_name, client_version, oauth_client_id, user_agent, team_owner_id)
+           VALUES ($1, $2, $3, 'queued', $4, $5, 0, $6, $6, $7, $8, $9, $10, $11, $12, $13)
            ON CONFLICT (dedupe_key) WHERE status <> 'failed' DO NOTHING
            RETURNING *`,
           [
@@ -73,6 +74,7 @@ export class PgJobStore implements JobStore {
             clientInfo.clientVersion,
             clientInfo.oauthClientId,
             clientInfo.userAgent,
+            input.teamOwnerId ?? null,
           ],
         );
         const created = inserted.rows[0];
@@ -126,14 +128,14 @@ export class PgJobStore implements JobStore {
     return row === undefined ? undefined : toJob(row);
   }
 
-  async listForUser(userId: string, page: PageRequest): Promise<JobSummary[]> {
+  async listForUser(userId: string, page: PageRequest, teamOwnerId: string | null = null): Promise<JobSummary[]> {
     const result = await this.options.pool.query<SummaryRow>(
       `SELECT id, status, platform, created_at, result -> 'source' ->> 'title' AS title
          FROM jobs
-        WHERE owner_user_id = $1 AND expires_at > $2
+        WHERE (owner_user_id = $1 OR ($5::text IS NOT NULL AND team_owner_id = $5)) AND expires_at > $2
         ORDER BY created_at DESC, id DESC
         LIMIT $3 OFFSET $4`,
-      [userId, at(this.options.now()), page.limit, page.offset],
+      [userId, at(this.options.now()), page.limit, page.offset, teamOwnerId],
     );
     return result.rows.map((row) => ({
       id: row.id,
@@ -229,6 +231,7 @@ function toJob(row: JobRow): Job {
     language: row.language,
     platform: row.platform,
     ownerUserId: row.owner_user_id,
+    teamOwnerId: row.team_owner_id ?? null,
     result: row.result,
     failure: row.failure !== null && isWorkerErrorCode(row.failure) ? row.failure : null,
     creditsCharged: row.credits_charged,

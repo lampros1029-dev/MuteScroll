@@ -10,6 +10,7 @@ import { clientKeyFor } from "../http/client-key.js";
 import { CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, csrfCookie, parseCookies, sessionCookie, type CookieSettings } from "../http/cookies.js";
 import { headerString } from "../http/headers.js";
 import { isOauthAccessToken, userIdForAccessToken } from "../oauth/service.js";
+import { accountCaller, resolveTeamAccess, type TeamAccess } from "../teams/access.js";
 import { ApiError } from "./errors.js";
 
 export interface AnonymousRequester {
@@ -21,6 +22,8 @@ export interface AccountRequester {
   readonly kind: "account";
   readonly clientKey: string;
   readonly user: UserRecord;
+  /** Whose credits pay and which plan's limits apply, worked out from the user's team membership. */
+  readonly access: TeamAccess;
   /** True when the session cookie authenticated the request, so CSRF rules apply. */
   readonly cookieAuth: boolean;
   /** The session cookie value, used by logout. Only set for cookie auth. */
@@ -62,6 +65,7 @@ export async function identify(req: IncomingMessage, res: ServerResponse, ctx: A
         kind: "account",
         clientKey,
         user,
+        access: await resolveTeamAccess(ctx.stores, user),
         cookieAuth: false,
         oauthScope: principal.scope,
         oauthAccessToken: presented,
@@ -74,7 +78,7 @@ export async function identify(req: IncomingMessage, res: ServerResponse, ctx: A
     if (user === undefined || !mayUseApiKeys(user)) {
       throw new ApiError(401, "unauthorized", "The API key is not valid. Check the key or create a new one.");
     }
-    return { kind: "account", clientKey, user, cookieAuth: false };
+    return { kind: "account", clientKey, user, access: await resolveTeamAccess(ctx.stores, user), cookieAuth: false };
   }
   if (options.allowSession) {
     const jar = parseCookies(req.headers.cookie);
@@ -86,7 +90,7 @@ export async function identify(req: IncomingMessage, res: ServerResponse, ctx: A
     const user = hit === undefined ? undefined : await ctx.stores.users.findById(hit.userId);
     if (token !== undefined && hit !== undefined && user !== undefined) {
       if (hit.refreshed) refreshSessionCookies(res, ctx, token, jar.get(CSRF_COOKIE));
-      return { kind: "account", clientKey, user, cookieAuth: true, sessionToken: token };
+      return { kind: "account", clientKey, user, access: await resolveTeamAccess(ctx.stores, user), cookieAuth: true, sessionToken: token };
     }
   }
   return { kind: "anonymous", clientKey };
@@ -115,12 +119,13 @@ export function requireCsrf(req: IncomingMessage, requester: Requester): void {
 }
 
 export function callerOf(requester: Requester): Caller {
-  return requester.kind === "account"
-    ? { kind: "account", userId: requester.user.id, plan: requester.user.plan, operator: requester.user.isOperator }
-    : { kind: "anonymous", clientKey: requester.clientKey };
+  return requester.kind === "account" ? accountCaller(requester.user, requester.access) : { kind: "anonymous", clientKey: requester.clientKey };
 }
 
-/** REST API keys are for the Team plan and for the operator's own account. */
+/**
+ * REST API keys are for the account that holds the Team plan, and for the operator's own account.
+ * A team member's own plan is not Team, so members cannot create or use keys.
+ */
 export function mayUseApiKeys(user: UserRecord): boolean {
   return user.plan === "team" || user.isOperator;
 }

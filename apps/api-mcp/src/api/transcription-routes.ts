@@ -72,6 +72,8 @@ export async function deleteTranscription(req: IncomingMessage, res: ServerRespo
       throw new ApiError(404, "not_found", NOT_FOUND);
     case "in_progress":
       throw new ApiError(409, "not_ready", "This transcription is still running. Delete it when it has finished.");
+    case "forbidden":
+      throw new ApiError(403, "forbidden", "Only the person who created this transcription, or the team owner, can delete it.");
     default: {
       const unreachable: never = outcome;
       throw new Error(`Unhandled delete outcome: ${String(unreachable)}`);
@@ -93,7 +95,7 @@ export async function exportTranscription(
   if (format === null) throw new ApiError(400, "invalid_request", `format must be one of ${EXPORT_FORMATS.join(", ")}.`);
   if (job.status === "failed") throw new ApiError(409, "job_failed", "This transcription failed, so there is nothing to export.");
   if (job.status !== "succeeded" || job.result === null) throw new ApiError(409, "not_ready", "This transcription is not ready yet.");
-  if (requester.kind === "account" && !requester.user.isOperator && !exportAllowed(requester.user.plan, format)) {
+  if (requester.kind === "account" && !requester.user.isOperator && !exportAllowed(requester.access.plan, format)) {
     throw new ApiError(403, "plan_required", "The Free plan can export plain text only.");
   }
   const rendered = renderExport(format, transcriptionView(job.result, job.creditsCharged));

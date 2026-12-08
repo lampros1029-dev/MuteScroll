@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 
-import type { Caller, Viewer } from "../caller.js";
+import { viewerOf, type Caller, type Viewer } from "../caller.js";
 import type { Billing } from "../billing/billing.js";
 import { planDefinition } from "../billing/plans.js";
-import type { UserStore } from "../accounts/types.js";
+import type { UserRecord, UserStore } from "../accounts/types.js";
 import type { UploadTokenStore } from "../upload/tokens.js";
 import type { WorkerTarget } from "../worker/types.js";
-import { canView } from "./ownership.js";
+import { canDelete, canView } from "./ownership.js";
 import { LiveJobConflictError, type CreateOrReuseResult, type JobStore, type PageRequest } from "./job-store.js";
 import type { JobRunner } from "./job-runner.js";
 import { UNKNOWN_JOB_CLIENT } from "./client.js";
@@ -18,7 +18,7 @@ export type RequestOutcome =
 
 export type UploadStart = "accepted" | "not_found" | "not_failed" | "quota_exceeded";
 
-export type DeleteOutcome = "deleted" | "in_progress" | "not_found";
+export type DeleteOutcome = "deleted" | "in_progress" | "not_found" | "forbidden";
 
 /** A staged upload. `cleanup` removes its temp directory. */
 export interface UploadFile {
@@ -44,6 +44,8 @@ export interface TranscriptionServiceDeps {
   readonly sleep: (ms: number) => Promise<void>;
   /** Server-wide cap on media length (MEDIA_MAX_SECONDS). Plans can only lower it. */
   readonly mediaMaxSeconds: number;
+  /** The caller for an account as of now, with its team membership applied. Defaults to the account alone. */
+  readonly callerFor?: (user: UserRecord) => Promise<Caller>;
 }
 
 interface StartInput {
@@ -152,13 +154,19 @@ export class TranscriptionService {
     return this.maxSecondsFor(caller);
   }
 
-  listLibrary(userId: string, page: PageRequest): Promise<JobSummary[]> {
-    return this.deps.store.listForUser(userId, page);
+  /** The person's own jobs, plus their team's shared library while they are in one. */
+  listLibrary(caller: Extract<Caller, { kind: "account" }>, page: PageRequest): Promise<JobSummary[]> {
+    return this.deps.store.listForUser(caller.userId, page, viewerOf(caller).teamOwnerId ?? null);
   }
 
-  /** Deletes a finished job the viewer owns (or an anonymous job they hold the id of). Running jobs cannot be deleted. */
+  /**
+   * Deletes a finished job the viewer created (or an anonymous job they hold the id of). A team owner
+   * may also delete any job in the team's library; a teammate may only read it. Running jobs cannot be deleted.
+   */
   async deleteJob(jobId: string, viewer: Viewer): Promise<DeleteOutcome> {
-    if ((await this.getVisible(jobId, viewer)) === undefined) return "not_found";
+    const job = await this.getVisible(jobId, viewer);
+    if (job === undefined) return "not_found";
+    if (!canDelete(job, viewer)) return "forbidden";
     if (await this.deps.store.removeFinished(jobId)) return "deleted";
     return (await this.deps.store.get(jobId)) === undefined ? "not_found" : "in_progress";
   }
@@ -174,6 +182,7 @@ export class TranscriptionService {
         language: input.language,
         platform: input.platform,
         ownerUserId: input.caller.kind === "account" ? input.caller.userId : null,
+        teamOwnerId: viewerOf(input.caller).teamOwnerId ?? null,
         client: input.client,
       });
     } catch (error) {
@@ -211,17 +220,28 @@ export class TranscriptionService {
     return Math.min(this.deps.mediaMaxSeconds, planDefinition(caller.plan).maxVideoSeconds);
   }
 
-  /** Anonymous jobs are paid by whoever continues them; account jobs by their owner. */
+  /**
+   * Anonymous jobs are paid by whoever continues them; account jobs by the person who created them,
+   * from the team pool only if they are still an active member now.
+   */
   private async payerFor(job: Job, clientKey: string): Promise<Caller | undefined> {
     if (job.ownerUserId === null) return { kind: "anonymous", clientKey };
     const owner = await this.deps.users.findById(job.ownerUserId);
-    return owner === undefined ? undefined : { kind: "account", userId: owner.id, plan: owner.plan, operator: owner.isOperator };
+    if (owner === undefined) return undefined;
+    if (this.deps.callerFor !== undefined) return this.deps.callerFor(owner);
+    return { kind: "account", userId: owner.id, plan: owner.plan, operator: owner.isOperator };
   }
 }
 
-/** Anonymous requests share one dedupe scope; each account has its own, so jobs never cross owners. */
+/**
+ * Anonymous requests share one dedupe scope; each account has its own, so jobs never cross owners.
+ * The people of one team share a scope, because they share the credits and the library: a teammate
+ * asking for the same link joins the live job instead of paying twice. The team scope is separate
+ * from the owner's personal one, so only jobs marked as the team's are ever joined.
+ */
 export function dedupeKeyFor(caller: Caller, canonicalUrl: string, language: string): string {
-  const scope = caller.kind === "account" ? `user:${caller.userId}` : "anonymous";
+  const team = viewerOf(caller).teamOwnerId ?? null;
+  const scope = caller.kind !== "account" ? "anonymous" : team !== null ? `team:${team}` : `user:${caller.userId}`;
   return `${scope}|${canonicalUrl}|${language}`;
 }
 

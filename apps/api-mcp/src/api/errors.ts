@@ -10,6 +10,9 @@ export type AuthErrorCode =
   | "forbidden"
   | "csrf_failed"
   | "email_taken"
+  | "email_not_verified"
+  | "already_in_team"
+  | "seats_full"
   | "plan_required"
   | "insufficient_scope"
   | "billing_not_configured"
@@ -86,6 +89,9 @@ const STATUS: Record<ApiErrorCode, number> = {
   plan_required: 403,
   insufficient_scope: 403,
   email_taken: 409,
+  email_not_verified: 403,
+  already_in_team: 409,
+  seats_full: 409,
   billing_not_configured: 503,
   email_not_configured: 503,
   invalid_request: 400,

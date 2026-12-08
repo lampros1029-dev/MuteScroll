@@ -28,6 +28,7 @@ export class MemoryJobStore implements JobStore {
       language: input.language,
       platform: input.platform,
       ownerUserId: input.ownerUserId,
+      teamOwnerId: input.teamOwnerId ?? null,
       result: null,
       failure: null,
       creditsCharged: 0,
@@ -70,10 +71,10 @@ export class MemoryJobStore implements JobStore {
     return { ...job };
   }
 
-  async listForUser(userId: string, page: PageRequest): Promise<JobSummary[]> {
+  async listForUser(userId: string, page: PageRequest, teamOwnerId: string | null = null): Promise<JobSummary[]> {
     const now = this.options.now();
     return [...this.jobs.values()]
-      .filter((job) => job.ownerUserId === userId && job.expiresAt > now)
+      .filter((job) => (job.ownerUserId === userId || (teamOwnerId !== null && job.teamOwnerId === teamOwnerId)) && job.expiresAt > now)
       // Newest first; equal times fall back to id, as the Postgres ORDER BY does.
       .sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
       .slice(page.offset, page.offset + page.limit)
