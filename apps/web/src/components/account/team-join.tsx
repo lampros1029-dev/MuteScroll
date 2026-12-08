@@ -123,7 +123,7 @@ export function TeamJoin({ token }: { readonly token: string | undefined }) {
       )}
       {error?.code === "email_not_verified" ? (
         <p className="field-hint">
-          Send the confirmation email from the <Link href="/account">account page</Link>, confirm, then open the invite link again.
+          The <Link href="/account">account page</Link> can send the confirmation email.
         </p>
       ) : null}
       {error?.code === "forbidden" ? (
