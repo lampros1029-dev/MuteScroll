@@ -37,7 +37,7 @@ export function offersUpload(code: ToolErrorCode): boolean {
   return RETRIEVAL_FAILURES.has(code);
 }
 
-const INTERNAL_RETRY = "Something went wrong on our side. Please try again in a few minutes. You weren't charged for this.";
+const INTERNAL_RETRY = "Reason: an internal fault on MuteScroll's side, not a problem with the link. Please try again in a few minutes. You weren't charged for this.";
 
 /** PRD 13 wording (model-facing, rephrased naturally by the host), plus copy for codes PRD 13 does not cover. */
 export function copyFor(code: ToolErrorCode, options: CopyOptions): FailureCopy {
@@ -62,28 +62,31 @@ function messageFor(code: ToolErrorCode, options: CopyOptions): string {
     case "not_found":
       return "No transcription was found for that job_id. It may have expired; ask for the video again.";
     case "blocked_bot_check":
+      return "Reason: the site that hosts this video stopped MuteScroll's server with an automated-access check, so the link could not be read. This is a block on this link, not a problem with the account or its credits, and nothing was charged. MuteScroll does not sign in or bypass that check. Use the one-time upload path: upload the video or audio file and it is transcribed the same way.";
     case "retrieval_failed":
-      return "MuteScroll could not reach this video. Use the one-time upload path.";
+      return "Reason: MuteScroll could not fetch a video from this link. The hosting site returned no readable video or audio: the link may not open a single video, the site may not be one MuteScroll can read, or the fetch failed. Nothing was charged. Check that the link opens the video itself, or use the one-time upload path.";
     case "private_or_login_required":
-      return "This video needs access MuteScroll does not have. MuteScroll does not sign in or bypass access controls. Use the one-time upload path.";
+      return "Reason: the site that hosts this video asked for a sign-in or special access before serving it. That happens with private, members-only, and age-restricted videos, and with some videos that play in a browser but are closed to automated readers. MuteScroll does not sign in or bypass access controls. Nothing was charged. Use the one-time upload path.";
     case "unavailable":
-      return "This video is unavailable or was removed. If you have a copy you can access, upload the file and I'll transcribe it.";
+      return "Reason: the hosting site reports this video as unavailable or removed, or the link is wrong. Nothing was charged. Check the link. If you have a copy you can access, upload the file and I'll transcribe it.";
     case "drm_protected":
-      return "This video is protected, so MuteScroll cannot read it. If you have a copy you are allowed to use, use the one-time upload path.";
+      return "Reason: this video is copy-protected (DRM), so MuteScroll cannot read it. Nothing was charged. If you have a copy you are allowed to use, use the one-time upload path.";
     case "live_stream":
-      return "Live streams can't be transcribed yet. Try again after the stream ends, or upload a recording.";
+      return "Reason: this link is a live stream, and live streams can't be transcribed yet. Nothing was charged. Try again after the stream ends, or upload a recording.";
     case "too_long":
-      return `This video is longer than the limit for one transcription. Plan details: ${options.plansUrl}. You can also upload a shorter file.`;
+      return `Reason: this video is longer than the limit for one transcription on this account. Nothing was charged. Plan details: ${options.plansUrl}. You can also upload a shorter file.`;
     case "no_audio_track":
-      return "I processed the video but it has no audio track, so there is nothing to transcribe.";
+      return "Reason: the video was fetched, but it has no audio track, so there is nothing to transcribe. Nothing was charged.";
     case "no_speech":
-      return "I processed the video but found no meaningful speech (music or sound only).";
+      return "Reason: the video was fetched, but no meaningful speech was found in it (music or sound only). Nothing was charged.";
     case "blocked":
-      return "This link can't be processed. Only public http(s) video links are accepted.";
+      return "Reason: this link can't be processed. Only public http(s) video links are accepted.";
     case "media_error":
-      return "This media could not be processed. The file may be damaged or in an unsupported format. You weren't charged for this.";
+      return "Reason: this media could not be decoded. The file may be damaged or in an unsupported format. You weren't charged for this.";
     case "asr_error":
+      return "Reason: the video was fetched, but the speech-recognition step failed. This is a temporary fault on MuteScroll's side, not a problem with the link. You weren't charged for this. Try again in a few minutes.";
     case "worker_timeout":
+      return "Reason: the transcription ran out of time before it finished, which can happen with long or slow-to-fetch videos. You weren't charged for this. Try again in a few minutes, or upload a shorter file.";
     case "worker_unavailable":
     case "worker_misconfigured":
     case "worker_failed":
