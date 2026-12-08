@@ -156,14 +156,14 @@ describe.each(STORE_MODES)("REST transcriptions on $name stores", (mode) => {
     expect(noUrl.body.error.code).toBe("invalid_request");
   });
 
-  it("passes the plan's length cap to the worker: 10 minutes for free accounts", async () => {
+  it("passes the length cap to the worker: 10 minutes for free accounts and for callers without an account", async () => {
     const worker = new FakeWorker();
     const server = await start({}, worker);
     const account = await signUp(server);
     await transcribe(server, sampleUrl("eeeeeeeee01"), account);
     await transcribe(server, sampleUrl("eeeeeeeee02"));
     expect(worker.requests[0]?.maxSeconds).toBe(600);
-    expect(worker.requests[1]?.maxSeconds).toBe(7200);
+    expect(worker.requests[1]?.maxSeconds).toBe(600);
   });
 
   it("tells a caller their own length limit when a video is too long", async () => {
@@ -179,8 +179,8 @@ describe.each(STORE_MODES)("REST transcriptions on $name stores", (mode) => {
     expect(free.body.error.message).toContain("the 10-minute limit");
 
     const anonymous = await transcribe(server, sampleUrl("lllllllll02"));
-    expect(anonymous.body.error).toMatchObject({ code: "too_long", limit_seconds: 7200 });
-    expect(anonymous.body.error.message).toContain("the 2-hour limit");
+    expect(anonymous.body.error).toMatchObject({ code: "too_long", limit_seconds: 600 });
+    expect(anonymous.body.error.message).toContain("the 10-minute limit");
 
     const library = await api(server, "/v1/library", { headers: { cookie: account.cookie } });
     const jobId = library.body.items[0].id as string;

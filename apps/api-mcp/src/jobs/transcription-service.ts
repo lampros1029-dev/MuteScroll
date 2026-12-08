@@ -205,7 +205,9 @@ export class TranscriptionService {
   }
 
   private maxSecondsFor(caller: Caller): number {
-    if (caller.kind === "anonymous" || caller.operator) return this.deps.mediaMaxSeconds;
+    // Without an account a caller gets the Free plan's length limit, never more than a free account.
+    if (caller.kind === "anonymous") return Math.min(this.deps.mediaMaxSeconds, planDefinition("free").maxVideoSeconds);
+    if (caller.operator) return this.deps.mediaMaxSeconds;
     return Math.min(this.deps.mediaMaxSeconds, planDefinition(caller.plan).maxVideoSeconds);
   }
 

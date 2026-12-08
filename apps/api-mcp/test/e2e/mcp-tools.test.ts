@@ -214,14 +214,14 @@ describe("get_transcription", () => {
     const worker = new FakeWorker(async () => {
       throw new MediaWorkerError("too_long");
     });
-    const s = await start({ MEDIA_MAX_SECONDS: "5400" }, worker);
+    const s = await start({ MEDIA_MAX_SECONDS: "300" }, worker);
     const first = await call(s, "transcribe_video", { url: sampleUrl() });
-    expect(first.output.error).toMatchObject({ code: "too_long", limit_seconds: 5400 });
-    expect(first.output.error?.message).toContain("the 1-hour 30-minute limit");
+    expect(first.output.error).toMatchObject({ code: "too_long", limit_seconds: 300 });
+    expect(first.output.error?.message).toContain("the 5-minute limit");
     expect(first.output.error?.message).not.toMatch(/checkout|\/pricing|upgrade/i);
 
     const later = await call(s, "get_transcription", { job_id: first.output.job_id ?? "" });
-    expect(later.output.error).toMatchObject({ code: "too_long", limit_seconds: 5400 });
+    expect(later.output.error).toMatchObject({ code: "too_long", limit_seconds: 300 });
     expect(later.output.error?.message).toBe(first.output.error?.message);
   });
 

@@ -67,7 +67,7 @@ Keys have the form `msk_` plus 43 random base64url characters. Only a SHA-256 ha
 - Free accounts get **20 credits per calendar month (UTC)**. 1 credit = up to 10 minutes of audio (started minutes round up).
 - A run **holds 1 credit** when it starts. On success the hold is released and the real cost charged. On failure the hold is released and nothing is charged. A run that never finishes (for example, the server restarted mid-job) has its hold released by maintenance once the active-job window (2 h) has passed.
 - Each plan has a **longest video**: free 10 min, creator 60 min, pro and team 3 h. `MEDIA_MAX_SECONDS` still caps every plan.
-- Anonymous use is 5 credits per rolling 24 hours. That allowance is separate from a signed-in plan's monthly credits. Anonymous results are kept for 24 hours.
+- Anonymous use is 5 credits per rolling 24 hours. That allowance is separate from a signed-in plan's monthly credits. The longest video without an account is the Free plan's 10 min. Anonymous results are kept for 24 hours.
 - The plan table is `apps/api-mcp/src/billing/plans.ts`.
 
 `GET /v1/plans` (public, no auth): `{ "plans": [{ id, name, monthly_credits, max_video_minutes, price_usd_monthly }] }`. The list has no checkout URLs. Signed-in checkout is `POST /v1/checkout` on the website.
