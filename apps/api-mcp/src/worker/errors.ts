@@ -3,11 +3,14 @@ import { WORKER_ERROR_CODES, type WorkerErrorCode } from "./types.js";
 /** Typed failure from the worker bridge. `message` is the code only; upstream text is never kept. */
 export class MediaWorkerError extends Error {
   readonly code: WorkerErrorCode;
+  /** Fixed token naming the worker's classification branch. For operator logs only, never shown to callers. */
+  readonly reason: string | undefined;
 
-  constructor(code: WorkerErrorCode) {
+  constructor(code: WorkerErrorCode, reason?: string) {
     super(code);
     this.name = "MediaWorkerError";
     this.code = code;
+    this.reason = reason;
   }
 }
 

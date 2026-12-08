@@ -20,10 +20,16 @@ def _cache_dir() -> Path:
     return Path(os.environ.get("MUTESCROLL_CACHE_DIR") or Path.home() / ".mutescroll" / "cache")
 
 
-def _fail(args: argparse.Namespace, code: str, exit_code: int) -> int:
-    """In --json mode, also emit a machine-readable error object on stdout (no message, no upstream detail)."""
+def _fail(args: argparse.Namespace, code: str, exit_code: int, reason: str = "") -> int:
+    """In --json mode, also emit a machine-readable error object on stdout (no message, no upstream detail).
+
+    `reason` is the fixed classification token, for the operator's logs. It is never upstream text.
+    """
     if args.json:
-        print(json.dumps({"status": "error", "error": {"code": code, "exit_code": exit_code}}))
+        error: dict[str, object] = {"code": code, "exit_code": exit_code}
+        if reason:
+            error["reason"] = reason
+        print(json.dumps({"status": "error", "error": error}))
     return exit_code
 
 
@@ -67,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.verbose and exc.detail:
             print(f"  detail: {exc.detail}", file=sys.stderr)
         print("Tip: if you can access the video, upload the file instead (same pipeline).", file=sys.stderr)
-        return _fail(args, exc.code, 2)
+        return _fail(args, exc.code, 2, exc.reason or "")
     except NoSpeechError as exc:
         print(f"no speech [{exc.code}]: {exc}", file=sys.stderr)
         return _fail(args, exc.code, 5)

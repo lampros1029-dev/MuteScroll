@@ -93,7 +93,7 @@ export async function exportTranscription(
   if (format === null) throw new ApiError(400, "invalid_request", `format must be one of ${EXPORT_FORMATS.join(", ")}.`);
   if (job.status === "failed") throw new ApiError(409, "job_failed", "This transcription failed, so there is nothing to export.");
   if (job.status !== "succeeded" || job.result === null) throw new ApiError(409, "not_ready", "This transcription is not ready yet.");
-  if (requester.kind === "account" && !exportAllowed(requester.user.plan, format)) {
+  if (requester.kind === "account" && !requester.user.isOperator && !exportAllowed(requester.user.plan, format)) {
     throw new ApiError(403, "plan_required", "The Free plan can export plain text only.");
   }
   const rendered = renderExport(format, transcriptionView(job.result, job.creditsCharged));

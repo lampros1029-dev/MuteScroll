@@ -74,5 +74,21 @@ def test_stderr_names_the_branch_with_a_fixed_token_and_nothing_from_upstream(
     assert "retrieval failed [blocked_bot_check] reason=http_403:" in captured.err
     for leaked in ("abc123", "secret-slug", "Forbidden", URL):
         assert leaked not in captured.err
-    # stdout keeps the exact shape the API parses.
-    assert json.loads(captured.out) == {"status": "error", "error": {"code": "blocked_bot_check", "exit_code": 2}}
+    # stdout carries the code and the same fixed token, and nothing from upstream.
+    assert json.loads(captured.out) == {
+        "status": "error",
+        "error": {"code": "blocked_bot_check", "exit_code": 2, "reason": "http_403"},
+    }
+    for leaked in ("abc123", "secret-slug", "Forbidden", URL):
+        assert leaked not in captured.out
+
+
+def test_json_error_object_carries_the_fixed_reason_token(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exc = RetrievalError("blocked_bot_check", "blocked", "raw upstream text", reason="http_403")
+    monkeypatch.setattr(cli, "transcribe_url", _raise(exc))
+    assert cli.main([URL, "--json", "--no-cache"]) == 2
+    out = capsys.readouterr().out
+    assert json.loads(out) == {"status": "error", "error": {"code": "blocked_bot_check", "exit_code": 2, "reason": "http_403"}}
+    assert "raw upstream text" not in out

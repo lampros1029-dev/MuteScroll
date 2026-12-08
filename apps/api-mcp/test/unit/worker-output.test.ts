@@ -36,6 +36,22 @@ describe("parseWorkerOutput", () => {
     expect(codeOf(() => parseWorkerOutput(stdout, 2))).toBe("blocked_bot_check");
   });
 
+  it("keeps the worker's reason only when it is a short fixed token", () => {
+    const reasonOf = (reason: unknown): string | undefined => {
+      const stdout = JSON.stringify({ status: "error", error: { code: "blocked_bot_check", exit_code: 2, reason } });
+      try {
+        parseWorkerOutput(stdout, 2);
+      } catch (error) {
+        return error instanceof MediaWorkerError ? error.reason : undefined;
+      }
+      return undefined;
+    };
+    expect(reasonOf("http_403")).toBe("http_403");
+    expect(reasonOf("ERROR: [site] abc: Sign in to confirm")).toBeUndefined();
+    expect(reasonOf("https://example.test/v")).toBeUndefined();
+    expect(reasonOf(42)).toBeUndefined();
+  });
+
   it("falls back to the exit-code mapping when the error object is missing or unknown", () => {
     expect(codeOf(() => parseWorkerOutput("", 4))).toBe("blocked");
     expect(codeOf(() => parseWorkerOutput("traceback...", 1))).toBe("worker_failed");

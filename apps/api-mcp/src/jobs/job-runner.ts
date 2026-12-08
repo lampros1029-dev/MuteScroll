@@ -36,7 +36,7 @@ interface QueuedRun {
 
 type Outcome =
   | { readonly ok: true; readonly transcript: WorkerTranscript; readonly credits: number }
-  | { readonly ok: false; readonly code: WorkerErrorCode };
+  | { readonly ok: false; readonly code: WorkerErrorCode; readonly reason?: string | undefined };
 
 /** Runs transcription jobs with at most `concurrency` worker processes at once. FIFO. */
 export class JobRunner {
@@ -81,7 +81,7 @@ export class JobRunner {
       const outcome = await this.attempt(source);
       await this.options.store.update(job.id, terminalPatch(outcome));
       charged = outcome.ok ? outcome.credits : 0;
-      logEvent(outcome.ok ? "job.succeeded" : "job.failed", outcome.ok ? { job_id: job.id, method: outcome.transcript.method } : { job_id: job.id, code: outcome.code });
+      logEvent(outcome.ok ? "job.succeeded" : "job.failed", outcome.ok ? { job_id: job.id, method: outcome.transcript.method } : { job_id: job.id, code: outcome.code, ...(outcome.reason === undefined ? {} : { reason: outcome.reason }) });
       this.recordOutcome(job, outcome.ok ? "succeeded" : outcome.code);
     } catch {
       // Store failure: the job stays non-terminal until it expires. Logged without details.
@@ -110,7 +110,7 @@ export class JobRunner {
       });
       return { ok: true, transcript, credits: this.options.creditsFor(transcript) };
     } catch (error) {
-      return { ok: false, code: error instanceof MediaWorkerError ? error.code : "worker_failed" };
+      return error instanceof MediaWorkerError ? { ok: false, code: error.code, reason: error.reason } : { ok: false, code: "worker_failed" };
     }
   }
 
