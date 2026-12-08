@@ -8,6 +8,7 @@ import { sendJson } from "../http/respond.js";
 import { deleteAccountData } from "../accounts/delete-account.js";
 import { clearedSessionCookies } from "../http/cookies.js";
 import { objectBody, readJsonRequest, requiredString } from "./body.js";
+import { resolveTeamAccess } from "../teams/access.js";
 import { ApiError } from "./errors.js";
 import { identify, requireAccount, requireCsrf, type AccountRequester } from "./identity.js";
 
@@ -23,6 +24,13 @@ export async function checkout(req: IncomingMessage, res: ServerResponse, ctx: A
     if (addon === undefined) throw new ApiError(400, "invalid_request", "addon must be pack_500, pack_2000, or seat.");
     if (addon === "seat" && account.user.plan !== "team") {
       throw new ApiError(403, "forbidden", "Extra seats are available on Team.");
+    }
+    if (addon !== "seat") {
+      // A pack bought by a member would land on their own account, where the team's pool never draws from it.
+      const access = await resolveTeamAccess(ctx.stores, account.user);
+      if (access.teamOwnerId !== null && access.teamOwnerId !== account.user.id) {
+        throw new ApiError(403, "forbidden", "Your credits come from your team. The team owner adds credit packs.");
+      }
     }
     const url = await openAddon(ctx, { userId: account.user.id, email: account.user.email, addon });
     sendJson(res, 200, { url });

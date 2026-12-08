@@ -168,6 +168,31 @@ describe("AccountPanel email verification", () => {
     expect(screen.queryByRole("button", { name: "Manage subscription" })).toBeNull();
   });
 
+  it("shows an active team member as a Team member with the team's credits and no packs to buy", async () => {
+    document.cookie = "ms_csrf=csrf-test";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/v1/me") {
+          return jsonResponse(200, {
+            ...account("free", null),
+            credits: { remaining: 5990, allowance: 6000, used: 10, bonus: 0, resets_at: "2026-11-01T00:00:00.000Z" },
+            team: { role: "member", owned: null, member_of: { owner_email: "owner@example.test", joined_at: "2026-10-20T00:00:00.000Z", active: true } },
+          });
+        }
+        if (url === "/api/v1/api-keys") return jsonResponse(200, { items: [] });
+        if (url === "/api/v1/oauth/grants") return jsonResponse(200, { grants: [] });
+        return jsonResponse(404, {});
+      }),
+    );
+    render(<AccountPanel />);
+    expect(await screen.findByRole("heading", { name: "Team member" })).toBeTruthy();
+    expect(screen.getByText(/You are in the team of owner@example.test/)).toBeTruthy();
+    expect(screen.getByText("Your credits come from your team. The team owner adds credit packs.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Add credits" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Free" })).toBeNull();
+  });
+
   it("requests a verification email with the CSRF header", async () => {
     stubVerification(false, jsonResponse(202, { status: "accepted" }));
     render(<AccountPanel />);

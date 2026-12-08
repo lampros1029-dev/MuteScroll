@@ -240,6 +240,26 @@ describe.each(STORE_MODES)("teams on $name stores", (mode) => {
       expect(await server.ctx.stores.teams.listInvites((await userOf(server, owner)).id, Date.now())).toEqual([]);
     });
 
+    it("has the invite stored before the mail goes out, so a mailed link always works", async () => {
+      const seenAtSend: number[] = [];
+      let server: RunningServer | undefined;
+      let ownerId = "";
+      const mail = outbox();
+      server = await start({}, new FakeWorker(), {
+        mailer: {
+          configured: true,
+          async send(message) {
+            if (server !== undefined && ownerId !== "") seenAtSend.push((await server.ctx.stores.teams.listInvites(ownerId, Date.now())).length);
+            await mail.mailer.send(message);
+          },
+        },
+      });
+      const owner = await teamOwner(server);
+      ownerId = (await userOf(server, owner)).id;
+      expect((await invite(server, owner, "friend@example.test")).status).toBe(201);
+      expect(seenAtSend).toEqual([1]);
+    });
+
     it("answers the same for an address with an account and one without", async () => {
       const mail = outbox();
       const server = await start({}, new FakeWorker(), { mailer: mail.mailer });
@@ -684,6 +704,11 @@ describe.each(STORE_MODES)("teams on $name stores", (mode) => {
       expect(seat.status).toBe(403);
       expect((await userOf(server, owner)).extraSeats).toBe(0);
 
+      // A pack would land on the member's own account, which the pool never draws from.
+      const pack = await api(server, "/v1/checkout", { method: "POST", headers: sessionHeaders(member), json: { addon: "pack_500" } });
+      expect(pack.status).toBe(403);
+      expect(pack.body.error.message).toContain("team owner");
+
       // The owner's key still acts as the owner.
       const viaKey = await api(server, "/v1/me", { headers: { authorization: `Bearer ${ownerKey.body.key}` } });
       expect(viaKey.body.email).toBe(owner.email);
@@ -737,7 +762,12 @@ describe.each(STORE_MODES)("teams on $name stores", (mode) => {
         member_of: { owner_email: owner.email, joined_at: expect.any(String), active: false },
       });
       expect(memberMe.body.credits.allowance).toBe(FREE.monthlyCredits);
-      expect((await me(server, owner)).body.team).toBeNull();
+      // The former owner still sees who is in the team, with no seats, so they can clear it.
+      const paused = (await me(server, owner)).body.team;
+      expect(paused.role).toBe("owner");
+      expect(paused.owned.seats).toEqual({ total: 0, used: 2 });
+      expect(paused.owned.members).toEqual([{ id: expect.any(String), email: member.email, joined_at: expect.any(String), status: "over_limit" }]);
+      expect((await invite(server, owner, "late@example.test")).status).toBe(403);
       expect(await libraryIds(server, member)).not.toContain(shared);
       expect((await api(server, `/v1/transcriptions/${shared}`, { headers: { cookie: member.cookie } })).status).toBe(404);
       const usedBefore = await usedBy(server, owner);

@@ -209,6 +209,23 @@ describe("TeamPanel", () => {
     expect(screen.queryByLabelText("Email address")).toBeNull();
   });
 
+  it("shows a former Team owner a paused team they can still clear, with no invite form", async () => {
+    const calls = stubFetch((call) => {
+      if (call.url === "/api/v1/team" && call.method === "GET") {
+        return jsonResponse(200, ownedTeam({ seats: { total: 0, used: 2 }, members: [{ id: "tm_1", email: "dana@example.test", joined_at: "2026-11-20T10:00:00.000Z", status: "over_limit" }] }));
+      }
+      if (call.url === "/api/v1/team/members/tm_1" && call.method === "DELETE") return jsonResponse(204, undefined);
+      return undefined;
+    });
+    render(<TeamPanel />);
+    expect(await screen.findByText(/the team is paused/)).toBeTruthy();
+    expect(screen.getByText("Paused")).toBeTruthy();
+    expect(screen.queryByText(/seats used/)).toBeNull();
+    expect(screen.queryByLabelText("Email address")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Remove/ }));
+    await waitFor(() => expect(calls.some((call) => call.method === "DELETE" && call.url === "/api/v1/team/members/tm_1")).toBe(true));
+  });
+
   it("shows a member whose team it is and that the credits are the team's, with nothing to manage", async () => {
     stubFetch((call) => (call.url === "/api/v1/team" ? jsonResponse(200, memberTeam()) : undefined));
     const { container } = render(<TeamPanel />);

@@ -15,6 +15,8 @@ export interface Me {
     readonly resets_at: string;
   };
   readonly seats: { readonly included: number; readonly extra: number };
+  /** The owner's email while this account is an active member of someone's team: `credits` is then that team's pool. */
+  readonly team_owner_email: string | null;
   readonly created_at: string;
 }
 
@@ -307,8 +309,17 @@ function parseMe(body: unknown): Me | null {
       included: typeof seatRow["included"] === "number" ? seatRow["included"] : 1,
       extra: typeof seatRow["extra"] === "number" ? seatRow["extra"] : 0,
     },
+    team_owner_email: activeTeamOwner(row["team"]),
     created_at: typeof row["created_at"] === "string" ? row["created_at"] : "",
   };
+}
+
+function activeTeamOwner(team: unknown): string | null {
+  if (team === null || typeof team !== "object") return null;
+  const memberOf = (team as Record<string, unknown>)["member_of"];
+  if (memberOf === null || typeof memberOf !== "object") return null;
+  const row = memberOf as Record<string, unknown>;
+  return row["active"] === true && typeof row["owner_email"] === "string" ? row["owner_email"] : null;
 }
 
 function parseGrants(body: unknown): OauthGrant[] | null {

@@ -16,7 +16,9 @@ export function inviteView(invite: TeamInvite) {
  * member or invite is the row's own handle, used to remove or revoke it.
  */
 export async function teamView(stores: TeamStores, user: UserRecord, now: number) {
-  const owned = user.plan === "team" ? await ownedView(stores, user, now) : null;
+  // An owner who left Team keeps the view while people or invites remain, so they can still remove them.
+  const holdsTeam = user.plan === "team" || (await stores.teams.listMembers(user.id)).length > 0 || (await stores.teams.listInvites(user.id, now)).length > 0;
+  const owned = holdsTeam ? await ownedView(stores, user, now) : null;
   const membership = await membershipFor(stores, user.id);
   if (owned === null && membership === undefined) return null;
   return {
@@ -29,7 +31,7 @@ export async function teamView(stores: TeamStores, user: UserRecord, now: number
             owner_email: membership.owner.email,
             joined_at: iso(membership.member.joinedAt),
             // A person with their own Team plan uses that plan, so a membership elsewhere is not in effect.
-            active: owned === null && membership.active,
+            active: user.plan !== "team" && membership.active,
           },
   };
 }
@@ -51,6 +53,7 @@ async function ownedView(stores: TeamStores, owner: UserRecord, now: number) {
   const invites = await stores.teams.listInvites(owner.id, now);
   return {
     // The owner takes one seat. `used` can pass `total` after a seat is cancelled: the extra members are `over_limit`.
+    // `total` is 0 once the owner is no longer on Team: every member is then `over_limit`.
     seats: { total: teamSeats(owner), used: 1 + rows.length },
     members: rows,
     invites: invites.map(inviteView),

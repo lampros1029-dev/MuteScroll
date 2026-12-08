@@ -228,7 +228,7 @@ export function AccountPanel() {
         <section className="usage-card" aria-labelledby="account-summary">
           <p className="kicker">Current plan</p>
           <h2 id="account-summary" className="usage-plan">
-            {planLabel(me.plan)}
+            {me.team_owner_email === null ? planLabel(me.plan) : "Team member"}
           </h2>
           {currentPrice === null ? null : (
             <p className="usage-price">
@@ -236,6 +236,9 @@ export function AccountPanel() {
             </p>
           )}
           <p className="usage-meta">{me.email}</p>
+          {me.team_owner_email === null ? null : (
+            <p className="usage-meta">You are in the team of {me.team_owner_email}. The credits below are the team&rsquo;s.</p>
+          )}
           <CreditsMeter allowance={me.credits.allowance} used={me.credits.used} bonus={me.credits.bonus} resetsAt={me.credits.resets_at} />
           <p className="usage-meta">{me.credits.remaining} credits remaining.</p>
           {team ? (
@@ -300,8 +303,12 @@ export function AccountPanel() {
         <h2 id="packs-title" className="section-title-small">
           Credit packs
         </h2>
-        <p className="usage-meta">A pack adds credits. It does not change the plan.</p>
-        {CREDIT_PACKS.map((pack) => (
+        <p className="usage-meta">
+          {me.team_owner_email === null
+            ? "A pack adds credits. It does not change the plan."
+            : "Your credits come from your team. The team owner adds credit packs."}
+        </p>
+        {(me.team_owner_email === null ? CREDIT_PACKS : []).map((pack) => (
           <div className="addon-row" key={pack.id}>
             <p>
               {pack.credits.toLocaleString("en-US")} credits · {formatUsd(pack.priceUsd)}

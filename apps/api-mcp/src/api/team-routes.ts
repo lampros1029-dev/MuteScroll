@@ -57,17 +57,6 @@ export async function createTeamInvite(req: IncomingMessage, res: ServerResponse
 
   limitInvites(req, ctx, owner.id);
   const token = newAuthToken();
-  try {
-    await ctx.mailer.send({
-      to: email,
-      subject: "You are invited to a MuteScroll team",
-      text: `${owner.email} invited you to their MuteScroll team.\n\nJoin the team:\n${ctx.config.webOrigin}/team/join?token=${encodeURIComponent(token)}\n\nSign in with ${email} to accept. This link works once and expires in 7 days.\nIf you did not expect this, you can ignore it.\n`,
-    });
-  } catch (error) {
-    if (error instanceof MailNotConfiguredError) throw emailNotConfigured();
-    if (error instanceof MailDeliveryError) throw new ApiError(502, "unavailable", "Email could not be sent. Try again in a few minutes.");
-    throw error;
-  }
   const invite = {
     id: `tinv_${randomUUID()}`,
     tokenHash: hashSecret(token),
@@ -76,7 +65,20 @@ export async function createTeamInvite(req: IncomingMessage, res: ServerResponse
     createdAt: ctx.now(),
     expiresAt: ctx.now() + INVITE_TTL_MS,
   };
+  // Stored first, so a mailed link always has a row behind it. A failed send takes the row back.
   await ctx.stores.teams.saveInvite(invite);
+  try {
+    await ctx.mailer.send({
+      to: email,
+      subject: "You are invited to a MuteScroll team",
+      text: `${owner.email} invited you to their MuteScroll team.\n\nJoin the team:\n${ctx.config.webOrigin}/team/join?token=${encodeURIComponent(token)}\n\nSign in with ${email} to accept. This link works once and expires in 7 days.\nIf you did not expect this, you can ignore it.\n`,
+    });
+  } catch (error) {
+    await ctx.stores.teams.removeInvite(owner.id, invite.id).catch(() => undefined);
+    if (error instanceof MailNotConfiguredError) throw emailNotConfigured();
+    if (error instanceof MailDeliveryError) throw new ApiError(502, "unavailable", "Email could not be sent. Try again in a few minutes.");
+    throw error;
+  }
   sendJson(res, 201, { invite: inviteView(invite) });
 }
 

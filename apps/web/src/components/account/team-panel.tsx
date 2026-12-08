@@ -182,14 +182,25 @@ function OwnerView({ owned, pending, email, onEmail, onInvite, onRemove, onRevok
   const { total, used } = owned.seats;
   const free = Math.max(0, total - used - owned.invites.length);
   const over = owned.members.filter((member) => member.status === "over_limit").length;
+  // The API reports no seats once this account is off Team but still has people or invites to clear.
+  const paused = total === 0;
 
   return (
     <>
-      <p className="team-seats">
-        {used} of {total} seats used
-      </p>
-      <p className="usage-meta">Everyone in the team uses this account&rsquo;s credits and shares one transcript library.</p>
-      {over === 0 ? null : (
+      {paused ? (
+        <p className="team-warning" role="status">
+          This account is not on Team now, so the team is paused. Everyone listed here is on their own plan and credits. You can still
+          remove members and revoke invites.
+        </p>
+      ) : (
+        <>
+          <p className="team-seats">
+            {used} of {total} seats used
+          </p>
+          <p className="usage-meta">Everyone in the team uses this account&rsquo;s credits and shares one transcript library.</p>
+        </>
+      )}
+      {over === 0 || paused ? null : (
         <p className="team-warning" role="status">
           The team has more members than seats. Anyone marked &ldquo;Over the seat limit&rdquo; is on their own plan and credits until you
           remove a member or add a seat.
@@ -209,7 +220,7 @@ function OwnerView({ owned, pending, email, onEmail, onInvite, onRemove, onRevok
             <div className="team-who">
               <span className="team-email">{member.email}</span>
               <span className="team-detail">
-                {member.status === "over_limit" ? "Over the seat limit" : member.joined_at === "" ? "Member" : `Joined ${formatDay(member.joined_at)}`}
+                {paused ? "Paused" : member.status === "over_limit" ? "Over the seat limit" : member.joined_at === "" ? "Member" : `Joined ${formatDay(member.joined_at)}`}
               </span>
             </div>
             <button
@@ -251,7 +262,9 @@ function OwnerView({ owned, pending, email, onEmail, onInvite, onRemove, onRevok
       )}
 
       <h3 className="team-subtitle">Invite a member</h3>
-      {free === 0 ? (
+      {paused ? (
+        <p className="usage-meta">Invites are sent from an account on the Team plan.</p>
+      ) : free === 0 ? (
         <p className="usage-meta">Every seat is in use or has a pending invite. Remove a member, revoke an invite, or add a seat to invite someone.</p>
       ) : (
         <form className="team-invite" onSubmit={onInvite}>
