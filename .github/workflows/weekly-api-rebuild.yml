@@ -1,0 +1,74 @@
+name: Weekly API rebuild
+
+# The media worker installs yt-dlp as "at least" a version, so the image only picks up a newer
+# yt-dlp when it is rebuilt. Hosts change often and an old yt-dlp stops reading links it used to
+# read. This rebuilds and redeploys mutescroll-api from main once a week, after the worker tests
+# pass against the newest yt-dlp.
+#
+# Needs the repository secret RAILWAY_TOKEN: a Railway project token for the production
+# environment of the mutescroll project. Without it the deploy job is skipped.
+
+on:
+  schedule:
+    - cron: "17 3 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-api-rebuild
+  cancel-in-progress: false
+
+jobs:
+  worker-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --upgrade -e "workers/media[dev]"
+      - run: pip show yt-dlp | grep -i '^version'
+      - run: python -m pytest workers/media
+
+  deploy:
+    needs: worker-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+    steps:
+      - name: Check for the deploy token
+        id: token
+        run: |
+          if [ -z "$RAILWAY_TOKEN" ]; then
+            echo "RAILWAY_TOKEN is not set; skipping the deploy."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.present == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.token.outputs.present == 'true'
+        with:
+          node-version: 22
+      # The image caches the worker install layer by the contents of workers/media. A dated,
+      # uncommitted file changes that layer so pip resolves yt-dlp again.
+      - name: Refresh the worker layer
+        if: steps.token.outputs.present == 'true'
+        run: date -u +%Y-%m-%d > workers/media/.build-stamp
+      - name: Deploy mutescroll-api
+        if: steps.token.outputs.present == 'true'
+        run: npx --yes @railway/cli@latest up --ci --service mutescroll-api
+      - name: Health check
+        if: steps.token.outputs.present == 'true'
+        run: |
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' https://api.mutescroll.xyz/healthz || true)
+            if [ "$code" = "200" ]; then echo "healthz 200"; exit 0; fi
+            sleep 15
+          done
+          echo "healthz did not return 200"; exit 1
