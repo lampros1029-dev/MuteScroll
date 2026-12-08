@@ -105,6 +105,7 @@ describe("migration files", () => {
       "011_job_client.sql",
       "012_job_outcomes.sql",
       "013_operator_flag.sql",
+      "014_teams.sql",
     ]);
     const [first] = migrations;
     const onDisk = await readFile(join(MIGRATIONS_DIR, "001_init.sql"), "utf8");
@@ -139,6 +140,23 @@ describe("migration files", () => {
       .replace(/\s+/g, " ")
       .trim();
     expect(statements).toBe("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_operator BOOLEAN NOT NULL DEFAULT FALSE;");
+  });
+
+  it("adds teams additively: new tables and one nullable job column, and nothing is dropped or rewritten", async () => {
+    const migrations = await loadMigrations();
+    const teams = migrations.find((migration) => migration.name === "014_teams.sql");
+    const statements = (teams?.sql ?? "")
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("--"))
+      .join(" ")
+      // A foreign key's ON DELETE rule is not a DELETE statement.
+      .replace(/ON DELETE (CASCADE|SET NULL)/g, "");
+    expect(statements).toContain("CREATE TABLE IF NOT EXISTS team_members");
+    expect(statements).toContain("CREATE TABLE IF NOT EXISTS team_invites");
+    expect(statements).toContain("ADD COLUMN IF NOT EXISTS team_owner_id");
+    expect(statements).not.toMatch(/\b(DROP|DELETE|TRUNCATE|UPDATE|RENAME)\b/);
+    expect(statements).not.toMatch(/ALTER TABLE (?!jobs\s+ADD COLUMN IF NOT EXISTS)/);
+    expect(statements.match(/CREATE (TABLE|INDEX) (?!IF NOT EXISTS)/g)).toBeNull();
   });
 
   describe("with a scratch directory", () => {
