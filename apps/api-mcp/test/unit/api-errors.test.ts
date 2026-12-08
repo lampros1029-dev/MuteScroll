@@ -77,6 +77,15 @@ describe("failureError", () => {
     expect(error.message).toBe(copyFor("quota_exceeded", { plansUrl: PLANS, resetsAt: new Date("2026-11-01T00:00:00Z") }).message);
   });
 
+  it("states the length limit on too_long when the caller's limit is known", () => {
+    const known = failureError("too_long", { plansUrl: PLANS, payer: "account", limitSeconds: 3600 });
+    expect(known.status).toBe(413);
+    expect(known.message).toContain("the 1-hour limit");
+    expect(errorBody(known)).toMatchObject({ code: "too_long", limit_seconds: 3600 });
+    expect(errorBody(failureError("too_long", { plansUrl: PLANS, payer: "account" }))).not.toHaveProperty("limit_seconds");
+    expect(errorBody(failureError("no_speech", { plansUrl: PLANS, payer: "account", limitSeconds: 3600 }))).not.toHaveProperty("limit_seconds");
+  });
+
   it("sends Retry-After with rate limits and quota refusals", () => {
     const limited = failureError("rate_limited", { plansUrl: PLANS, payer: "anonymous", retryAfterSeconds: 42 });
     expect(limited.status).toBe(429);

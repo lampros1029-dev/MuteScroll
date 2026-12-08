@@ -24,6 +24,10 @@ const errorSchema = z.object({
   upload_url: z.string().optional(),
   resets_at: z.string().optional(),
   retry_after_seconds: z.number().optional(),
+  limit_seconds: z
+    .number()
+    .optional()
+    .describe("On too_long: the longest video this caller can transcribe in one request, in seconds."),
 });
 
 const sourceSchema = z.object({

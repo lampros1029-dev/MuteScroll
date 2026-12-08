@@ -147,6 +147,11 @@ export class TranscriptionService {
     return this.deps.uploads.issue(jobId);
   }
 
+  /** The longest video this caller can transcribe in one request, in seconds. */
+  maxVideoSecondsFor(caller: Caller): number {
+    return this.maxSecondsFor(caller);
+  }
+
   listLibrary(userId: string, page: PageRequest): Promise<JobSummary[]> {
     return this.deps.store.listForUser(userId, page);
   }

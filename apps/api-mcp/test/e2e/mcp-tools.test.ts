@@ -210,6 +210,21 @@ describe("transcribe_video", () => {
 });
 
 describe("get_transcription", () => {
+  it("states the caller's length limit for a video that was too long, on both tools", async () => {
+    const worker = new FakeWorker(async () => {
+      throw new MediaWorkerError("too_long");
+    });
+    const s = await start({ MEDIA_MAX_SECONDS: "5400" }, worker);
+    const first = await call(s, "transcribe_video", { url: sampleUrl() });
+    expect(first.output.error).toMatchObject({ code: "too_long", limit_seconds: 5400 });
+    expect(first.output.error?.message).toContain("the 1-hour 30-minute limit");
+    expect(first.output.error?.message).not.toMatch(/checkout|\/pricing|upgrade/i);
+
+    const later = await call(s, "get_transcription", { job_id: first.output.job_id ?? "" });
+    expect(later.output.error).toMatchObject({ code: "too_long", limit_seconds: 5400 });
+    expect(later.output.error?.message).toBe(first.output.error?.message);
+  });
+
   it("reports not_found for an unknown job_id without echoing it", async () => {
     const s = await start();
     const result = await call(s, "get_transcription", { job_id: "job_does_not_exist" });

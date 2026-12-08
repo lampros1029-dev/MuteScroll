@@ -166,6 +166,28 @@ describe.each(STORE_MODES)("REST transcriptions on $name stores", (mode) => {
     expect(worker.requests[1]?.maxSeconds).toBe(7200);
   });
 
+  it("tells a caller their own length limit when a video is too long", async () => {
+    const worker = new FakeWorker(async () => {
+      throw new MediaWorkerError("too_long");
+    });
+    const server = await start({}, worker);
+    const account = await signUp(server);
+
+    const free = await transcribe(server, sampleUrl("lllllllll01"), account);
+    expect(free.status).toBe(413);
+    expect(free.body.error).toMatchObject({ code: "too_long", limit_seconds: 600 });
+    expect(free.body.error.message).toContain("the 10-minute limit");
+
+    const anonymous = await transcribe(server, sampleUrl("lllllllll02"));
+    expect(anonymous.body.error).toMatchObject({ code: "too_long", limit_seconds: 7200 });
+    expect(anonymous.body.error.message).toContain("the 2-hour limit");
+
+    const library = await api(server, "/v1/library", { headers: { cookie: account.cookie } });
+    const jobId = library.body.items[0].id as string;
+    const later = await api(server, `/v1/transcriptions/${jobId}`, { headers: { cookie: account.cookie } });
+    expect(later.body).toMatchObject({ status: "failed", error: { code: "too_long", limit_seconds: 600 } });
+  });
+
   it("answers an unknown job id with 404 without echoing it", async () => {
     const server = await start();
     const result = await api(server, "/v1/transcriptions/job_does_not_exist");

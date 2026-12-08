@@ -15,6 +15,8 @@ export interface CopyOptions {
   readonly plansUrl: string;
   readonly retryAfterSeconds?: number;
   readonly resetsAt?: Date;
+  /** The length limit that applied to the caller, for `too_long`. */
+  readonly limitSeconds?: number;
 }
 
 export interface FailureCopy {
@@ -74,7 +76,7 @@ function messageFor(code: ToolErrorCode, options: CopyOptions): string {
     case "live_stream":
       return "Reason: this link is a live stream, and live streams can't be transcribed yet. Nothing was charged. Try again after the stream ends, or upload a recording.";
     case "too_long":
-      return `Reason: this video is longer than the limit for one transcription on this account. Nothing was charged. Plan details: ${options.plansUrl}. You can also upload a shorter file.`;
+      return `Reason: this video is longer than the ${limitPhrase(options.limitSeconds)} for one transcription on this account. Nothing was charged. Plan details: ${options.plansUrl}. You can also upload a shorter file.`;
     case "no_audio_track":
       return "Reason: the video was fetched, but it has no audio track, so there is nothing to transcribe. Nothing was charged.";
     case "no_speech":
@@ -98,6 +100,21 @@ function messageFor(code: ToolErrorCode, options: CopyOptions): string {
       throw new Error(`Unhandled tool error code: ${String(unreachable)}`);
     }
   }
+}
+
+function limitPhrase(limitSeconds: number | undefined): string {
+  const limit = limitSeconds === undefined ? null : formatLimit(limitSeconds);
+  return limit === null ? "limit" : `${limit} limit`;
+}
+
+/** "10-minute", "3-hour", "1-hour 30-minute": whole minutes, rounded down. Null when there is nothing sensible to say. */
+export function formatLimit(limitSeconds: number): string | null {
+  if (!Number.isFinite(limitSeconds) || limitSeconds < 60) return null;
+  const minutes = Math.floor(limitSeconds / 60);
+  if (minutes < 60) return `${minutes}-minute`;
+  const rest = minutes % 60;
+  const hours = `${Math.floor(minutes / 60)}-hour`;
+  return rest === 0 ? hours : `${hours} ${rest}-minute`;
 }
 
 function formatReset(resetsAt: Date | undefined): string {

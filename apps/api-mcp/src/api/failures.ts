@@ -1,7 +1,7 @@
 import type { Caller } from "../caller.js";
 import type { AppContext } from "../context.js";
 import type { Job } from "../jobs/types.js";
-import { uploadUrlFor } from "../mcp/job-output.js";
+import { lengthLimitFor, uploadUrlFor } from "../mcp/job-output.js";
 import { offersUpload } from "../mcp/messages.js";
 import { failureError, type ApiError, type FailureContext } from "./errors.js";
 
@@ -29,7 +29,8 @@ export function rateLimited(ctx: AppContext, caller: Caller, retryAfterMs: numbe
 export function jobFailure(ctx: AppContext, caller: Caller, job: Job): ApiError {
   const code = job.failure ?? "worker_failed";
   const uploadUrl = offersUpload(code) ? uploadUrlFor(ctx, job.id) : undefined;
-  return failureError(code, { ...contextFor(ctx, caller), uploadUrl });
+  const limitSeconds = code === "too_long" ? lengthLimitFor(ctx, caller, job) : undefined;
+  return failureError(code, { ...contextFor(ctx, caller), uploadUrl, ...(limitSeconds === undefined ? {} : { limitSeconds }) });
 }
 
 export function invalidLanguage(ctx: AppContext): ApiError {

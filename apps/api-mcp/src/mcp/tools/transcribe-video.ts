@@ -41,5 +41,5 @@ export async function runTranscribeVideo(ctx: AppContext, caller: Caller, args: 
   }
 
   const latest = await ctx.service.waitForSettled(outcome.job.id, ctx.config.toolWaitMs, POLL_INTERVAL_MS);
-  return jobOutput(ctx, latest ?? outcome.job, await ctx.billing.remaining(caller));
+  return jobOutput(ctx, latest ?? outcome.job, await ctx.billing.remaining(caller), caller);
 }

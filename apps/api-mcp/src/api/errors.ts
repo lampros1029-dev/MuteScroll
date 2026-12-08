@@ -124,7 +124,7 @@ export function statusFor(code: ApiErrorCode, payer: Payer = "account"): number 
   return STATUS[code];
 }
 
-/** A failure the REST API returns as `{ error: { code, message, upload_url? } }`. Messages are safe to show. */
+/** A failure the REST API returns as `{ error: { code, message, upload_url?, limit_seconds? } }`. Messages are safe to show. */
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -132,6 +132,8 @@ export class ApiError extends Error {
     message: string,
     readonly uploadUrl?: string,
     readonly headers: OutgoingHttpHeaders = {},
+    /** The caller's length limit, on `too_long` only. */
+    readonly limitSeconds?: number,
   ) {
     super(message);
     this.name = "ApiError";
@@ -145,14 +147,18 @@ export interface FailureContext {
   readonly uploadUrl?: string;
   readonly resetsAt?: Date;
   readonly retryAfterSeconds?: number;
+  /** Length limit for the caller. Only reported with `too_long`. */
+  readonly limitSeconds?: number;
 }
 
 /** Maps a transcription or URL failure to its API error, using the shared PRD 13 copy. */
 export function failureError(code: ToolErrorCode, context: FailureContext): ApiError {
+  const limitSeconds = code === "too_long" ? context.limitSeconds : undefined;
   const copy = copyFor(code, {
     plansUrl: context.plansUrl,
     ...(context.resetsAt === undefined ? {} : { resetsAt: context.resetsAt }),
     ...(context.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: context.retryAfterSeconds }),
+    ...(limitSeconds === undefined ? {} : { limitSeconds }),
   });
   const apiCode = CODE_FOR_TOOL_ERROR[code];
   const headers: OutgoingHttpHeaders = context.retryAfterSeconds === undefined ? {} : { "retry-after": String(context.retryAfterSeconds) };
@@ -162,6 +168,7 @@ export function failureError(code: ToolErrorCode, context: FailureContext): ApiE
     copy.message,
     copy.offerUpload ? context.uploadUrl : undefined,
     headers,
+    limitSeconds,
   );
 }
 
@@ -170,11 +177,12 @@ export function internalError(): ApiError {
 }
 
 /** The `error` member of every REST error body. */
-export function errorBody(error: ApiError): { code: ApiErrorCode; message: string; upload_url?: string } {
+export function errorBody(error: ApiError): { code: ApiErrorCode; message: string; upload_url?: string; limit_seconds?: number } {
   return {
     code: error.code,
     message: error.message,
     ...(error.uploadUrl === undefined ? {} : { upload_url: error.uploadUrl }),
+    ...(error.limitSeconds === undefined ? {} : { limit_seconds: error.limitSeconds }),
   };
 }
 

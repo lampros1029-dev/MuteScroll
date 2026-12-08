@@ -9,6 +9,8 @@ export interface FailureDetails {
   readonly uploadUrl?: string;
   readonly resetsAt?: Date;
   readonly retryAfterSeconds?: number;
+  /** Length limit for the caller. Only reported with `too_long`. */
+  readonly limitSeconds?: number;
   readonly plansUrl: string;
 }
 
@@ -36,10 +38,12 @@ export function completedOutput(job: Job, quotaRemaining?: number): ToolOutput |
 }
 
 export function failureOutput(code: ToolErrorCode, details: FailureDetails): ToolOutput {
+  const limitSeconds = code === "too_long" ? details.limitSeconds : undefined;
   const copy = copyFor(code, {
     plansUrl: details.plansUrl,
     ...(details.resetsAt === undefined ? {} : { resetsAt: details.resetsAt }),
     ...(details.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: details.retryAfterSeconds }),
+    ...(limitSeconds === undefined ? {} : { limitSeconds }),
   });
   return {
     status: "failed",
@@ -50,6 +54,7 @@ export function failureOutput(code: ToolErrorCode, details: FailureDetails): Too
       ...(details.uploadUrl !== undefined && copy.offerUpload ? { upload_url: details.uploadUrl } : {}),
       ...(details.resetsAt === undefined ? {} : { resets_at: details.resetsAt.toISOString() }),
       ...(details.retryAfterSeconds === undefined ? {} : { retry_after_seconds: details.retryAfterSeconds }),
+      ...(limitSeconds === undefined ? {} : { limit_seconds: limitSeconds }),
     },
   };
 }

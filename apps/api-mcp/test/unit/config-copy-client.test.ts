@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import { ConfigError, loadConfig } from "../../src/config.js";
 import { clientKeyFor } from "../../src/http/client-key.js";
-import { copyFor, offersUpload, type ToolErrorCode } from "../../src/mcp/messages.js";
+import { copyFor, formatLimit, offersUpload, type ToolErrorCode } from "../../src/mcp/messages.js";
 import { normalizeLanguage } from "../../src/mcp/tools/transcribe-video.js";
 import { WORKER_ERROR_CODES } from "../../src/worker/types.js";
 
@@ -101,6 +101,26 @@ describe("tool failure copy (PRD 13)", () => {
     expect(quota.message).toContain("Tue, 13 Oct 2026 10:00:00 GMT");
     expect(quota.message).not.toMatch(/checkout|paddle|stripe/i);
     expect(copyFor("too_long", { plansUrl: PLANS }).message).toContain(PLANS);
+  });
+
+  it("states the length limit in plain words when it is known", () => {
+    expect(formatLimit(600)).toBe("10-minute");
+    expect(formatLimit(3600)).toBe("1-hour");
+    expect(formatLimit(3 * 3600)).toBe("3-hour");
+    expect(formatLimit(5400)).toBe("1-hour 30-minute");
+    expect(formatLimit(659)).toBe("10-minute");
+    expect(formatLimit(30)).toBeNull();
+    expect(formatLimit(Number.NaN)).toBeNull();
+
+    const free = copyFor("too_long", { plansUrl: PLANS, limitSeconds: 600 }).message;
+    expect(free).toContain("longer than the 10-minute limit for one transcription");
+    expect(free).toContain(PLANS);
+    expect(free).not.toMatch(/checkout|upgrade|\$|€/i);
+    expect(copyFor("too_long", { plansUrl: PLANS, limitSeconds: 3 * 3600 }).message).toContain("the 3-hour limit");
+
+    const unknown = "Reason: this video is longer than the limit for one transcription on this account.";
+    expect(copyFor("too_long", { plansUrl: PLANS }).message.startsWith(unknown)).toBe(true);
+    expect(copyFor("too_long", { plansUrl: PLANS, limitSeconds: 0 }).message.startsWith(unknown)).toBe(true);
   });
 });
 

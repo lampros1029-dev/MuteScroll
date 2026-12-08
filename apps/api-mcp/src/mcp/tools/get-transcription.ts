@@ -11,5 +11,5 @@ import type { ToolOutput } from "../schemas.js";
 export async function runGetTranscription(ctx: AppContext, caller: Caller, jobId: string): Promise<ToolOutput> {
   const job = await ctx.service.getVisible(jobId, viewerOf(caller));
   if (job === undefined) return failureOutput("not_found", { plansUrl: ctx.config.plansUrl });
-  return jobOutput(ctx, job);
+  return jobOutput(ctx, job, undefined, caller);
 }

@@ -6,7 +6,7 @@ There are no CORS headers: call the API from the web app's own origin, or throug
 Every error, on every `/v1` route, has this shape:
 
 ```json
-{ "error": { "code": "unsupported_url", "message": "Human-readable, safe to show.", "upload_url": "only for retrieval failures" } }
+{ "error": { "code": "unsupported_url", "message": "Human-readable, safe to show.", "upload_url": "only for retrieval failures", "limit_seconds": "only for too_long, when known" } }
 ```
 
 Messages are copy from `apps/api-mcp/src/mcp/messages.ts` (PRD 13). Responses never include stack traces, upstream text or internal ids.
@@ -113,7 +113,7 @@ An identical request from the same account, or from anonymous callers, returns t
 
 - `200` completed `{ "status": "completed", "job_id", "transcription" }`
 - `202` processing `{ "status": "processing", "job_id" }`
-- `200` failed `{ "status": "failed", "error": { code, message, upload_url? } }`. A failed job is a 200 here, not an error.
+- `200` failed `{ "status": "failed", "error": { code, message, upload_url?, limit_seconds? } }`. A failed job is a 200 here, not an error.
 - `404` for unknown ids and for jobs the caller may not see.
 
 ### `DELETE /v1/transcriptions/:job_id`

@@ -18,6 +18,18 @@ describe("failure reasons", () => {
   });
 });
 
+describe("length limit", () => {
+  it("carries limit_seconds on too_long only, and fits the output schema", () => {
+    const output = failureOutput("too_long", { jobId: JOB_ID, plansUrl: PLANS, limitSeconds: 600 });
+    expect(output.error?.limit_seconds).toBe(600);
+    expect(output.error?.message).toContain("the 10-minute limit");
+    expect(toolOutputSchema.parse(output)).toEqual(output);
+
+    expect(failureOutput("too_long", { plansUrl: PLANS }).error).not.toHaveProperty("limit_seconds");
+    expect(failureOutput("retrieval_failed", { plansUrl: PLANS, limitSeconds: 600 }).error).not.toHaveProperty("limit_seconds");
+  });
+});
+
 describe("upload fallback text", () => {
   it("includes the job_id the upload completes, at the top level of structured content", () => {
     const output = failureOutput("blocked_bot_check", { jobId: JOB_ID, plansUrl: PLANS, uploadUrl: UPLOAD });
