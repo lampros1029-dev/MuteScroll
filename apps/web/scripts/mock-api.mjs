@@ -10,7 +10,10 @@
  *   async-fail      202, then the job reports failed with retrieval_failed
  *   no-speech       202, then the job reports failed with no_speech
  *   quota           429 quota_exceeded
- *   too-long        413 too_long
+ *   too-long        413 too_long with limit_seconds
+ *   blocked         502 blocked_bot_check with upload_url
+ *   login           502 private_or_login_required with upload_url
+ *   timeout         500 internal (the transcription ran out of time)
  *   rate            429 rate_limited
  * Without ?mock the link completes at once. Uploads take 4 s; a filename containing "fail" fails.
  */
@@ -23,6 +26,8 @@ const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const MAX_JSON_BYTES = 64 * 1024;
 const ACCEPTED_EXTENSIONS = new Set(["mp4", "mov", "webm", "m4a", "mp3", "wav"]);
 const PLANS_URL = "https://mutescroll.xyz/plans";
+
+const RETRIEVAL_FAILED = "Reason: MuteScroll could not fetch a video from this link. The hosting site returned no readable video or audio: the link may not open a single video, the site may not be one MuteScroll can read, or the fetch failed. Nothing was charged. Check that the link opens the video itself, or use the one-time upload path.";
 
 const jobs = new Map();
 
@@ -252,10 +257,19 @@ async function handleTranscriptions(req, res) {
     return sendError(res, 429, "rate_limited", "Too many requests in a short time. Try again in 30 seconds.");
   }
   if (mode === "too-long") {
-    return sendError(res, 413, "too_long", `This video is 2 h 10 min; your current plan supports up to 60 min per video. Plan details: ${PLANS_URL}`);
+    return sendError(res, 413, "too_long", `Reason: this video is longer than the 1-hour limit for one transcription on this account. Nothing was charged. Plan details: ${PLANS_URL}. You can also upload a shorter file.`, { upload_url: uploadLink(), limit_seconds: 3600 });
+  }
+  if (mode === "blocked") {
+    return sendError(res, 502, "blocked_bot_check", "Reason: the site that hosts this video stopped MuteScroll's server with an automated-access check, so the link could not be read. This is a block on this link, not a problem with the account or its credits, and nothing was charged. MuteScroll does not sign in or bypass that check. Use the one-time upload path: upload the video or audio file and it is transcribed the same way.", { upload_url: uploadLink() });
+  }
+  if (mode === "login") {
+    return sendError(res, 502, "private_or_login_required", "Reason: the site that hosts this video asked for a sign-in or special access before serving it. That happens with private, members-only, and age-restricted videos, and with some videos that play in a browser but are closed to automated readers. MuteScroll does not sign in or bypass access controls. Nothing was charged. Use the one-time upload path.", { upload_url: uploadLink() });
+  }
+  if (mode === "timeout") {
+    return sendError(res, 500, "internal", "Reason: the transcription ran out of time before it finished, which can happen with long or slow-to-fetch videos. You weren't charged for this. Try again in a few minutes, or upload a shorter file.");
   }
   if (mode === "fail-retrieval") {
-    return sendError(res, 502, "retrieval_failed", "I couldn't retrieve this video right now. If you can see it, upload the file here and I'll transcribe it with the same quality.", { upload_url: uploadLink() });
+    return sendError(res, 502, "retrieval_failed", RETRIEVAL_FAILED, { upload_url: uploadLink() });
   }
 
   if (!isPublicLink(url)) {
@@ -264,11 +278,11 @@ async function handleTranscriptions(req, res) {
   const transcription = buildTranscription({ ...PUBLIC_FIXTURE, metadata: { ...PUBLIC_FIXTURE.metadata } });
 
   if (mode === "async-fail") {
-    const jobId = newJob(failedOutcome("retrieval_failed", "I couldn't retrieve this video right now.", uploadLink()), 3000);
+    const jobId = newJob(failedOutcome("retrieval_failed", RETRIEVAL_FAILED, uploadLink()), 3000);
     return sendJson(res, 202, { status: "processing", job_id: jobId });
   }
   if (mode === "no-speech") {
-    const jobId = newJob(failedOutcome("no_speech", "I processed the video but found no meaningful speech (music or sound only)."), 3000);
+    const jobId = newJob(failedOutcome("no_speech", "Reason: the video was fetched, but no meaningful speech was found in it (music or sound only). Nothing was charged."), 3000);
     return sendJson(res, 202, { status: "processing", job_id: jobId });
   }
   if (mode === "slow") {
@@ -365,7 +379,7 @@ async function handleUpload(req, res) {
   }
 
   if (fileName.toLowerCase().includes("fail")) {
-    const jobId = newJob(failedOutcome("asr_error", "The speech recognition step failed. Failed jobs never use credits."), 4000);
+    const jobId = newJob(failedOutcome("asr_error", "Reason: the video was fetched, but the speech-recognition step failed. This is a temporary fault on MuteScroll's side, not a problem with the link. You weren't charged for this. Try again in a few minutes."), 4000);
     return sendJson(res, 202, { status: "processing", job_id: jobId });
   }
   const jobId = newJob(completedOutcome(uploadFixture(fileName)), 4000);

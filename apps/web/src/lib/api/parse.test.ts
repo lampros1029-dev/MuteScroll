@@ -60,6 +60,13 @@ describe("parseOutcome", () => {
     });
   });
 
+  it("reads the length limit on too_long, and ignores one that is not a number", () => {
+    const outcome = parseOutcome(413, { error: { code: "too_long", message: "Too long.", limit_seconds: 600 } });
+    expect(outcome).toEqual({ kind: "error", failure: { status: 413, code: "too_long", message: "Too long.", limitSeconds: 600 } });
+    const bad = parseOutcome(413, { error: { code: "too_long", message: "Too long.", limit_seconds: "600" } });
+    expect(bad).toEqual({ kind: "error", failure: { status: 413, code: "too_long", message: "Too long." } });
+  });
+
   it("falls back to status codes when the body is not JSON", () => {
     expect(parseOutcome(413, undefined)).toEqual({
       kind: "error",

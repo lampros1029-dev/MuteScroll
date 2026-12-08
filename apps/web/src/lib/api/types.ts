@@ -48,6 +48,8 @@ export interface Failure {
   code: string;
   message: string;
   uploadUrl?: string;
+  /** On `too_long`: the longest video this caller can transcribe in one request, when the API says. */
+  limitSeconds?: number;
 }
 
 /** Result of one job request: POST /transcriptions, GET /transcriptions/:id or POST /uploads. */

@@ -57,12 +57,13 @@ describe("TryClient", () => {
     );
   });
 
-  it("shows the API message and an upload box when retrieval fails", async () => {
+  it("shows the reason and an upload box when retrieval fails", async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse(502, {
         error: {
           code: "retrieval_failed",
-          message: "I couldn't retrieve this video right now. Upload the file here.",
+          message:
+            "Reason: MuteScroll could not fetch a video from this link. The hosting site returned no readable video or audio: the link may not open a single video, the site may not be one MuteScroll can read, or the fetch failed. Nothing was charged. Check that the link opens the video itself, or use the one-time upload path.",
           upload_url: "https://api.example/upload/token",
         },
       }),
@@ -72,8 +73,9 @@ describe("TryClient", () => {
     fireEvent.change(screen.getByLabelText("Video link"), { target: { value: "https://example.com/video/123456789" } });
     fireEvent.click(screen.getByRole("button", { name: "Transcribe" }));
 
-    expect(await screen.findByRole("heading", { level: 2, name: "We couldn't retrieve this video" })).toBeTruthy();
-    expect(screen.getByRole("alert").textContent).toContain("I couldn't retrieve this video right now.");
+    expect(await screen.findByRole("heading", { level: 2, name: "We couldn't fetch a video from this link" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("The site returned no video or audio we could read.");
+    expect(screen.getByRole("alert").textContent).not.toContain("Reason:");
     expect(screen.getByRole("heading", { level: 2, name: "Upload the file instead" })).toBeTruthy();
     expect(document.querySelector('input[type="file"]')).not.toBeNull();
     expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();

@@ -96,7 +96,14 @@ function parseFailure(status: number, raw: unknown): Failure {
   const code = typeof raw["code"] === "string" && raw["code"] !== "" ? raw["code"] : codeFromStatus(status);
   const message = typeof raw["message"] === "string" ? raw["message"] : "";
   const uploadUrl = typeof raw["upload_url"] === "string" ? raw["upload_url"] : undefined;
-  return uploadUrl === undefined ? { status, code, message } : { status, code, message, uploadUrl };
+  const limitSeconds = finiteNumber(raw["limit_seconds"]);
+  return {
+    status,
+    code,
+    message,
+    ...(uploadUrl === undefined ? {} : { uploadUrl }),
+    ...(limitSeconds === null ? {} : { limitSeconds }),
+  };
 }
 
 /**

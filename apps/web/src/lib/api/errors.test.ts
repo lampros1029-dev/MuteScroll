@@ -19,7 +19,7 @@ describe("describeFailure", () => {
     const retrieval = describeFailure({ status: 502, code: "retrieval_failed", message: "" });
     expect(retrieval.offerUpload).toBe(true);
     expect(retrieval.retryable).toBe(true);
-    expect(retrieval.message).toBe("I couldn't retrieve this video right now.");
+    expect(retrieval.message).toContain("The site returned no video or audio we could read.");
 
     const withLink = describeFailure({ status: 400, code: "invalid_url", message: "", uploadUrl: "https://x/upload/abc" });
     expect(withLink.offerUpload).toBe(true);
@@ -30,6 +30,47 @@ describe("describeFailure", () => {
     expect(quota.link).toEqual({ href: "/plans", label: "See plans and limits" });
     expect(quota.offerUpload).toBe(false);
     expect(describeFailure({ status: 413, code: "too_long", message: "" }).link?.href).toBe("/plans");
+  });
+
+  it("gives a blocked link, a failed fetch and an access wall different reasons, in the site's own words", () => {
+    const codes = ["blocked_bot_check", "retrieval_failed", "private_or_login_required", "unavailable", "drm_protected", "asr_error"];
+    const views = codes.map((code) =>
+      describeFailure({ status: 502, code, message: "Reason: the API wording, written for an assistant. Nothing was charged. Use the one-time upload path." }),
+    );
+    expect(new Set(views.map((view) => view.message)).size).toBe(codes.length);
+    expect(new Set(views.map((view) => view.title)).size).toBe(codes.length);
+    for (const view of views) {
+      const text = `${view.title} ${view.message} ${view.nextStep}`;
+      expect(text).not.toMatch(/Reason:|the API wording/);
+      expect(text).not.toMatch(/any public video link|youtube|tiktok|instagram|facebook|cookie/i);
+    }
+    expect(views[0]?.message).toContain("automated-access check");
+    expect(views[0]?.message).toContain("not a problem with your account");
+    expect(views[0]?.nextStep).toContain("does not sign in or bypass");
+    expect(views[2]?.nextStep).toContain("does not sign in or bypass access controls");
+    expect(views[5]?.message).toContain("speech-recognition step failed");
+  });
+
+  it("says what happened on an internal failure, without the assistant prefix or a repeated next step", () => {
+    const timeout = describeFailure({
+      status: 500,
+      code: "internal",
+      message:
+        "Reason: the transcription ran out of time before it finished, which can happen with long or slow-to-fetch videos. You weren't charged for this. Try again in a few minutes, or upload a shorter file.",
+    });
+    expect(timeout.message).toBe("The transcription ran out of time before it finished, which can happen with long or slow-to-fetch videos.");
+    expect(timeout.nextStep).toBe("Failed jobs never use credits. Try again in a few minutes.");
+    expect(timeout.retryable).toBe(true);
+  });
+
+  it("states the length limit when the API supplies it", () => {
+    const tenMinutes = describeFailure({ status: 413, code: "too_long", message: "Reason: anything.", limitSeconds: 600 });
+    expect(tenMinutes.message).toBe("This video is longer than the 10-minute limit for one transcription. No credits were used.");
+    expect(describeFailure({ status: 413, code: "too_long", message: "", limitSeconds: 3 * 3600 }).message).toContain("the 3-hour limit");
+    expect(describeFailure({ status: 413, code: "too_long", message: "", limitSeconds: 5400 }).message).toContain("the 1-hour 30-minute limit");
+    expect(describeFailure({ status: 413, code: "too_long", message: "" }).message).toBe(
+      "This video is longer than the limit for one transcription. No credits were used.",
+    );
   });
 
   it("never offers a retry for input problems", () => {
