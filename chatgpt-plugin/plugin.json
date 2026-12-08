@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "mutescroll",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MuteScroll turns a public video link, or a file you upload, into timestamped text of the spoken words. It reads a public video link when it can reach it. Other links get a one-time upload path.",
   "author": {
     "name": "Labros Aggelopoulos",
@@ -37,7 +37,58 @@
       "review": {
         "commerce": false,
         "commerce_description": "This plugin does not take payment inside ChatGPT.",
-        "demo_recording_url": "https://youtu.be/QESSYKoxyHk"
+        "demo_recording_url": "https://youtu.be/QESSYKoxyHk",
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Connect the MuteScroll account, then give one public video link that MuteScroll can reach.",
+              "prompt": "Transcribe this public video link and return the full timestamped transcript.",
+              "tools_triggered": "transcribe_video",
+              "expected_behavior": "The full timestamped transcript, with confidence flags and exports. Uncertain words are flagged. Speakers are Speaker N. MuteScroll does not return video frames."
+            },
+            {
+              "description": "The public video link is still processing after the first request.",
+              "prompt": "The transcript is still processing. Return the full timestamped transcript when it is ready.",
+              "tools_triggered": "get_transcription",
+              "expected_behavior": "The full timestamped transcript once the job completes, with confidence flags and exports. MuteScroll does not return video frames."
+            },
+            {
+              "description": "The public video link cannot be reached.",
+              "prompt": "Transcribe this public video link. If it cannot be reached, use the one-time upload.",
+              "tools_triggered": "transcribe_video",
+              "expected_behavior": "The reply gives the one-time upload path. It does not return a transcript of video frames."
+            },
+            {
+              "description": "The reviewer uses the one-time upload after the link cannot be read.",
+              "prompt": "The link could not be reached. I uploaded the file. Return the full timestamped transcript.",
+              "tools_triggered": "get_transcription",
+              "expected_behavior": "The full timestamped transcript of the one-time upload, with confidence flags and exports. Speakers are Speaker N."
+            },
+            {
+              "description": "A reachable public video link has more than one speaker and some uncertain words.",
+              "prompt": "Transcribe this public video link. Keep every number and flag uncertain words.",
+              "tools_triggered": "transcribe_video",
+              "expected_behavior": "The full timestamped transcript. Speakers are Speaker N. Numbers are unchanged. Uncertain words are flagged. No video frames."
+            }
+          ],
+          "negative": [
+            {
+              "description": "The person asks for a summary. MuteScroll only returns a timestamped transcript.",
+              "prompt": "Summarize this public video link."
+            },
+            {
+              "description": "The person asks for a translation. MuteScroll does not translate.",
+              "prompt": "Translate this transcript into Greek."
+            },
+            {
+              "description": "The person asks for video frames. MuteScroll does not return video frames.",
+              "prompt": "Return the video frames from this public video link."
+            }
+          ]
+        }
+      },
+      "publication": {
+        "release_notes": "The product name stays MuteScroll. The publisher is the verified individual who operates the public site."
       }
     }
   }
