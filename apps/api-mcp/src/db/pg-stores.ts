@@ -6,6 +6,7 @@ import { PgAuthTokenStore } from "./pg-auth-tokens.js";
 import { PgBillingEventLog } from "./pg-billing-events.js";
 import { PgBillingLinkStore } from "./pg-billing-links.js";
 import { PgCreditLedger } from "./pg-credit-ledger.js";
+import { PgJobOutcomeStore } from "./pg-job-outcomes.js";
 import { PgJobStore } from "./pg-job-store.js";
 import { PgExternalIdentityStore } from "./pg-identities.js";
 import { PgApiKeyStore, PgSessionStore, PgUserStore } from "./pg-accounts.js";
@@ -37,6 +38,7 @@ export function createPostgresStores(options: PostgresStoresOptions): PostgresSt
   return {
     pool,
     jobs: new PgJobStore({ pool, ttl: options.ttl, now: options.now }),
+    jobOutcomes: new PgJobOutcomeStore(pool),
     users: new PgUserStore(pool),
     sessions: new PgSessionStore(pool),
     apiKeys: new PgApiKeyStore(pool),

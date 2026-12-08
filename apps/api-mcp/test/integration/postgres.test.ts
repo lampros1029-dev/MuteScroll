@@ -194,6 +194,29 @@ describe.skipIf(!POSTGRES_AVAILABLE)("Postgres stores against a real database", 
     }
   });
 
+  it("counts job outcomes per day, outcome and client, and keeps them when the jobs are pruned", async () => {
+    let clock = OCT_15;
+    const fixture = await openPostgresFixture(TTL, () => clock);
+    try {
+      const { jobs, jobOutcomes } = fixture.stores;
+      await jobs.createOrReuse({ id: "job_gone", key: "k-outcome", language: "auto", platform: null, ownerUserId: null });
+      await jobs.update("job_gone", { status: "failed", failure: "blocked_bot_check" });
+      await Promise.all(Array.from({ length: 10 }, () => jobOutcomes.record({ day: "2026-10-15", outcome: "blocked_bot_check", client: "web" })));
+      await jobOutcomes.record({ day: "2026-10-15", outcome: "succeeded", client: "claude" });
+      await jobOutcomes.record({ day: "2026-10-14", outcome: "succeeded", client: "web" });
+
+      clock = OCT_15 + 10 * TTL.failedMs;
+      expect(await jobs.pruneExpired()).toBe(1);
+      expect(await jobOutcomes.listSince("2026-10-15")).toEqual([
+        { day: "2026-10-15", outcome: "blocked_bot_check", client: "web", count: 10 },
+        { day: "2026-10-15", outcome: "succeeded", client: "claude", count: 1 },
+      ]);
+      expect(await jobOutcomes.listSince("2026-10-01")).toHaveLength(3);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   it("holds one account per address, case-insensitively, and rejects unknown plans in the database", async () => {
     const fixture = await openPostgresFixture(TTL, () => OCT_15);
     try {

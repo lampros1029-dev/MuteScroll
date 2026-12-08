@@ -5,6 +5,7 @@ import type { AppContext } from "../context.js";
 import { headerString } from "../http/headers.js";
 import { sendJson } from "../http/respond.js";
 import { deriveClientLabel, type ClientLabel } from "../jobs/client.js";
+import { utcDay } from "../jobs/job-outcomes.js";
 import { ApiError } from "./errors.js";
 
 const BEARER = /^Bearer\s+(\S+)$/i;
@@ -15,14 +16,61 @@ interface ClientTotal {
   readonly count: number;
 }
 
-/** GET /v1/admin/job-clients. 404 when ADMIN_STATS_TOKEN is unset. */
-export async function jobClientStats(req: IncomingMessage, res: ServerResponse, ctx: AppContext): Promise<void> {
+const DAY_MS = 24 * 60 * 60 * 1000;
+const OUTCOME_DAYS_DEFAULT = 14;
+const OUTCOME_DAYS_MAX = 90;
+
+interface DayTotal {
+  readonly day: string;
+  readonly total: number;
+  readonly succeeded: number;
+  readonly failed: number;
+}
+
+function requireAdminToken(req: IncomingMessage, ctx: AppContext): void {
   const configured = ctx.config.adminStatsToken;
   if (configured === undefined) throw new ApiError(404, "not_found", "No such endpoint.");
   const presented = BEARER.exec(headerString(req.headers.authorization) ?? "")?.[1];
   if (presented === undefined || !safeEqual(presented, configured)) {
     throw new ApiError(401, "unauthorized", "The admin token is not valid.");
   }
+}
+
+/**
+ * GET /v1/admin/job-outcomes?days=N. 404 when ADMIN_STATS_TOKEN is unset.
+ * Counts of finished jobs per UTC day, outcome (`succeeded` or the failure code) and client label,
+ * for today and the N-1 days before it. N defaults to 14 and is held between 1 and 90.
+ */
+export async function jobOutcomeStats(req: IncomingMessage, res: ServerResponse, ctx: AppContext, query: URLSearchParams): Promise<void> {
+  requireAdminToken(req, ctx);
+  const days = outcomeDays(query.get("days"));
+  const since = utcDay(ctx.now() - (days - 1) * DAY_MS);
+  const outcomes = await ctx.stores.jobOutcomes.listSince(since);
+
+  const byDay = new Map<string, DayTotal>();
+  for (const row of outcomes) {
+    const current = byDay.get(row.day) ?? { day: row.day, total: 0, succeeded: 0, failed: 0 };
+    const succeeded = row.outcome === "succeeded" ? row.count : 0;
+    byDay.set(row.day, {
+      day: row.day,
+      total: current.total + row.count,
+      succeeded: current.succeeded + succeeded,
+      failed: current.failed + row.count - succeeded,
+    });
+  }
+  const totals = [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day));
+  sendJson(res, 200, { days, since, outcomes, totals });
+}
+
+function outcomeDays(raw: string | null): number {
+  if (raw === null) return OUTCOME_DAYS_DEFAULT;
+  if (!/^\d{1,4}$/.test(raw)) throw new ApiError(400, "invalid_request", "days must be a whole number.");
+  return Math.min(OUTCOME_DAYS_MAX, Math.max(1, Number(raw)));
+}
+
+/** GET /v1/admin/job-clients. 404 when ADMIN_STATS_TOKEN is unset. */
+export async function jobClientStats(req: IncomingMessage, res: ServerResponse, ctx: AppContext): Promise<void> {
+  requireAdminToken(req, ctx);
 
   const facts = await ctx.stores.jobs.listClientFacts();
   const oauthClients = new Map<string, { readonly name: string; readonly redirectUris: readonly string[] }>();

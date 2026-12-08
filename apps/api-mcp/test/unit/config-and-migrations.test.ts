@@ -103,6 +103,7 @@ describe("migration files", () => {
       "009_billing_interval.sql",
       "010_attribution.sql",
       "011_job_client.sql",
+      "012_job_outcomes.sql",
     ]);
     const [first] = migrations;
     const onDisk = await readFile(join(MIGRATIONS_DIR, "001_init.sql"), "utf8");
@@ -121,6 +122,10 @@ describe("migration files", () => {
     const jobClient = migrations.find((migration) => migration.name === "011_job_client.sql");
     expect(jobClient?.sql).toContain("mcp_client_sessions");
     expect(jobClient?.sql).not.toContain("inet");
+    // Additive only: one new table, and no statement that changes or removes an existing one.
+    const jobOutcomes = migrations.find((migration) => migration.name === "012_job_outcomes.sql");
+    expect(jobOutcomes?.sql).toContain("CREATE TABLE IF NOT EXISTS job_outcome_counts");
+    expect(jobOutcomes?.sql).not.toMatch(/\b(ALTER|DROP|DELETE|TRUNCATE)\b/);
   });
 
   describe("with a scratch directory", () => {

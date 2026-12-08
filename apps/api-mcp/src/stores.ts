@@ -7,6 +7,7 @@ import { MemoryBillingLinkStore, type BillingLinkStore } from "./billing/billing
 import { MemoryBillingEventLog, type BillingEventLog } from "./billing/event-log.js";
 import type { CreditLedger } from "./billing/credit-ledger.js";
 import { MemoryCreditLedger } from "./billing/memory-credit-ledger.js";
+import { MemoryJobOutcomeStore, type JobOutcomeStore } from "./jobs/job-outcomes.js";
 import type { JobStore } from "./jobs/job-store.js";
 import { MemoryJobStore } from "./jobs/memory-job-store.js";
 import type { JobTtls } from "./jobs/types.js";
@@ -20,6 +21,8 @@ import { MemoryMcpClientSessionStore, type McpClientSessionStore } from "./mcp/c
 /** Everything the server persists. Either all in memory, or all in Postgres (DATABASE_URL). */
 export interface Stores {
   readonly jobs: JobStore;
+  /** Per-day counts of how jobs ended. Kept after the jobs themselves expire. */
+  readonly jobOutcomes: JobOutcomeStore;
   readonly users: UserStore;
   readonly sessions: SessionStore;
   readonly apiKeys: ApiKeyStore;
@@ -50,6 +53,7 @@ export interface MemoryStoresOptions {
 export function createMemoryStores(options: MemoryStoresOptions): Stores {
   return {
     jobs: new MemoryJobStore({ ttl: options.ttl, now: options.now }),
+    jobOutcomes: new MemoryJobOutcomeStore(),
     users: new MemoryUserStore(),
     sessions: new MemorySessionStore(),
     apiKeys: new MemoryApiKeyStore(),

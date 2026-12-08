@@ -2,6 +2,7 @@ import { logEvent } from "../log.js";
 import { MediaWorkerError } from "../worker/errors.js";
 import type { WorkerTranscript } from "../worker/transcript-schema.js";
 import type { MediaWorker, WorkerErrorCode, WorkerTarget } from "../worker/types.js";
+import type { JobOutcome } from "./job-outcomes.js";
 import type { JobStore } from "./job-store.js";
 import type { Job, JobPatch } from "./types.js";
 
@@ -24,6 +25,8 @@ export interface JobRunnerOptions {
   readonly concurrency: number;
   /** Credits a finished transcript costs. */
   readonly creditsFor: (transcript: WorkerTranscript) => number;
+  /** Counts a terminal outcome. Not awaited, and a failure here never changes the job. */
+  readonly recordOutcome?: (job: Job, outcome: JobOutcome) => Promise<void>;
 }
 
 interface QueuedRun {
@@ -79,6 +82,7 @@ export class JobRunner {
       await this.options.store.update(job.id, terminalPatch(outcome));
       charged = outcome.ok ? outcome.credits : 0;
       logEvent(outcome.ok ? "job.succeeded" : "job.failed", outcome.ok ? { job_id: job.id, method: outcome.transcript.method } : { job_id: job.id, code: outcome.code });
+      this.recordOutcome(job, outcome.ok ? "succeeded" : outcome.code);
     } catch {
       // Store failure: the job stays non-terminal until it expires. Logged without details.
       logEvent("job.store_error", { job_id: job.id });
@@ -86,6 +90,15 @@ export class JobRunner {
       await this.settle(job, source, charged);
       await this.cleanup(job, source);
     }
+  }
+
+  /** Fire and forget: the counter is a report, so it neither delays nor fails the job. */
+  private recordOutcome(job: Job, outcome: JobOutcome): void {
+    const record = this.options.recordOutcome;
+    if (record === undefined) return;
+    void Promise.resolve()
+      .then(() => record(job, outcome))
+      .catch(() => logEvent("job.outcome_record_failed", { job_id: job.id }));
   }
 
   private async attempt(source: JobSource): Promise<Outcome> {

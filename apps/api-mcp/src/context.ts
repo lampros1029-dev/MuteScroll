@@ -6,6 +6,7 @@ import { applyDueDowngrades } from "./billing/apply-subscription.js";
 import { Billing } from "./billing/billing.js";
 import { createBillingProvider } from "./billing/create-provider.js";
 import type { BillingProvider } from "./billing/provider.js";
+import { recordJobOutcome } from "./jobs/job-outcomes.js";
 import { JobRunner } from "./jobs/job-runner.js";
 import type { JobStore } from "./jobs/job-store.js";
 import { TranscriptionService } from "./jobs/transcription-service.js";
@@ -88,6 +89,7 @@ export function createContext(config: Config, overrides: ContextOverrides = {}):
     worker,
     concurrency: config.jobConcurrency,
     creditsFor: (transcript) => creditsForDuration(Math.max(0, transcript.source.duration_seconds ?? 0)),
+    recordOutcome: (job, outcome) => recordJobOutcome(stores, job, outcome, now()),
   });
   const service = new TranscriptionService({
     store: stores.jobs,
