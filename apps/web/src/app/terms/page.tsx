@@ -105,7 +105,7 @@ export default function TermsPage() {
       <section aria-labelledby="credits">
         <h2 id="credits">7. Credits, plans, and tax</h2>
         <p>
-          Anonymous use is 5 credits in a rolling 24 hours, and those results are kept for 24 hours. A signed-in account has the monthly allowance for its plan.
+          Anonymous use is 5 credits in a rolling 7 days, and those results are kept for 24 hours. A signed-in account has the monthly allowance for its plan.
           That allowance resets at the start of the next calendar month, in UTC. Unused monthly credits do not roll over. One
           credit covers up to 10 minutes of audio. Each started 10 minutes costs one credit. A job that fails does not
           use a credit. A credit pack adds credits and does not replace the plan. Pack prices are on the{" "}

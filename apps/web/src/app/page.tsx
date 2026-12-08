@@ -43,7 +43,7 @@ const FAQ: ReadonlyArray<{ readonly question: string; readonly answer: string }>
   {
     question: "What are the limits?",
     answer:
-      "Anonymous use has an allowance of 5 credits per rolling 24 hours. One credit covers up to 10 minutes of audio. Failed jobs never use credits. If a file is too large, the message shows the upload limit.",
+      "Anonymous use has an allowance of 5 credits per rolling 7 days. One credit covers up to 10 minutes of audio. Failed jobs never use credits. If a file is too large, the message shows the upload limit.",
   },
   {
     question: "Does MuteScroll summarize or translate?",

@@ -11,7 +11,7 @@ describe("plans page", () => {
   it("states the anonymous allowance and does not sell", () => {
     render(<PlansPage />);
     expect(screen.getByRole("heading", { level: 1, name: "Limits" })).toBeTruthy();
-    expect(screen.getByText(/5 credits per rolling 24 hours/)).toBeTruthy();
+    expect(screen.getByText(/5 credits per rolling 7 days/)).toBeTruthy();
     expect(screen.getByText(/One credit covers up to 10 minutes of audio/)).toBeTruthy();
     expect(screen.getByText("Paid plans are described on the website.")).toBeTruthy();
 

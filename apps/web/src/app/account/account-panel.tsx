@@ -13,6 +13,7 @@ import {
   isBillingClosed,
   listApiKeys,
   listGrants,
+  openBillingPortal,
   openUrl,
   revokeApiKey,
   revokeGrant,
@@ -196,6 +197,18 @@ export function AccountPanel() {
     }
   }
 
+  async function manageSubscription(): Promise<void> {
+    setPending(true);
+    setActionError("");
+    const result = await openBillingPortal();
+    setPending(false);
+    if (!result.ok) {
+      setActionError(isBillingClosed(result.error) ? BILLING_CLOSED_MESSAGE : result.error.message);
+      return;
+    }
+    openUrl(result.value);
+  }
+
   async function buyAddon(addon: CheckoutAddon): Promise<void> {
     setPending(true);
     setActionError("");
@@ -233,6 +246,14 @@ export function AccountPanel() {
           <p>
             <Link href="/library">Transcript library</Link>
           </p>
+          {me.plan === "free" ? null : (
+            <>
+              <button className="btn btn-quiet" type="button" disabled={pending} onClick={() => void manageSubscription()}>
+                {pending ? "Opening the portal" : "Manage subscription"}
+              </button>
+              <p className="usage-meta">Change the payment method, see invoices, or cancel. This opens the Paddle portal.</p>
+            </>
+          )}
         </section>
 
         {next === null || nextDefinition === undefined || interval === null || nextPrice === null ? null : (

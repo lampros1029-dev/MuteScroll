@@ -83,7 +83,7 @@ export default function PrivacyPage() {
               <tr>
                 <td>Network address (IP address)</td>
                 <td>To apply the anonymous usage limit and to slow abusive sign-ups and logins.</td>
-                <td>The anonymous credit limit keeps it in the running process for up to 24 hours, then it ages out. A restart drops it sooner.</td>
+                <td>The anonymous credit limit keeps it in the running process for up to 7 days, then it ages out. A restart drops it sooner.</td>
               </tr>
               <tr>
                 <td>Campaign parameters (utm_source, utm_medium, utm_campaign, utm_content, utm_term) and referrer</td>

@@ -32,7 +32,7 @@ Messages are copy from `apps/api-mcp/src/mcp/messages.ts` (PRD 13). Responses ne
 
 ## Authentication
 
-- **Anonymous:** no credentials. Anonymous use is 5 credits per rolling 24 hours (`ANON_CREDITS`, default 5), keyed by client IP, plus `ANON_REQUESTS_PER_MINUTE`. Those results are kept for 24 hours.
+- **Anonymous:** no credentials. Anonymous use is 5 credits per rolling 7 days (`ANON_CREDITS`, default 5), keyed by client IP, plus `ANON_REQUESTS_PER_MINUTE`. Those results are kept for 24 hours.
 - **API key:** Team plan only. `Authorization: Bearer msk_...`. A key that is presented but not valid, or whose account is not on Team, is a 401, never a silent fallback to anonymous. `POST /v1/api-keys` on any other plan is 403 `plan_required`.
 - **OAuth access token:** `Authorization: Bearer` with a token from `/oauth/token`. This works on every plan. ChatGPT, Claude, and Cursor connect with `transcribe`. Discovery advertises that scope only. `library:read` is for the library API on a token whose resource is not the MCP server, and it is not granted on the ChatGPT connection. A token that lacks the scope for that call is 403 `insufficient_scope`. Sessions and API keys are not scope-limited.
 - **Session cookie:** `ms_session`, set by sign-up and log-in. `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` when `PUBLIC_BASE_URL` is https. 30 days, sliding on use.
@@ -67,7 +67,7 @@ Keys have the form `msk_` plus 43 random base64url characters. Only a SHA-256 ha
 - Free accounts get **20 credits per calendar month (UTC)**. 1 credit = up to 10 minutes of audio (started minutes round up).
 - A run **holds 1 credit** when it starts. On success the hold is released and the real cost charged. On failure the hold is released and nothing is charged. A run that never finishes (for example, the server restarted mid-job) has its hold released by maintenance once the active-job window (2 h) has passed.
 - Each plan has a **longest video**: free 10 min, creator 60 min, pro and team 3 h. `MEDIA_MAX_SECONDS` still caps every plan.
-- Anonymous use is 5 credits per rolling 24 hours. That allowance is separate from a signed-in plan's monthly credits. The longest video without an account is the Free plan's 10 min. Anonymous results are kept for 24 hours.
+- Anonymous use is 5 credits per rolling 7 days. That allowance is separate from a signed-in plan's monthly credits. The longest video without an account is the Free plan's 10 min. Anonymous results are kept for 24 hours.
 - The plan table is `apps/api-mcp/src/billing/plans.ts`.
 
 `GET /v1/plans` (public, no auth): `{ "plans": [{ id, name, monthly_credits, max_video_minutes, price_usd_monthly }] }`. The list has no checkout URLs. Signed-in checkout is `POST /v1/checkout` on the website.

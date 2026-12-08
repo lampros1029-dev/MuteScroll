@@ -8,7 +8,7 @@ A public protocol check (`scripts/mcp-smoke.mjs`) sends `initialize` and `tools/
 
 ## Anonymous use, OAuth, and API keys
 
-Leave the `Authorization` header off and the caller is anonymous. Anonymous callers get 5 credits per rolling 24 hours, counted by client IP.
+Leave the `Authorization` header off and the caller is anonymous. Anonymous callers get 5 credits per rolling 7 days, counted by client IP.
 
 Any plan can connect with OAuth. ChatGPT uses that sign-in. Claude and Cursor can use the same OAuth server when the client supports it.
 
@@ -92,7 +92,7 @@ Quit Claude Desktop completely and open it again so it reloads the file. The con
 This is the way to use MuteScroll inside ChatGPT before a directory listing exists.
 
 1. Plugins → Add custom MCP server → `https://api.mutescroll.xyz/mcp` → OAuth.
-2. Continue with ChatGPT opens `/connect`. It is MuteScroll’s own OAuth connector, not an OpenAI identity provider. ChatGPT discovers MuteScroll’s sign-in, opens it, and asks the person to allow the connection. Transcripts then use that MuteScroll account. Leave authentication empty only for the anonymous allowance (5 credits per rolling 24 hours, kept for 24 hours). See [https://mutescroll.xyz/plans](https://mutescroll.xyz/plans).
+2. Continue with ChatGPT opens `/connect`. It is MuteScroll’s own OAuth connector, not an OpenAI identity provider. ChatGPT discovers MuteScroll’s sign-in, opens it, and asks the person to allow the connection. Transcripts then use that MuteScroll account. Leave authentication empty only for the anonymous allowance (5 credits per rolling 7 days, kept for 24 hours). See [https://mutescroll.xyz/plans](https://mutescroll.xyz/plans).
 3. Start a new chat, enable the MuteScroll connector, and ask: `Transcribe this public video link.`
 4. If the reply is `processing` plus a `job_id`, ask ChatGPT to call `get_transcription` with that id. Do not ask MuteScroll to summarize; ChatGPT does that from the transcript.
 

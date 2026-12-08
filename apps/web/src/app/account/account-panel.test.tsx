@@ -140,6 +140,34 @@ describe("AccountPanel email verification", () => {
     );
   }
 
+  it("opens the Paddle portal from Manage subscription on a paid plan, and hides it on Free", async () => {
+    document.cookie = "ms_csrf=csrf-test";
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === "/api/v1/me") return jsonResponse(200, account("creator", "month"));
+        if (url === "/api/v1/api-keys") return jsonResponse(200, { items: [] });
+        if (url === "/api/v1/oauth/grants") return jsonResponse(200, { grants: [] });
+        if (url === "/api/v1/billing/portal" && init?.method === "POST") {
+          calls.push(String(new Headers(init.headers).get("x-csrf-token")));
+          return jsonResponse(200, { url: "https://portal.example.test/manage" });
+        }
+        return jsonResponse(404, {});
+      }),
+    );
+    const view = render(<AccountPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Manage subscription" }));
+    await waitFor(() => expect(opened.urls).toEqual(["https://portal.example.test/manage"]));
+    expect(calls).toEqual(["csrf-test"]);
+    view.unmount();
+
+    stubAccount("free", null, []);
+    render(<AccountPanel />);
+    await screen.findByText("reader@example.test");
+    expect(screen.queryByRole("button", { name: "Manage subscription" })).toBeNull();
+  });
+
   it("requests a verification email with the CSRF header", async () => {
     stubVerification(false, jsonResponse(202, { status: "accepted" }));
     render(<AccountPanel />);

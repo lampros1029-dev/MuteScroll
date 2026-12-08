@@ -113,7 +113,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, platform: NodeJ
     jsonMaxBodyBytes: intEnv(env, "REST_JSON_MAX_BODY_BYTES", 16 * 1024, 1024, 1024 * 1024),
     maxUploadBytes: intEnv(env, "MAX_UPLOAD_BYTES", 2 * 1024 ** 3, 1024, 10 * 1024 ** 3),
     anonCredits: intEnv(env, "ANON_CREDITS", 5, 0, 100_000),
-    anonQuotaWindowMs: intEnv(env, "ANON_QUOTA_WINDOW_SECONDS", 24 * 3600, 60, 31 * 24 * 3600) * 1000,
+    anonQuotaWindowMs: intEnv(env, "ANON_QUOTA_WINDOW_SECONDS", 7 * 24 * 3600, 60, 31 * 24 * 3600) * 1000,
     anonRequestsPerMinute: intEnv(env, "ANON_REQUESTS_PER_MINUTE", 10, 1, 10_000),
     accountRequestsPerMinute: intEnv(env, "ACCOUNT_REQUESTS_PER_MINUTE", 30, 1, 10_000),
     signupsPerIpPerHour: intEnv(env, "AUTH_SIGNUPS_PER_IP_PER_HOUR", 5, 1, 10_000),

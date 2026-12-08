@@ -192,6 +192,17 @@ export async function startAddonCheckout(addon: CheckoutAddon): Promise<Result<s
   return { ok: true, value: url };
 }
 
+/** Opens the Paddle customer portal for the signed-in account: payment method, invoices, cancellation. */
+export async function openBillingPortal(): Promise<Result<string>> {
+  const sent = await send("POST", "/api/v1/billing/portal", {});
+  if (!sent.ok) return sent;
+  const url = checkoutUrl(sent.value);
+  if (url === null) {
+    return { ok: false, error: { status: 200, code: "billing_not_configured", message: BILLING_CLOSED_MESSAGE } };
+  }
+  return { ok: true, value: url };
+}
+
 export async function startCheckout(plan: CheckoutPlan, interval: CheckoutInterval): Promise<Result<string>> {
   const sent = await send("POST", "/api/v1/checkout", { plan, interval });
   if (!sent.ok) return sent;
