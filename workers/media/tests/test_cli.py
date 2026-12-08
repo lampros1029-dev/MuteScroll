@@ -60,3 +60,19 @@ def test_human_mode_keeps_plain_stderr_and_no_stdout_json(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "retrieval failed [unavailable]" in captured.err
+
+
+def test_stderr_names_the_branch_with_a_fixed_token_and_nothing_from_upstream(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from mutescroll_media.sources import classify_error
+
+    upstream = "ERROR: [generic] secret-slug: Unable to download webpage: HTTP Error 403: Forbidden token=abc123"
+    monkeypatch.setattr(cli, "transcribe_url", _raise(classify_error(upstream)))
+    assert cli.main([URL, "--json", "--no-cache"]) == 2
+    captured = capsys.readouterr()
+    assert "retrieval failed [blocked_bot_check] reason=http_403:" in captured.err
+    for leaked in ("abc123", "secret-slug", "Forbidden", URL):
+        assert leaked not in captured.err
+    # stdout keeps the exact shape the API parses.
+    assert json.loads(captured.out) == {"status": "error", "error": {"code": "blocked_bot_check", "exit_code": 2}}

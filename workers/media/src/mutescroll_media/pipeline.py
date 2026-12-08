@@ -7,8 +7,11 @@ Local files take the same ASR path, so output is identical (PRD section 14).
 from __future__ import annotations
 
 import tempfile
+import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import TypeVar
 
 from .asr import AsrError, TranscriptionProvider
 from .audio import NoSpeechError, extract_audio, probe_duration, split_audio
@@ -24,6 +27,24 @@ from .sources import CaptionResult, MediaSource, RetrievalError, SourceInfo
 from .ssrf import assert_url_safe, resolve_redirects
 
 DEFAULT_MAX_SECONDS = 2 * 60 * 60
+# One more attempt after a transient retrieval failure (network, timeout, 429, 5xx, extractor hiccup).
+RETRY_BACKOFF_SECONDS = 3.0
+# A first attempt that already ran this long is not repeated, so the retry cannot double a slow job.
+RETRY_ONLY_IF_FAILED_WITHIN_SECONDS = 60.0
+
+T = TypeVar("T")
+
+
+def _once_more(call: Callable[[], T], sleep: Callable[[float], None]) -> T:
+    """Run `call`; on a transient RetrievalError wait briefly and run it exactly one more time."""
+    started = time.monotonic()
+    try:
+        return call()
+    except RetrievalError as exc:
+        if not exc.transient or time.monotonic() - started > RETRY_ONLY_IF_FAILED_WITHIN_SECONDS:
+            raise
+    sleep(RETRY_BACKOFF_SECONDS)
+    return call()
 
 
 def transcribe_url(
@@ -36,6 +57,7 @@ def transcribe_url(
     allow_auto_captions: bool = True,
     workdir: Path | None = None,
     cache: TranscriptCache | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> TranscriptResult:
     url = _prepare_url(url)
     if cache is not None:
@@ -43,7 +65,7 @@ def transcribe_url(
         if hit is not None:
             return hit
     result = _transcribe_uncached(
-        url, source, asr, language, max_seconds, allow_auto_captions, workdir
+        url, source, asr, language, max_seconds, allow_auto_captions, workdir, sleep
     )
     if cache is not None:
         cache.put(url, language, result)
@@ -58,9 +80,10 @@ def _transcribe_uncached(
     max_seconds: float,
     allow_auto_captions: bool,
     workdir: Path | None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> TranscriptResult:
     requested = None if language == "auto" else language
-    info = source.fetch_info(url)
+    info = _once_more(lambda: source.fetch_info(url), sleep)
 
     duration = info.metadata.duration_seconds
     if duration is not None and duration > max_seconds:
@@ -72,7 +95,7 @@ def _transcribe_uncached(
 
     with _workspace(workdir) as tmp:
         try:
-            audio = source.download_audio(url, tmp)
+            audio = _once_more(lambda: source.download_audio(url, tmp), sleep)
         except RetrievalError:
             # Audio could not be fetched (e.g. datacenter IP block). Auto-captions beat nothing.
             if allow_auto_captions:

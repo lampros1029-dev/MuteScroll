@@ -61,7 +61,9 @@ def main(argv: list[str] | None = None) -> int:
                 cache=None if args.no_cache else TranscriptCache(_cache_dir()),
             )
     except RetrievalError as exc:
-        print(f"retrieval failed [{exc.code}]: {exc}", file=sys.stderr)
+        # `reason` is a fixed token (which classification branch fired), never upstream text or the link.
+        reason = f" reason={exc.reason}" if exc.reason else ""
+        print(f"retrieval failed [{exc.code}]{reason}: {exc}", file=sys.stderr)
         if args.verbose and exc.detail:
             print(f"  detail: {exc.detail}", file=sys.stderr)
         print("Tip: if you can access the video, upload the file instead (same pipeline).", file=sys.stderr)

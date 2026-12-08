@@ -9,6 +9,7 @@ Hard rules, enforced here rather than left to callers (PRD 4.2):
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,11 +30,17 @@ MAX_DOWNLOAD_BYTES = 2 * 1024**3
 class RetrievalError(RuntimeError):
     """Retrieval failed. `code` is stable and maps to the user-facing messages in PRD section 13."""
 
-    def __init__(self, code: str, message: str, detail: str = "") -> None:
+    def __init__(
+        self, code: str, message: str, detail: str = "", *, reason: str = "", transient: bool = False
+    ) -> None:
         super().__init__(message)
         self.code = code
         # Raw upstream error for operator logs only; never show this to end users.
         self.detail = detail[:500]
+        # Fixed-vocabulary token saying which classification branch fired. Operator logs only.
+        self.reason = reason
+        # True when one more attempt a few seconds later could plausibly succeed.
+        self.transient = transient
 
 
 @dataclass(frozen=True)
@@ -74,23 +81,93 @@ def _needs_js_runtime(url: str) -> bool:
     return any(host == domain or host.endswith(f".{domain}") for domain in _SIGNATURE_HOSTS)
 
 
+_USER_MESSAGES = {
+    "blocked_bot_check": "The platform blocked automated access from this server.",
+    "private_or_login_required": "This video needs an account or special access.",
+    "unavailable": "This video is unavailable or was removed.",
+    "drm_protected": "This video is DRM-protected.",
+    "retrieval_failed": "Could not retrieve this video.",
+}
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_URL = re.compile(r"https?://\S+")
+# yt-dlp prefixes messages with "ERROR: [extractor] video-id: ". The id is often a slug from the link.
+_PREFIX = re.compile(r"^(?:error:\s*)?\[[^\]]+\]\s+(?:\S+:\s+)?")
+# Appended to every unexpected extractor error. It contains "Confirm you are on the latest version".
+_BUG_REPORT = "; please report this issue on"
+_HTTP_STATUS = re.compile(r"http ?error (\d{3})")
+
+# (sub-reason, code, transient, pattern). The first match wins, so the order is part of the contract
+# and is pinned by the table test in tests/test_classify_error.py.
+_RULES: tuple[tuple[str, str, bool, re.Pattern[str]], ...] = (
+    # 1. The host challenged or refused this server. It also says "sign in", so it must come before
+    #    the login rule. It does not clear in seconds, so it is never retried.
+    ("bot_check", "blocked_bot_check", False, re.compile(
+        r"confirm you.{0,20}not a bot|captcha|your ip address is blocked")),
+    # 2. Anonymous access was throttled. These messages mention a login page or logged-in browsers,
+    #    but an account is not what the video needs: the same link opens signed out elsewhere.
+    ("rate_limit", "blocked_bot_check", False, re.compile(r"rate[- ]limit")),
+    ("empty_response", "blocked_bot_check", False, re.compile(r"empty media response")),
+    ("drm", "drm_protected", False, re.compile(r"\bdrm\b")),
+    # 3. Geo restriction. No account opens the video from here and there is no geo code in the shared
+    #    list, so "unavailable" is the closest true statement: this server cannot be shown the video.
+    ("geo", "unavailable", False, re.compile(
+        r"geo[- ]?(?:restrict|block)|(?:in|from) your (?:country|location|region)")),
+    # 4. Real login walls, as raised by yt-dlp's raise_login_required and the extractors.
+    ("login_wall", "private_or_login_required", False, re.compile(
+        r"\bprivate\b|members[- ]only|age[- ]restricted|confirm your age|registered users"
+        r"|\blog(?:ged)?[ -]?in(?:to)?\b|\bsign(?:ed)?[ -]in\b|authentication|not authorized")),
+)
+
+# 5. HTTP status, only when no rule above matched. 403 is the host refusing this server (a block,
+#    reported like a bot check: the answer is the upload path and it will not clear in seconds).
+#    429 and 5xx are worth one more attempt, so they stay "retrieval_failed" and are transient.
+_STATUS_RULES: dict[str, tuple[str, str, bool]] = {
+    "401": ("http_401", "private_or_login_required", False),
+    "403": ("http_403", "blocked_bot_check", False),
+    "404": ("http_404", "unavailable", False),
+    "410": ("http_404", "unavailable", False),
+    "429": ("http_429", "retrieval_failed", True),
+}
+
+_TEXT_RULES: tuple[tuple[str, str, bool, re.Pattern[str]], ...] = (
+    # 6. Nothing to read at that link. This is not a removed video, so it is not "unavailable".
+    ("unsupported_site", "retrieval_failed", False, re.compile(r"unsupported url|is not a valid url")),
+    ("no_formats", "retrieval_failed", False, re.compile(
+        r"no video formats found|requested format is not available|no video (?:could be )?found|is not a video")),
+    # 7. Network trouble between this server and the host.
+    ("network", "retrieval_failed", True, re.compile(
+        r"timed out|timeout|connection (?:reset|refused|aborted|broken)|remote end closed|name resolution|failed to resolve"
+        r"|getaddrinfo|name or service not known|network is unreachable|transporterror|bytes read|\bssl")),
+    # 8. The video is gone.
+    ("unavailable", "unavailable", False, re.compile(
+        r"unavailable|not available|\bremoved\b|\bdeleted\b|(?:does not|doesn't) exist")),
+)
+
+
 def classify_error(message: str) -> RetrievalError:
-    lowered = message.lower()
-    if "confirm you" in lowered and "bot" in lowered:
-        return RetrievalError("blocked_bot_check", "The platform blocked automated access from this server.", message)
-    if any(
-        t in lowered
-        for t in (
-            "private", "login", "log in", "sign in", "cookies", "members-only", "age-restricted",
-            "age restricted", "empty media response",
-        )
-    ):  # fmt: skip
-        return RetrievalError("private_or_login_required", "This video needs an account or special access.", message)
-    if any(t in lowered for t in ("unavailable", "removed", "deleted", "not exist", "no video", "404")):
-        return RetrievalError("unavailable", "This video is unavailable or was removed.", message)
-    if "drm" in lowered:
-        return RetrievalError("drm_protected", "This video is DRM-protected.", message)
-    return RetrievalError("retrieval_failed", "Could not retrieve this video.", message)
+    """Map yt-dlp's error text to a stable code and an operator-only sub-reason."""
+    text = _ANSI.sub("", message).lower().split(_BUG_REPORT)[0]
+    # Links and video ids are the person's input, not the host's answer. They must not match a keyword.
+    text = _PREFIX.sub("", _URL.sub(" ", text).strip())
+
+    def build(reason: str, code: str, transient: bool) -> RetrievalError:
+        return RetrievalError(code, _USER_MESSAGES[code], message, reason=reason, transient=transient)
+
+    for reason, code, transient, pattern in _RULES:
+        if pattern.search(text):
+            return build(reason, code, transient)
+    status = _HTTP_STATUS.search(text)
+    if status:
+        if status.group(1) in _STATUS_RULES:
+            return build(*_STATUS_RULES[status.group(1)])
+        if status.group(1).startswith("5"):
+            return build("http_5xx", "retrieval_failed", True)
+    for reason, code, transient, pattern in _TEXT_RULES:
+        if pattern.search(text):
+            return build(reason, code, transient)
+    # Unrecognised text is usually an extractor that met an unexpected page. Worth one more attempt.
+    return build("unknown", "retrieval_failed", True)
 
 
 class _SilentLogger:
@@ -153,9 +230,16 @@ class YtDlpSource:
         except DownloadError as exc:
             raise classify_error(str(exc)) from exc
         except Exception as exc:  # yt-dlp raises many types for extractor bugs
-            raise RetrievalError("retrieval_failed", f"Could not read video info ({exc.__class__.__name__}).") from exc
+            raise RetrievalError(
+                "retrieval_failed",
+                f"Could not read video info ({exc.__class__.__name__}).",
+                reason="extractor_error",
+                transient=True,
+            ) from exc
         if not isinstance(info, dict):
-            raise RetrievalError("retrieval_failed", "Could not read video info.")
+            raise RetrievalError(
+                "retrieval_failed", "Could not read video info.", reason="extractor_error", transient=True
+            )
         if info.get("is_live"):
             raise RetrievalError("live_stream", "Live streams are not supported.")
         metadata = VideoMetadata(
@@ -210,9 +294,16 @@ class YtDlpSource:
         except DownloadError as exc:
             raise classify_error(str(exc)) from exc
         except Exception as exc:
-            raise RetrievalError("retrieval_failed", f"Download failed ({exc.__class__.__name__}).") from exc
+            raise RetrievalError(
+                "retrieval_failed",
+                f"Download failed ({exc.__class__.__name__}).",
+                reason="extractor_error",
+                transient=True,
+            ) from exc
         files = sorted(workdir.glob("source.*"))
         files = [f for f in files if f.suffix not in (".part", ".ytdl")]
         if not files:
-            raise RetrievalError("retrieval_failed", "No audio was downloaded (file too large or blocked).")
+            raise RetrievalError(
+                "retrieval_failed", "No audio was downloaded (file too large or blocked).", reason="no_file"
+            )
         return files[0]
