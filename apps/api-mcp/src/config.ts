@@ -131,7 +131,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, platform: NodeJ
       failedMs: intEnv(env, "JOB_FAILED_TTL_SECONDS", 3600, 60, 31 * 24 * 3600) * 1000,
     },
     uploadTokenTtlMs: intEnv(env, "UPLOAD_TOKEN_TTL_SECONDS", 3600, 60, 7 * 24 * 3600) * 1000,
-    mediaMaxSeconds: intEnv(env, "MEDIA_MAX_SECONDS", 2 * 3600, 1, 24 * 3600),
+    mediaMaxSeconds: intEnv(env, "MEDIA_MAX_SECONDS", 3 * 3600, 1, 24 * 3600),
     databaseUrl: databaseUrlEnv(env, "DATABASE_URL"),
     worker: {
       python: nonEmpty(env["MEDIA_WORKER_PYTHON"]) ?? (platform === "win32" ? "python" : "python3"),
