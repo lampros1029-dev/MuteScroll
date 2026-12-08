@@ -1,0 +1,127 @@
+/* Team section of the account page and the /team/join page. Uses the tokens from globals.css. */
+
+.team-panel {
+  display: grid;
+  gap: 0.85rem;
+  justify-items: start;
+}
+
+.team-panel > * {
+  margin: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.team-seats {
+  font-size: 1.15rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.team-subtitle {
+  margin-top: 0.9rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+}
+
+.team-list {
+  list-style: none;
+  width: 100%;
+  max-width: 40rem;
+  padding: 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.team-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  min-height: 3.5rem;
+  padding-block: 0.6rem;
+  border-top: 1px solid var(--rule);
+}
+
+.team-who {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.team-email {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.team-detail {
+  color: var(--ink-soft);
+  font-size: 0.9rem;
+}
+
+.team-remove:hover {
+  border-color: #ff8a5c;
+  color: #ff8a5c;
+  background: transparent;
+}
+
+.team-invite {
+  width: 100%;
+  max-width: 40rem;
+}
+
+.team-notice {
+  color: var(--ink-soft);
+  font-size: 0.95rem;
+}
+
+.team-warning {
+  max-width: 40rem;
+  padding: 0.75rem 0.9rem;
+  border-left: 3px solid var(--accent);
+  background: var(--accent-tint);
+  font-size: 0.95rem;
+}
+
+.team-confirm {
+  display: grid;
+  gap: 0.75rem;
+  max-width: 40rem;
+}
+
+.team-confirm p {
+  margin: 0;
+}
+
+.team-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+  align-items: center;
+}
+
+.team-join {
+  display: grid;
+  gap: 0.9rem;
+  justify-items: start;
+  max-width: 40rem;
+}
+
+.team-join > * {
+  margin: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 520px) {
+  .team-invite .paste-row {
+    flex-direction: column;
+  }
+
+  .team-invite .paste-row .btn {
+    width: 100%;
+  }
+}

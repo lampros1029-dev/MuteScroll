@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 
 import { CreditsMeter } from "../../components/account/credits-meter";
+import { TeamPanel } from "../../components/account/team-panel";
 import { CopyButton } from "../../components/copy-button";
 import {
   createApiKey,
@@ -325,6 +326,8 @@ export function AccountPanel() {
           </button>
         </section>
       ) : null}
+
+      <TeamPanel />
 
       <section className="section" aria-labelledby="api-keys">
         <h2 id="api-keys" className="section-title-small">

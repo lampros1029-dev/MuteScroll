@@ -16,6 +16,17 @@
  *   timeout         500 internal (the transcription ran out of time)
  *   rate            429 rate_limited
  * Without ?mock the link completes at once. Uploads take 4 s; a filename containing "fail" fails.
+ *
+ * The account page and /team/join need a signed-in account. Set MOCK_ACCOUNT, or a `mock_account`
+ * cookie in the browser (the cookie wins), to one of:
+ *   owner      Team plan with one member and one pending invite
+ *   over       Team plan with more members than seats
+ *   member     Free account that is a member of a team (credits are the team's pool)
+ *   inactive   member of a team that has no seat for them
+ *   free       Free account in no team
+ *   signedout  401 on /v1/me
+ * Unset, the account routes answer 404 as before. Team changes are kept in memory per account kind.
+ * POST /v1/team/accept: a token containing "expired", "wrong", "unverified" or "full" fails that way.
  */
 
 import { randomUUID } from "node:crypto";
@@ -30,6 +41,181 @@ const PLANS_URL = "https://mutescroll.xyz/plans";
 const RETRIEVAL_FAILED = "Reason: MuteScroll could not fetch a video from this link. The hosting site returned no readable video or audio: the link may not open a single video, the site may not be one MuteScroll can read, or the fetch failed. Nothing was charged. Check that the link opens the video itself, or use the one-time upload path.";
 
 const jobs = new Map();
+
+const ACCOUNT_KINDS = new Set(["owner", "over", "member", "inactive", "free", "signedout"]);
+const DAY_MS = 86_400_000;
+
+function daysFromNow(days) {
+  return new Date(Date.now() + days * DAY_MS).toISOString();
+}
+
+/** Mutable canned teams, one per account kind, so invite, revoke, remove and leave can be clicked through. */
+const teams = {
+  owner: {
+    owned: {
+      seats: { total: 3, used: 2 },
+      members: [{ id: "tm_mock1", email: "dana@example.test", joined_at: daysFromNow(-12), status: "active" }],
+      invites: [{ id: "tinv_mock1", email: "sam@example.test", expires_at: daysFromNow(5) }],
+    },
+    member_of: null,
+  },
+  over: {
+    owned: {
+      seats: { total: 3, used: 4 },
+      members: [
+        { id: "tm_mock1", email: "dana@example.test", joined_at: daysFromNow(-40), status: "active" },
+        { id: "tm_mock2", email: "lee@example.test", joined_at: daysFromNow(-20), status: "active" },
+        { id: "tm_mock3", email: "a-rather-long-address-for-wrapping@subdomain.example.test", joined_at: daysFromNow(-3), status: "over_limit" },
+      ],
+      invites: [],
+    },
+    member_of: null,
+  },
+  member: { owned: null, member_of: { owner_email: "owner@example.test", joined_at: daysFromNow(-12), active: true } },
+  inactive: { owned: null, member_of: { owner_email: "owner@example.test", joined_at: daysFromNow(-12), active: false } },
+  free: null,
+};
+
+function accountKind(req) {
+  const cookie = /(?:^|;\s*)mock_account=([a-z]+)/.exec(req.headers.cookie ?? "");
+  const kind = cookie?.[1] ?? (process.env.MOCK_ACCOUNT ?? "").toLowerCase();
+  return ACCOUNT_KINDS.has(kind) ? kind : null;
+}
+
+function teamView(kind) {
+  const team = teams[kind] ?? null;
+  if (team === null) return null;
+  return { role: team.owned !== null ? "owner" : "member", owned: team.owned, member_of: team.member_of };
+}
+
+function meFor(kind) {
+  const owns = kind === "owner" || kind === "over";
+  const pooled = owns || kind === "member";
+  return {
+    email: owns ? "owner@example.test" : "reader@example.test",
+    email_verified: true,
+    plan: owns ? "team" : "free",
+    billing_interval: owns ? "month" : null,
+    credits: pooled
+      ? { remaining: 5788, allowance: 6000, used: 212, bonus: 0, resets_at: resetsAt() }
+      : { remaining: 17, allowance: 20, used: 3, bonus: 0, resets_at: resetsAt() },
+    seats: { included: owns ? 3 : 1, extra: 0 },
+    team: teamView(kind),
+    created_at: daysFromNow(-90),
+  };
+}
+
+function recount(owned) {
+  owned.seats.used = 1 + owned.members.length;
+  owned.members.forEach((member, index) => {
+    member.status = index < owned.seats.total - 1 ? "active" : "over_limit";
+  });
+}
+
+/** The account, key, grant and team routes. Returns false when the path is not one of them. */
+async function handleAccount(req, res, path, method) {
+  const kind = accountKind(req);
+  if (kind === null) return false;
+  const signedOut = kind === "signedout";
+  const needsAccount = () => sendError(res, 401, "unauthorized", "Sign in to see this account.");
+
+  if (path === "/v1/me" && method === "GET") {
+    if (signedOut) needsAccount();
+    else sendJson(res, 200, meFor(kind));
+    return true;
+  }
+  if (path === "/v1/api-keys" && method === "GET") {
+    if (signedOut) needsAccount();
+    else sendJson(res, 200, { items: [] });
+    return true;
+  }
+  if (path === "/v1/oauth/grants" && method === "GET") {
+    if (signedOut) needsAccount();
+    else sendJson(res, 200, { grants: [] });
+    return true;
+  }
+  if (!path.startsWith("/v1/team")) return false;
+  if (signedOut) {
+    needsAccount();
+    return true;
+  }
+  const team = teams[kind] ?? null;
+  if (path === "/v1/team" && method === "GET") {
+    sendJson(res, 200, { team: teamView(kind) });
+    return true;
+  }
+  if (path === "/v1/team/invites" && method === "POST") {
+    if (team === null || team.owned === null) {
+      sendError(res, 403, "plan_required", "Team members are available on the Team plan.");
+      return true;
+    }
+    const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString("utf8") || "{}");
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      sendError(res, 400, "invalid_request", "Enter a valid email address.");
+    } else if (email.startsWith("nomail")) {
+      sendError(res, 503, "email_not_configured", "Email is not configured.");
+    } else if (team.owned.members.some((member) => member.email === email)) {
+      sendError(res, 409, "already_in_team", "This person is already in your team.");
+    } else if (team.owned.members.length + team.owned.invites.filter((invite) => invite.email !== email).length >= team.owned.seats.total - 1) {
+      sendError(res, 409, "seats_full", "Every seat is in use or has a pending invite. Remove a member or revoke an invite first.");
+    } else {
+      team.owned.invites = team.owned.invites.filter((invite) => invite.email !== email);
+      const invite = { id: `tinv_${randomUUID()}`, email, expires_at: daysFromNow(7) };
+      team.owned.invites.push(invite);
+      sendJson(res, 201, { invite });
+    }
+    return true;
+  }
+  const inviteMatch = /^\/v1\/team\/invites\/([^/]+)$/.exec(path);
+  if (inviteMatch && method === "DELETE") {
+    const before = team?.owned?.invites.length ?? 0;
+    if (team?.owned) team.owned.invites = team.owned.invites.filter((invite) => invite.id !== inviteMatch[1]);
+    if ((team?.owned?.invites.length ?? 0) === before) sendError(res, 404, "not_found", "No pending invite with that id exists for this team.");
+    else res.writeHead(204).end();
+    return true;
+  }
+  const memberMatch = /^\/v1\/team\/members\/([^/]+)$/.exec(path);
+  if (memberMatch && method === "DELETE") {
+    const before = team?.owned?.members.length ?? 0;
+    if (team?.owned) {
+      team.owned.members = team.owned.members.filter((member) => member.id !== memberMatch[1]);
+      recount(team.owned);
+    }
+    if ((team?.owned?.members.length ?? 0) === before) sendError(res, 404, "not_found", "No member with that id exists in this team.");
+    else res.writeHead(204).end();
+    return true;
+  }
+  if (path === "/v1/team/leave" && method === "POST") {
+    if (team === null || team.member_of === null) {
+      sendError(res, 404, "not_found", "This account is not a member of a team.");
+    } else {
+      teams[kind] = null;
+      res.writeHead(204).end();
+    }
+    return true;
+  }
+  if (path === "/v1/team/accept" && method === "POST") {
+    const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString("utf8") || "{}");
+    const token = typeof body.token === "string" ? body.token : "";
+    if (token === "" || token.includes("expired")) {
+      sendError(res, 400, "invalid_request", "This invite link is not valid or has expired.");
+    } else if (token.includes("wrong")) {
+      sendError(res, 403, "forbidden", "This invite was sent to a different email address. Sign in with that address to accept it.");
+    } else if (token.includes("unverified")) {
+      sendError(res, 403, "email_not_verified", "Confirm your email address first, then open the invite link again.");
+    } else if (token.includes("full")) {
+      sendError(res, 409, "seats_full", "This team has no free seat. Ask the team owner to make room.");
+    } else if (team !== null) {
+      sendError(res, 409, "already_in_team", "You are already in a team. Leave it before joining another.");
+    } else {
+      teams[kind] = { owned: null, member_of: { owner_email: "owner@example.test", joined_at: daysFromNow(0), active: true } };
+      sendJson(res, 200, { team: teamView(kind) });
+    }
+    return true;
+  }
+  return false;
+}
 
 function log(method, path, status, started) {
   const ms = Date.now() - started;
@@ -451,6 +637,9 @@ const server = createServer(async (req, res) => {
           ],
         }),
       );
+    }
+    if (await handleAccount(req, res, path, method)) {
+      return log(method, path, res.statusCode, started);
     }
     if (path === "/v1/transcriptions" && method === "POST") {
       await handleTranscriptions(req, res);
