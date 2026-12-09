@@ -33,9 +33,11 @@ interface Handoff {
   readonly job: Job;
   readonly source: JobSource;
   readonly url: string;
+  /** The server's own failure, reported if the relay does not finish the job. */
+  readonly code: WorkerErrorCode;
   readonly reason: string | undefined;
   claimed: boolean;
-  /** Epoch ms after which the handoff falls back to `blocked_bot_check`. */
+  /** Epoch ms after which the handoff falls back to the server's own failure. */
   deadline: number;
   timer: NodeJS.Timeout | undefined;
 }
@@ -49,7 +51,7 @@ export interface RelayCoordinatorOptions {
 }
 
 /**
- * Hands `blocked_bot_check` link jobs to the operator's home relay, one job at a time.
+ * Hands link jobs the host refused (`blocked_bot_check`, or `retrieval_failed` with HTTP 429) to the operator's home relay, one job at a time.
  *
  * A handed-off job stays `running` and keeps its original credit hold. From the handoff on, this
  * class owns that hold's `settle` and the source's `cleanup`: a result goes back through the runner
@@ -78,7 +80,7 @@ export class RelayCoordinator {
 
   /** The runner's FailureHandoff. True when the relay took the job. */
   offer(job: Job, source: JobSource, code: WorkerErrorCode, reason: string | undefined): boolean {
-    if (code !== "blocked_bot_check" || source.target.kind !== "url") return false;
+    if (!relayable(code, reason) || source.target.kind !== "url") return false;
     if (!this.enabled || this.closed || !this.online() || this.current !== undefined) return false;
     const now = this.options.now();
     this.offers = this.offers.filter((at) => at > now - HOUR_MS);
@@ -87,7 +89,7 @@ export class RelayCoordinator {
       return false;
     }
     this.offers.push(now);
-    const handoff: Handoff = { job, source, url: source.target.url, reason, claimed: false, deadline: 0, timer: undefined };
+    const handoff: Handoff = { job, source, url: source.target.url, code, reason, claimed: false, deadline: 0, timer: undefined };
     this.current = handoff;
     logEvent("relay.offered", { job_id: job.id });
     this.arm(handoff, this.options.config.claimTimeoutMs);
@@ -218,8 +220,16 @@ export class RelayCoordinator {
     if (this.current !== handoff) return;
     this.release(handoff);
     logEvent("relay.timeout", { job_id: handoff.job.id, phase: handoff.claimed ? "result" : "claim" });
-    await this.options.runner.fail(handoff.job, handoff.source, "blocked_bot_check", handoff.reason);
+    await this.options.runner.fail(handoff.job, handoff.source, handoff.code, handoff.reason);
   }
+}
+
+/**
+ * Failures where the host refused this server rather than the video: its automated-access check, or an
+ * HTTP 429 that outlasted the worker's own retry. A home connection is likely to get through.
+ */
+export function relayable(code: WorkerErrorCode, reason: string | undefined): boolean {
+  return code === "blocked_bot_check" || (code === "retrieval_failed" && reason === "http_429");
 }
 
 /** The worker read a file, so its metadata names the file. Put back what the link had. */

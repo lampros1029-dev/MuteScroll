@@ -26,9 +26,9 @@ function fileTranscript(durationSeconds = 60): WorkerTranscript {
 }
 
 /** The server is blocked on every link; a file (what the relay hands back) transcribes. */
-function blockedWorker(fileSeconds = 60): FakeWorker {
+function blockedWorker(fileSeconds = 60, code: "blocked_bot_check" | "retrieval_failed" = "blocked_bot_check", reason = "bot_check"): FakeWorker {
   return new FakeWorker(async (request) => {
-    if (request.target.kind === "url") throw new MediaWorkerError("blocked_bot_check", "bot_check");
+    if (request.target.kind === "url") throw new MediaWorkerError(code, reason);
     return fileTranscript(fileSeconds);
   });
 }
@@ -281,6 +281,28 @@ describe.each(STORE_MODES)("home relay on $name stores", (mode) => {
     await eventually(() => server.ctx.quota.remaining("127.0.0.1") === 5);
     await eventually(async () => (await outcomes(server)).length === 1);
     expect(await outcomes(server)).toEqual([{ outcome: "blocked_bot_check", count: 1 }]);
+  });
+
+  it("also takes a link the host rate-limited (HTTP 429), and falls back to that same failure", async () => {
+    const server = await start(RELAY_ENV, blockedWorker(60, "retrieval_failed", "http_429"));
+    const { started, assignment } = await handOff(server, "relay429ok1");
+    expect(assignment.status).toBe(200);
+    expect((await upload(server, started.body.job_id as string)).status).toBe(202);
+    expect((await finished(server, started.body.job_id)).body.status).toBe("completed");
+
+    const late = await start({ ...RELAY_ENV, RELAY_CLAIM_TIMEOUT_SECONDS: "1", TOOL_WAIT_MS: "20" }, blockedWorker(60, "retrieval_failed", "http_429"));
+    expect((await next(late)).status).toBe(204);
+    const pending = await transcribe(late, "relay429late");
+    expect(pending.status).toBe(202);
+    const result = await finished(late, pending.body.job_id);
+    expect(result.body.error.code).toBe("retrieval_failed");
+  });
+
+  it("does not take other retrieval failures", async () => {
+    const server = await start(RELAY_ENV, blockedWorker(60, "retrieval_failed", "unsupported_site"));
+    expect((await next(server)).status).toBe(204);
+    const result = await transcribe(server, "relaynot429");
+    expect(result.body.error?.code ?? result.body.status).toBe("retrieval_failed");
   });
 
   it("falls back to blocked_bot_check when a claimed job has no result by the deadline", async () => {

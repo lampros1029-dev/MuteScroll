@@ -41,7 +41,7 @@ export interface AppContext {
   /** Google account sign-in. Tests inject a fake that never calls Google. */
   readonly google: GoogleAuthClient;
   readonly uploads: UploadTokenStore;
-  /** The home relay for `blocked_bot_check` links. Inert when RELAY_TOKEN is unset. */
+  /** The home relay for links the host refused this server (bot check, or HTTP 429). Inert when RELAY_TOKEN is unset. */
   readonly relay: RelayCoordinator;
   readonly now: () => number;
   close(): Promise<void>;
@@ -150,7 +150,7 @@ export async function runMaintenance(ctx: AppContext): Promise<void> {
   // settle still charges correctly, because it shares the release row.
   await ctx.stores.ledger.releaseStaleHolds(ctx.now() - ctx.config.jobTtl.activeMs, ctx.now());
   await applyDueDowngrades(ctx.stores.users, ctx.stores.billingEvents, ctx.now());
-  // A relay handoff past its deadline falls back to blocked_bot_check, in case its timer did not fire.
+  // A relay handoff past its deadline falls back to the server's own failure, in case its timer did not fire.
   await ctx.relay.sweep();
   ctx.uploads.prune();
   ctx.quota.prune();
