@@ -231,6 +231,18 @@ Succeeded jobs are kept for `ACCOUNT_JOB_TTL_DAYS` (default 7). Failed jobs foll
 - **Anonymous jobs** are capability-by-`job_id`: anyone holding the id can read, export or delete them. `job_id` is a random UUID.
 - The MCP `get_transcription` tool follows the same rule when the MCP request carries a Bearer key.
 
+## Internal: home relay
+
+Used only by the operator's relay (`workers/relay`). Every `/v1/relay/*` path is `404` while `RELAY_TOKEN` is unset. Every call needs `Authorization: Bearer <RELAY_TOKEN>`; a missing or wrong token is `401`.
+
+A link job that fails with `blocked_bot_check` is handed to the relay only when the relay polled in the last 30 seconds (or is polling now), has no other job, and is under `RELAY_MAX_PER_HOUR`. The job then stays `processing` on its original credit hold. Otherwise, and on every relay failure or timeout, the caller gets the usual `blocked_bot_check` answer (or the relay's code) with `upload_url`, and nothing is charged.
+
+- `GET /v1/relay/next`: long poll. `200 { "job_id", "url", "language", "max_seconds" }` claims that job; `204` (empty) after `RELAY_POLL_SECONDS` (default 25) with nothing to do. A handed-off job not claimed within `RELAY_CLAIM_TIMEOUT_SECONDS` (default 20) fails as `blocked_bot_check`.
+- `POST /v1/relay/jobs/:job_id/result`: the raw body is the audio file, checked like an upload (`X-Filename` extension, `Content-Type`, `MAX_UPLOAD_BYTES`, file bytes). Optional `X-Relay-Title` and `X-Relay-Author` (percent-encoded UTF-8, at most 300 characters kept) and `X-Relay-Duration` (seconds) fill the metadata; the billed length is the server's own measure of the audio. `202 { "status": "accepted" }`; the worker then runs on the file under the job's original hold, language and length limit, and the transcript keeps `platform: "public"` with the link's title and author. `404` unknown job, `409 not_waiting` for a job that is not claimed by the relay (never handed off, already finished, or timed out), `413`, `415`, `400`.
+- `POST /v1/relay/jobs/:job_id/fail`: `{ "code": "<worker error code>", "reason": "[a-z0-9_]{1,32}" }`. The job fails with that code, settles to 0 and offers the upload link when the code is a retrieval failure. `200 { "status": "failed" }`, `400` for a bad code or reason, `404`, `409 not_waiting`.
+- A claimed job with no result or failure within `RELAY_RESULT_TIMEOUT_SECONDS` (default 600) fails as `blocked_bot_check`. The relay state is in memory: if the API restarts mid-relay, the job is left to the active-job TTL and the stale-hold release.
+- `GET /v1/admin/job-outcomes` counts each relayed job once, by its final outcome. The handoff itself is not counted.
+
 ## Deviations from the first draft of this contract
 
 These were decided while implementing M3. Each is also called out in `README.md`.

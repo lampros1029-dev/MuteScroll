@@ -108,8 +108,10 @@ export default function PrivacyPage() {
           link it can reach, the server reads the video with yt-dlp. It uses the video&apos;s own captions when they
           exist. Otherwise it takes the audio and sends that audio to Groq. If the audio cannot be fetched, and the
           video has automatic captions, those captions are used. The server does not sign in, does not impersonate a
-          browser, and does not use a person&apos;s cookies to reach a video. There is no retrieval vendor. An upload
-          is transcribed from its audio.
+          browser, and does not use a person&apos;s cookies to reach a video. There is no retrieval vendor. When the
+          site that hosts a video blocks our server, the link may be read once more from a computer the operator runs
+          in Greece, which keeps nothing after it hands the audio to our server. An upload is transcribed from its
+          audio.
         </p>
         <p>
           We store the link, the metadata, and the transcript. We do not store the content of your conversations with
