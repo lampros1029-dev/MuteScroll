@@ -27,6 +27,15 @@ export class SlidingWindowLimiter {
     return { allowed: true };
   }
 
+  /** Whether the next hit would be refused, without recording anything. */
+  check(key: string): HitResult {
+    const now = this.options.now();
+    const recent = this.recentHits(key, now);
+    if (recent.length < this.options.limit) return { allowed: true };
+    const oldest = recent[0] ?? now;
+    return { allowed: false, retryAfterMs: Math.max(0, oldest + this.options.windowMs - now) };
+  }
+
   prune(): void {
     const now = this.options.now();
     for (const key of [...this.hits.keys()]) {

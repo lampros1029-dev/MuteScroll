@@ -115,14 +115,23 @@ export async function login(req: IncomingMessage, res: ServerResponse, ctx: AppC
   if (!limit.allowed) throw rateLimited(ctx, { kind: "anonymous", clientKey }, limit.retryAfterMs);
 
   const body = objectBody(await readJsonRequest(req, ctx.config.jsonMaxBodyBytes), ["email", "password"]);
-  const email = normalizeEmail(requiredString(body, "email", 320));
+  const submitted = requiredString(body, "email", 320);
+  const email = normalizeEmail(submitted);
   const password = requiredString(body, "password", 1024);
+  // Counted per address, from any IP, and for addresses with no account too, so the limit reveals nothing.
+  const accountKey = `login:${email ?? submitted.trim().toLowerCase()}`;
+  const accountLimit = ctx.failedLoginLimiter.check(accountKey);
+  if (!accountLimit.allowed) throw rateLimited(ctx, { kind: "anonymous", clientKey }, accountLimit.retryAfterMs);
   const user = email === null ? undefined : await ctx.stores.users.findByEmail(email);
   if (user === undefined) {
     await spendPasswordCheck(password);
+    ctx.failedLoginLimiter.hit(accountKey);
     throw invalidCredentials();
   }
-  if (!(await verifyPassword(password, user.passwordHash))) throw invalidCredentials();
+  if (!(await verifyPassword(password, user.passwordHash))) {
+    ctx.failedLoginLimiter.hit(accountKey);
+    throw invalidCredentials();
+  }
   await openAccountSession(ctx, res, user, 200);
 }
 

@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import type { AppContext } from "../context.js";
 import { sendJson } from "../http/respond.js";
+import { requireBearerToken } from "./admin-routes.js";
 import { ApiError } from "./errors.js";
 
 /**
@@ -10,20 +11,7 @@ import { ApiError } from "./errors.js";
  * grouped by utm_source, utm_medium, utm_campaign.
  */
 export async function getConversions(req: IncomingMessage, res: ServerResponse, ctx: AppContext, query: URLSearchParams): Promise<void> {
-  const adminToken = ctx.config.attributionAdminToken;
-  if (adminToken === undefined || adminToken.trim() === "") {
-    throw new ApiError(503, "unavailable", "Attribution admin endpoint is not configured.");
-  }
-
-  const authHeader = req.headers.authorization;
-  if (authHeader === undefined || !authHeader.startsWith("Bearer ")) {
-    throw new ApiError(401, "unauthorized", "Missing or invalid authorization header.");
-  }
-
-  const token = authHeader.slice(7).trim();
-  if (token !== adminToken) {
-    throw new ApiError(403, "forbidden", "Invalid admin token.");
-  }
+  requireBearerToken(req, ctx.config.attributionAdminToken);
 
   const startDateStr = query.get("start_date");
   const endDateStr = query.get("end_date");

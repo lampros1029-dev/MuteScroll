@@ -258,6 +258,44 @@ describe.each(STORE_MODES)("REST accounts on $name stores", (mode) => {
     expect((await api(server, "/v1/auth/login", { method: "POST", json: { email: account.email, password: GOOD_PASSWORD } })).status).toBe(429);
   });
 
+  it("refuses an address after 15 failed log-ins in an hour, from any client address, even with the right password", async () => {
+    const server = await start({ AUTH_LOGINS_PER_IP_PER_MINUTE: "1000" });
+    const account = await signUp(server);
+    const other = await signUp(server);
+    const login = (email: string, password: string) => api(server, "/v1/auth/login", { method: "POST", json: { email, password } });
+    // Successful log-ins do not count.
+    for (let i = 0; i < 3; i += 1) expect((await login(account.email, GOOD_PASSWORD)).status).toBe(200);
+    for (let i = 0; i < 15; i += 1) expect((await login(account.email, "wrong password")).status).toBe(401);
+    const blocked = await login(account.email.toUpperCase(), GOOD_PASSWORD);
+    expect(blocked.status).toBe(429);
+    expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThan(0);
+    // Another account is not affected.
+    expect((await login(other.email, GOOD_PASSWORD)).status).toBe(200);
+    // An address with no account is limited the same way, so the limit reveals nothing.
+    const ghost = `ghost-${randomUUID()}@example.test`;
+    for (let i = 0; i < 15; i += 1) expect((await login(ghost, "wrong password")).status).toBe(401);
+    expect((await login(ghost, "wrong password")).status).toBe(429);
+  });
+
+  it("frees the address once the hour has passed", async () => {
+    let clock = Date.now();
+    const config = testConfig({ AUTH_LOGINS_PER_IP_PER_MINUTE: "1000" });
+    const fixture = await mode.open(config.jobTtl, () => clock);
+    const server = await startTestServer(config, { stores: fixture.stores, worker: new FakeWorker(), now: () => clock });
+    try {
+      const account = await signUp(server);
+      for (let i = 0; i < 15; i += 1) {
+        await api(server, "/v1/auth/login", { method: "POST", json: { email: account.email, password: "wrong password" } });
+      }
+      expect((await api(server, "/v1/auth/login", { method: "POST", json: { email: account.email, password: GOOD_PASSWORD } })).status).toBe(429);
+      clock += 60 * 60 * 1000 + 1000;
+      expect((await api(server, "/v1/auth/login", { method: "POST", json: { email: account.email, password: GOOD_PASSWORD } })).status).toBe(200);
+    } finally {
+      await server.close();
+      await fixture.close();
+    }
+  });
+
   it("re-issues the session cookie once the session has slid forward, and not on every request", async () => {
     let clock = Date.now();
     const config = testConfig({});

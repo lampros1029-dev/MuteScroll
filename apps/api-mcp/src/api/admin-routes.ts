@@ -28,8 +28,15 @@ interface DayTotal {
 }
 
 function requireAdminToken(req: IncomingMessage, ctx: AppContext): void {
-  const configured = ctx.config.adminStatsToken;
-  if (configured === undefined) throw new ApiError(404, "not_found", "No such endpoint.");
+  requireBearerToken(req, ctx.config.adminStatsToken);
+}
+
+/**
+ * Bearer check for operator-only endpoints. Unset token: 404, so the path does not reveal itself.
+ * Missing or wrong token: 401. The comparison takes the same time whatever the token.
+ */
+export function requireBearerToken(req: IncomingMessage, configured: string | undefined): void {
+  if (configured === undefined || configured.trim() === "") throw new ApiError(404, "not_found", "No such endpoint.");
   const presented = BEARER.exec(headerString(req.headers.authorization) ?? "")?.[1];
   if (presented === undefined || !safeEqual(presented, configured)) {
     throw new ApiError(401, "unauthorized", "The admin token is not valid.");

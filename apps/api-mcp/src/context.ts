@@ -36,6 +36,8 @@ export interface AppContext {
   readonly accountRateLimiter: SlidingWindowLimiter;
   readonly signupLimiter: SlidingWindowLimiter;
   readonly loginLimiter: SlidingWindowLimiter;
+  /** Failed password logins per email address, from any IP. Only failures count. */
+  readonly failedLoginLimiter: SlidingWindowLimiter;
   readonly mailLimiter: SlidingWindowLimiter;
   readonly mailer: Mailer;
   /** Google account sign-in. Tests inject a fake that never calls Google. */
@@ -120,6 +122,7 @@ export function createContext(config: Config, overrides: ContextOverrides = {}):
     accountRateLimiter: new SlidingWindowLimiter({ limit: config.accountRequestsPerMinute, windowMs: RATE_WINDOW_MS, now }),
     signupLimiter: new SlidingWindowLimiter({ limit: config.signupsPerIpPerHour, windowMs: HOUR_MS, now }),
     loginLimiter: new SlidingWindowLimiter({ limit: config.loginsPerIpPerMinute, windowMs: RATE_WINDOW_MS, now }),
+    failedLoginLimiter: new SlidingWindowLimiter({ limit: config.failedLoginsPerAccountPerHour, windowMs: HOUR_MS, now }),
     mailLimiter: new SlidingWindowLimiter({ limit: config.authMailPerIpPerHour, windowMs: HOUR_MS, now }),
     mailer: overrides.mailer ?? createMailer(config, fetch),
     google: overrides.google ?? createGoogleAuthClient(config.google, fetch),
@@ -158,5 +161,6 @@ export async function runMaintenance(ctx: AppContext): Promise<void> {
   ctx.accountRateLimiter.prune();
   ctx.signupLimiter.prune();
   ctx.loginLimiter.prune();
+  ctx.failedLoginLimiter.prune();
   ctx.mailLimiter.prune();
 }

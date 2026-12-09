@@ -53,6 +53,8 @@ export interface Config {
   readonly signupsPerIpPerHour: number;
   /** Login attempts per client IP per minute (AUTH_LOGINS_PER_IP_PER_MINUTE). */
   readonly loginsPerIpPerMinute: number;
+  /** Failed password logins per email address per hour, from any IP (AUTH_FAILED_LOGINS_PER_ACCOUNT_PER_HOUR). */
+  readonly failedLoginsPerAccountPerHour: number;
   /** Verification and password-reset emails per client IP per hour. */
   readonly authMailPerIpPerHour: number;
   /**
@@ -133,6 +135,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, platform: NodeJ
     accountRequestsPerMinute: intEnv(env, "ACCOUNT_REQUESTS_PER_MINUTE", 30, 1, 10_000),
     signupsPerIpPerHour: intEnv(env, "AUTH_SIGNUPS_PER_IP_PER_HOUR", 5, 1, 10_000),
     loginsPerIpPerMinute: intEnv(env, "AUTH_LOGINS_PER_IP_PER_MINUTE", 10, 1, 10_000),
+    failedLoginsPerAccountPerHour: intEnv(env, "AUTH_FAILED_LOGINS_PER_ACCOUNT_PER_HOUR", 15, 1, 10_000),
     authMailPerIpPerHour: intEnv(env, "AUTH_MAIL_PER_IP_PER_HOUR", 5, 1, 10_000),
     gmail: readGmailConfig(env),
     google: readGoogleConfig(env),

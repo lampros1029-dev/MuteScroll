@@ -80,7 +80,7 @@ describe("attribution admin endpoint", () => {
     expect(parsed.conversions).toEqual([]);
   });
 
-  it("should return 503 when admin token is not configured", async () => {
+  it("answers 404 when the admin token is not configured, so the path does not reveal itself", async () => {
     const noTokenContext = {
       ...mockContext,
       config: { attributionAdminToken: undefined },
@@ -93,6 +93,6 @@ describe("attribution admin endpoint", () => {
     const req = createRequest("test-secret-token", query);
     const res = createResponse();
 
-    await expect(getConversions(req, res, noTokenContext, query)).rejects.toThrow();
+    await expect(getConversions(req, res, noTokenContext, query)).rejects.toMatchObject({ status: 404 });
   });
 });
