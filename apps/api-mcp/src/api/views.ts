@@ -93,3 +93,22 @@ export function planView(plan: PlanDefinition) {
     price_usd_monthly: plan.priceUsdMonthly,
   };
 }
+
+/**
+ * The public link a URL job read, for the website's "open the video at this second" timestamps. Taken from the
+ * job's dedupe key (`scope|canonical URL|language`). Null for uploads and for anything that is not http(s).
+ * Only the REST job view carries it; MCP tool output and exports do not.
+ */
+export function sourceUrlOf(job: { readonly platform: string | null; readonly key: string }): string | null {
+  if (job.platform !== "public") return null;
+  const first = job.key.indexOf("|");
+  const last = job.key.lastIndexOf("|");
+  if (first < 0 || last <= first) return null;
+  const candidate = job.key.slice(first + 1, last);
+  try {
+    const url = new URL(candidate);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}

@@ -27,6 +27,16 @@ function optionalString(value: unknown): string | null {
   return typeof value === "string" && value.trim() !== "" ? value : null;
 }
 
+function httpUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseMetadata(raw: unknown): TranscriptMetadata {
   const record = isRecord(raw) ? raw : {};
   return {
@@ -35,6 +45,7 @@ function parseMetadata(raw: unknown): TranscriptMetadata {
     title: optionalString(record["title"]),
     author: optionalString(record["author"]),
     duration_seconds: finiteNumber(record["duration_seconds"]),
+    source_url: httpUrl(record["source_url"]),
   };
 }
 

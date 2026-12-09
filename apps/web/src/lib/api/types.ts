@@ -9,6 +9,8 @@ export interface TranscriptMetadata {
   title: string | null;
   author: string | null;
   duration_seconds: number | null;
+  /** The public link that was read, when the API supplies it. Null for uploads. */
+  source_url?: string | null;
 }
 
 export interface TranscriptSegment {

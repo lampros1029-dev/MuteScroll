@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { MediaWorkerError } from "../../src/worker/errors.js";
@@ -69,6 +70,17 @@ describe("tool registration", () => {
         { type: "oauth2", scopes: ["transcribe"] },
       ]);
     }
+  });
+});
+
+describe("approved tool definitions", () => {
+  // The ChatGPT app was approved with these tool definitions. A change to names, descriptions, input or
+  // output schemas, or security schemes may need a new review: change this hash only on purpose.
+  it("keeps tools/list byte-for-byte the same", async () => {
+    const s = await start();
+    const listed = await listToolsRaw(s.server.baseUrl);
+    const digest = createHash("sha256").update(JSON.stringify(listed.result?.tools ?? [])).digest("hex");
+    expect(digest).toBe("0b498d812bf49b6927117a71b42efa9514044b784964e2d120f95e7218e1d824");
   });
 });
 

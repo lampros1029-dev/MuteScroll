@@ -15,7 +15,7 @@ import { invalidLanguage, jobFailure, quotaExceeded, rateLimited } from "./failu
 import { restJobClient } from "./job-client.js";
 import { callerOf, identify, requireCsrf, requireOauthScope, type Requester } from "./identity.js";
 import { sendDownload, sendNoContent } from "./send.js";
-import { transcriptionView } from "./views.js";
+import { sourceUrlOf, transcriptionView } from "./views.js";
 
 const POLL_INTERVAL_MS = 250;
 const NOT_FOUND = "No transcription was found for that job_id. It may have expired.";
@@ -133,7 +133,9 @@ function languageField(value: unknown): string | null {
 /** 200 with the transcription when done, 202 while it runs. */
 function sendJobState(res: ServerResponse, job: Job): void {
   if (job.status === "succeeded" && job.result !== null) {
-    sendJson(res, 200, { status: "completed", job_id: job.id, transcription: transcriptionView(job.result, job.creditsCharged) });
+    const view = transcriptionView(job.result, job.creditsCharged);
+    const transcription = { ...view, metadata: { ...view.metadata, source_url: sourceUrlOf(job) } };
+    sendJson(res, 200, { status: "completed", job_id: job.id, transcription });
     return;
   }
   sendJson(res, 202, { status: "processing", job_id: job.id });

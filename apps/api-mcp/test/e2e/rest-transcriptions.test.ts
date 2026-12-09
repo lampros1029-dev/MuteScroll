@@ -37,7 +37,7 @@ describe.each(STORE_MODES)("REST transcriptions on $name stores", (mode) => {
       status: "completed",
       job_id: expect.stringMatching(/^job_/),
       transcription: {
-        metadata: { platform: "public", content_type: "video", title: "Demo", duration_seconds: 60 },
+        metadata: { platform: "public", content_type: "video", title: "Demo", duration_seconds: 60, source_url: "https://example.com/video/aaaaaaaaaaa" },
         language: "en",
         method: "asr",
         transcript_text: "[00:00] Hello there",

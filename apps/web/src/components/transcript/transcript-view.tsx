@@ -1,5 +1,6 @@
 import type { Transcription, TranscriptSegment, UncertainSpan } from "../../lib/api/types";
 import { formatClock, formatDuration, formatTimestamp, languageName } from "../../lib/format";
+import { seekUrl } from "../../lib/seek-url";
 import { splitByUncertainty } from "../../lib/transcript/uncertainty";
 import {
   contentTypeLabel,
@@ -25,8 +26,10 @@ interface StampTarget {
   readonly external: boolean;
 }
 
-function stampTarget(index: number): StampTarget {
-  return { href: `#seg-${index}`, external: false };
+/** Opens the source video at `seconds` when its host takes a start time; otherwise jumps to the line on this page. */
+function stampTarget(index: number, seconds: number, source: string | null): StampTarget {
+  const external = seekUrl(source, seconds);
+  return external === null ? { href: `#seg-${index}`, external: false } : { href: external, external: true };
 }
 
 /**
@@ -35,6 +38,7 @@ function stampTarget(index: number): StampTarget {
  */
 export function TranscriptView({ transcription, variant = "full" }: TranscriptViewProps) {
   const duration = durationSeconds(transcription);
+  const source = transcription.metadata.source_url ?? null;
   const numbers = speakerNumbers(transcription.segments);
   const flags = sortedSpans(transcription.uncertain_spans);
   const references = [...transcription.on_screen_references].sort((a, b) => a.at - b.at);
@@ -74,6 +78,7 @@ export function TranscriptView({ transcription, variant = "full" }: TranscriptVi
               duration={duration}
               speakers={numbers}
               flags={flags}
+              source={source}
             />
           ))}
         </ol>
@@ -87,6 +92,7 @@ export function TranscriptView({ transcription, variant = "full" }: TranscriptVi
           references={references}
           segments={transcription.segments}
           duration={duration}
+          source={source}
         />
       ) : null}
     </article>
@@ -100,11 +106,12 @@ interface SegmentRowProps {
   readonly duration: number;
   readonly speakers: ReadonlyMap<string, number>;
   readonly flags: readonly UncertainSpan[];
+  readonly source: string | null;
 }
 
-function SegmentRow({ index, segment, previous, duration, speakers, flags }: SegmentRowProps) {
+function SegmentRow({ index, segment, previous, duration, speakers, flags, source }: SegmentRowProps) {
   const clock = formatClock(segment.start, duration);
-  const target = stampTarget(index);
+  const target = stampTarget(index, segment.start, source);
   const speaker =
     segment.speaker !== null && (previous === null || previous.speaker !== segment.speaker)
       ? speakerLabel(segment.speaker, speakers)
@@ -162,9 +169,10 @@ interface ReviewPanelProps {
   readonly references: readonly { readonly at: number; readonly phrase: string }[];
   readonly segments: readonly TranscriptSegment[];
   readonly duration: number;
+  readonly source: string | null;
 }
 
-function ReviewPanel({ flags, references, segments, duration }: ReviewPanelProps) {
+function ReviewPanel({ flags, references, segments, duration, source }: ReviewPanelProps) {
   return (
     <section className="review" aria-labelledby="review-title">
       <h3 id="review-title" className="review-title">
@@ -179,7 +187,7 @@ function ReviewPanel({ flags, references, segments, duration }: ReviewPanelProps
         <ul className="review-list">
           {flags.map((flag, index) => {
             const segmentIndex = nearestSegmentIndex(segments, flag.start);
-            const target = stampTarget(Math.max(0, segmentIndex));
+            const target = stampTarget(Math.max(0, segmentIndex), flag.start, source);
             return (
               <li key={`${flag.start}-${index}`} className="review-item">
                 <a
@@ -207,7 +215,7 @@ function ReviewPanel({ flags, references, segments, duration }: ReviewPanelProps
           <ul className="review-list">
             {references.map((reference, index) => {
               const segmentIndex = nearestSegmentIndex(segments, reference.at);
-              const target = stampTarget(Math.max(0, segmentIndex));
+              const target = stampTarget(Math.max(0, segmentIndex), reference.at, source);
               return (
                 <li key={`${reference.at}-${index}`} className="review-item">
                   <a

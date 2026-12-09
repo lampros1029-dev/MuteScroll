@@ -51,6 +51,27 @@ describe("TranscriptView", () => {
     expect(first?.getAttribute("target")).toBeNull();
   });
 
+  it("opens the source video at that second in a new tab when the link takes a start time", () => {
+    const linked: Transcription = {
+      ...transcription,
+      metadata: { ...transcription.metadata, source_url: "https://www.youtube.com/watch?v=abc123" },
+    };
+    const { container } = render(<TranscriptView transcription={linked} />);
+    const stamps = Array.from(container.querySelectorAll("a.stamp"));
+    expect(stamps[1]?.getAttribute("href")).toBe("https://www.youtube.com/watch?v=abc123&t=7s");
+    expect(stamps[1]?.getAttribute("target")).toBe("_blank");
+    expect(stamps[1]?.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(stamps[1]?.getAttribute("aria-label")).toBe("Open the video at 00:07 in a new tab");
+    const review = Array.from(container.querySelectorAll("a.review-stamp")).map((node) => node.getAttribute("href"));
+    expect(review).toEqual(["https://www.youtube.com/watch?v=abc123&t=16s", "https://www.youtube.com/watch?v=abc123&t=16s"]);
+  });
+
+  it("keeps timestamps on this page when the link has no start-time form", () => {
+    const linked: Transcription = { ...transcription, metadata: { ...transcription.metadata, source_url: "https://example.com/v/1" } };
+    const { container } = render(<TranscriptView transcription={linked} />);
+    expect(container.querySelector("a.stamp")?.getAttribute("href")).toBe("#seg-0");
+  });
+
   it("highlights the uncertain words in place, with an explanation linked to them", () => {
     const { container } = render(<TranscriptView transcription={transcription} />);
     const mark = container.querySelector("mark.flag");
