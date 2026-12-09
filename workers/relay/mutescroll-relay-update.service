@@ -1,0 +1,10 @@
+[Unit]
+Description=Update yt-dlp for the MuteScroll home relay, then restart it
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Runs as root: the venv under /opt belongs to root, and the relay itself runs as labros.
+ExecStart=/opt/mutescroll-relay/venv/bin/pip install --quiet --upgrade "yt-dlp[default]"
+ExecStartPost=/usr/bin/systemctl try-restart mutescroll-relay.service

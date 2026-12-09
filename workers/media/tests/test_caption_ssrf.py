@@ -1,8 +1,11 @@
 """Caption URL fetches must use the same SSRF guard as other worker HTTP calls."""
 
+from pathlib import Path
+
 import httpx
 import pytest
 
+from mutescroll_media import sources
 from mutescroll_media.models import VideoMetadata
 from mutescroll_media.sources import RetrievalError, SourceInfo, YtDlpSource, _NoImpersonation
 
@@ -94,3 +97,31 @@ def test_public_fetch_does_not_impersonate_a_browser_or_send_cookies() -> None:
     assert options["password"] is None
     ydl = _NoImpersonation({"quiet": True, "skip_download": True, "logger": None})
     assert ydl._parse_impersonate_targets(True) == (None, [])
+
+
+@pytest.mark.parametrize("given, expected", [(None, "bestaudio/best"), ("bestaudio[abr<=64]/bestaudio/best", "bestaudio[abr<=64]/bestaudio/best")])
+def test_download_uses_the_configured_audio_format_and_keeps_cookies_off(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, given: str | None, expected: str
+) -> None:
+    seen: list[dict[str, object]] = []
+
+    class Recorder:
+        def __init__(self, options: dict[str, object]) -> None:
+            seen.append(options)
+
+        def __enter__(self) -> "Recorder":
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def extract_info(self, _url: str, download: bool) -> dict[str, object]:
+            (tmp_path / "source.m4a").write_bytes(b"audio")
+            return {}
+
+    monkeypatch.setattr(sources, "_NoImpersonation", Recorder)
+    source = YtDlpSource(proxy="") if given is None else YtDlpSource(proxy="", audio_format=given)
+    assert source.download_audio("https://example.com/v", tmp_path) == tmp_path / "source.m4a"
+    assert seen[0]["format"] == expected
+    assert seen[0]["cookiefile"] is None
+    assert seen[0]["cookiesfrombrowser"] is None

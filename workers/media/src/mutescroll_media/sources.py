@@ -193,10 +193,13 @@ class YtDlpSource:
         proxy: str | None = None,
         http: httpx.Client | None = None,
         resolver: Resolver = system_resolver,
+        audio_format: str = "bestaudio/best",
     ) -> None:
         self._proxy = proxy if proxy is not None else (os.environ.get("MEDIA_EGRESS_PROXY_URL") or None)
         self._http = http or httpx.Client(timeout=20.0, follow_redirects=False)
         self._resolver = resolver
+        # yt-dlp format selector for download_audio. The home relay asks for a low bitrate.
+        self._audio_format = audio_format
 
     def _base_options(self) -> dict[str, Any]:
         # Some extractors need a JS runtime for signature challenges (yt-dlp EJS).
@@ -283,7 +286,7 @@ class YtDlpSource:
     def download_audio(self, url: str, workdir: Path) -> Path:
         options = {
             **self._base_options(),
-            "format": "bestaudio/best",
+            "format": self._audio_format,
             "outtmpl": str(workdir / "source.%(ext)s"),
             "max_filesize": MAX_DOWNLOAD_BYTES,
             "overwrites": True,

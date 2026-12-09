@@ -1,0 +1,38 @@
+[Unit]
+Description=MuteScroll home relay (retries blocked links from this connection)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=labros
+EnvironmentFile=/etc/mutescroll-relay.env
+# yt-dlp, deno and Python caches live in the service's own cache directory, never in /home.
+Environment=XDG_CACHE_HOME=/var/cache/mutescroll-relay
+Environment=DENO_DIR=/var/cache/mutescroll-relay/deno
+Environment=PYTHONUNBUFFERED=1
+CacheDirectory=mutescroll-relay
+ExecStart=/opt/mutescroll-relay/venv/bin/python /opt/mutescroll-relay/mutescroll_relay.py
+Restart=always
+RestartSec=15
+TimeoutStopSec=30
+
+# A weak laptop: stay polite.
+Nice=10
+CPUQuota=100%
+MemoryMax=700M
+
+# Hardening that leaves yt-dlp, ffmpeg and deno working.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/cache/mutescroll-relay
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

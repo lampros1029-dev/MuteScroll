@@ -29,6 +29,7 @@ jobs:
           python-version: "3.11"
       - run: pip install -e "workers/media[dev]"
       - run: python -m pytest workers/media
+      - run: python -m pytest workers/relay
 
   # Builds the API image (Dockerfile) and the Next.js image (Dockerfile.web).
   images:
