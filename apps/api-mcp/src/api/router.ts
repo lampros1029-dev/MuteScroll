@@ -21,6 +21,7 @@ import {
 } from "./transcription-routes.js";
 import { getConversions } from "./attribution-routes.js";
 import { jobClientStats, jobOutcomeStats } from "./admin-routes.js";
+import { relayFail, relayNext, relayResult } from "./relay-routes.js";
 
 /** The REST handler receives the route's regex match (capture 1 is the job or key id) and the query string. */
 type Handler = (req: IncomingMessage, res: ServerResponse, ctx: AppContext, match: RegExpExecArray, query: URLSearchParams) => Promise<void>;
@@ -72,6 +73,10 @@ const ROUTES: readonly Route[] = [
   { method: "GET", path: /^\/v1\/plans$/, handler: (req, res) => listPlansRoute(req, res) },
   { method: "GET", path: /^\/v1\/admin\/job-clients$/, handler: (req, res, ctx) => jobClientStats(req, res, ctx) },
   { method: "GET", path: /^\/v1\/admin\/job-outcomes$/, handler: (req, res, ctx, _m, query) => jobOutcomeStats(req, res, ctx, query) },
+  // Home relay (internal). Every /v1/relay path answers 404 while RELAY_TOKEN is unset.
+  { method: "GET", path: /^\/v1\/relay\/next$/, handler: (req, res, ctx) => relayNext(req, res, ctx) },
+  { method: "POST", path: new RegExp(`^/v1/relay/jobs/${ID}/result$`), handler: (req, res, ctx, m) => relayResult(req, res, ctx, m[1] ?? "") },
+  { method: "POST", path: new RegExp(`^/v1/relay/jobs/${ID}/fail$`), handler: (req, res, ctx, m) => relayFail(req, res, ctx, m[1] ?? "") },
   // Paddle notifications. Signature only: this handler does not call requireCsrf.
   { method: "POST", path: /^\/v1\/paddle\/webhook$/, handler: (req, res, ctx) => paddleWebhook(req, res, ctx) },
   // Admin-only attribution endpoint
@@ -83,6 +88,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, ctx: 
   try {
     const url = new URL(req.url ?? "/", "http://localhost");
     const method = req.method ?? "GET";
+    if (ctx.config.relay.token === undefined && url.pathname.startsWith("/v1/relay/")) throw new ApiError(404, "not_found", "No such endpoint.");
     const matches = ROUTES.flatMap((route) => {
       const match = route.path.exec(url.pathname);
       return match === null ? [] : [{ route, match }];

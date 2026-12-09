@@ -26,6 +26,7 @@ export type RequestErrorCode =
   | "method_not_allowed"
   | "not_found"
   | "not_ready"
+  | "not_waiting"
   | "job_failed"
   | "internal";
 
@@ -101,6 +102,7 @@ const STATUS: Record<ApiErrorCode, number> = {
   method_not_allowed: 405,
   not_found: 404,
   not_ready: 409,
+  not_waiting: 409,
   job_failed: 409,
   internal: 500,
   invalid_url: 400,

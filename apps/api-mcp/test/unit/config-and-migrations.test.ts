@@ -64,6 +64,28 @@ describe("M3 configuration", () => {
     }
   });
 
+  it("keeps the home relay off until a long enough RELAY_TOKEN is set, with its defaults", () => {
+    expect(loadConfig({}, "linux").relay).toEqual({
+      token: undefined,
+      maxPerHour: 30,
+      claimTimeoutMs: 20_000,
+      resultTimeoutMs: 600_000,
+      pollWaitMs: 25_000,
+    });
+    const token = "r".repeat(32);
+    expect(loadConfig({ RELAY_TOKEN: token }, "linux").relay.token).toBe(token);
+    const secret = "relay-hunter2-too-short";
+    try {
+      loadConfig({ RELAY_TOKEN: secret }, "linux");
+      throw new Error("expected a ConfigError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ConfigError);
+      expect((error as Error).message).toContain("RELAY_TOKEN");
+      expect((error as Error).message).not.toContain("hunter2");
+    }
+    expect(() => loadConfig({ RELAY_MAX_PER_HOUR: "0" }, "linux")).toThrow(ConfigError);
+  });
+
   it("adds the Secure flag to cookies only for an https public URL", () => {
     expect(loadConfig({ PUBLIC_BASE_URL: "https://api.mutescroll.xyz" }, "linux").secureCookies).toBe(true);
     expect(loadConfig({ PUBLIC_BASE_URL: "http://localhost:8080" }, "linux").secureCookies).toBe(false);

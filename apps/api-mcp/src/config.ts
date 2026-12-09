@@ -93,6 +93,21 @@ export interface Config {
    * The value is never logged.
    */
   readonly adminStatsToken: string | undefined;
+  /** The home relay that retries `blocked_bot_check` links. Off when RELAY_TOKEN is unset. */
+  readonly relay: RelayConfig;
+}
+
+export interface RelayConfig {
+  /** Bearer token the relay presents. Unset means the relay is off and /v1/relay/* answers 404. Never logged. */
+  readonly token: string | undefined;
+  /** Jobs handed to the relay per rolling hour (RELAY_MAX_PER_HOUR). */
+  readonly maxPerHour: number;
+  /** A handed-off job the relay has not claimed in this time fails as `blocked_bot_check`. */
+  readonly claimTimeoutMs: number;
+  /** A claimed job with no result or failure in this time fails as `blocked_bot_check`. */
+  readonly resultTimeoutMs: number;
+  /** How long GET /v1/relay/next waits for a job before answering 204 (RELAY_POLL_SECONDS). */
+  readonly pollWaitMs: number;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Config {
@@ -142,7 +157,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, platform: NodeJ
     openaiAppsChallenge: readOpenAiAppsChallenge(env),
     attributionAdminToken: nonEmpty(env["ATTRIBUTION_ADMIN_TOKEN"]),
     adminStatsToken: readAdminStatsToken(env),
+    relay: {
+      token: readRelayToken(env),
+      maxPerHour: intEnv(env, "RELAY_MAX_PER_HOUR", 30, 1, 10_000),
+      claimTimeoutMs: intEnv(env, "RELAY_CLAIM_TIMEOUT_SECONDS", 20, 1, 600) * 1000,
+      resultTimeoutMs: intEnv(env, "RELAY_RESULT_TIMEOUT_SECONDS", 600, 10, 6 * 3600) * 1000,
+      pollWaitMs: intEnv(env, "RELAY_POLL_SECONDS", 25, 1, 55) * 1000,
+    },
   };
+}
+
+function readRelayToken(env: NodeJS.ProcessEnv): string | undefined {
+  const raw = nonEmpty(env["RELAY_TOKEN"]);
+  if (raw === undefined) return undefined;
+  if (raw.length < 32 || raw.length > 200) {
+    throw new ConfigError("RELAY_TOKEN must be between 32 and 200 characters");
+  }
+  return raw;
 }
 
 /** A public verification token. Reject a bad value without echoing it. */

@@ -17,7 +17,16 @@ export interface JobSource {
   readonly settle: (creditsCharged: number) => Promise<void>;
   /** Runs once when the job leaves the runner, whatever the outcome (deletes upload temp dirs). */
   readonly cleanup?: () => Promise<void>;
+  /** Rewrites a finished transcript before it is stored and billed (the relay restores the link's metadata). */
+  readonly adjustResult?: (transcript: WorkerTranscript) => WorkerTranscript;
 }
+
+/**
+ * Takes over a failed run instead of finishing it. Returning true means the job stays `running` and
+ * the taker now owns its `settle` and `cleanup`: it must end the job with `JobRunner.fail` or a new
+ * `submit` that carries the same `settle`. Returning false finishes the job as if no taker existed.
+ */
+export type FailureHandoff = (job: Job, source: JobSource, code: WorkerErrorCode, reason: string | undefined) => boolean;
 
 export interface JobRunnerOptions {
   readonly store: JobStore;
@@ -27,6 +36,8 @@ export interface JobRunnerOptions {
   readonly creditsFor: (transcript: WorkerTranscript) => number;
   /** Counts a terminal outcome. Not awaited, and a failure here never changes the job. */
   readonly recordOutcome?: (job: Job, outcome: JobOutcome) => Promise<void>;
+  /** Optional taker for failed runs (the home relay). Unset means every failure finishes the job. */
+  readonly handoff?: FailureHandoff;
 }
 
 interface QueuedRun {
@@ -75,10 +86,28 @@ export class JobRunner {
   }
 
   private async execute({ job, source }: QueuedRun): Promise<void> {
-    let charged = 0;
     try {
       await this.options.store.update(job.id, { status: "running", failure: null });
-      const outcome = await this.attempt(source);
+    } catch {
+      // Store failure: the job stays non-terminal until it expires. Logged without details.
+      logEvent("job.store_error", { job_id: job.id });
+      await this.settle(job, source, 0);
+      await this.cleanup(job, source);
+      return;
+    }
+    const outcome = await this.attempt(source);
+    if (!outcome.ok && this.options.handoff?.(job, source, outcome.code, outcome.reason) === true) return;
+    await this.finish(job, source, outcome);
+  }
+
+  /** Ends a handed-off job that could not be completed: failed with `code`, nothing charged. */
+  fail(job: Job, source: JobSource, code: WorkerErrorCode, reason?: string): Promise<void> {
+    return this.finish(job, source, { ok: false, code, reason });
+  }
+
+  private async finish(job: Job, source: JobSource, outcome: Outcome): Promise<void> {
+    let charged = 0;
+    try {
       await this.options.store.update(job.id, terminalPatch(outcome));
       charged = outcome.ok ? outcome.credits : 0;
       logEvent(outcome.ok ? "job.succeeded" : "job.failed", outcome.ok ? { job_id: job.id, method: outcome.transcript.method } : { job_id: job.id, code: outcome.code, ...(outcome.reason === undefined ? {} : { reason: outcome.reason }) });
@@ -103,11 +132,12 @@ export class JobRunner {
 
   private async attempt(source: JobSource): Promise<Outcome> {
     try {
-      const transcript = await this.options.worker.transcribe({
+      const raw = await this.options.worker.transcribe({
         target: source.target,
         language: source.language,
         maxSeconds: source.maxSeconds,
       });
+      const transcript = source.adjustResult === undefined ? raw : source.adjustResult(raw);
       return { ok: true, transcript, credits: this.options.creditsFor(transcript) };
     } catch (error) {
       return error instanceof MediaWorkerError ? { ok: false, code: error.code, reason: error.reason } : { ok: false, code: "worker_failed" };

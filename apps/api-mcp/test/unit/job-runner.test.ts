@@ -165,3 +165,64 @@ describe("JobRunner concurrency", () => {
     expect(() => setup({ transcribe: async () => transcriptFixture() }, 0)).toThrow(RangeError);
   });
 });
+
+describe("JobRunner failure handoff", () => {
+  it("leaves a handed-off job running, unsettled and uncounted until the taker ends it", async () => {
+    const worker: MediaWorker = {
+      transcribe: async () => {
+        throw new MediaWorkerError("blocked_bot_check", "bot_check");
+      },
+    };
+    const store = new MemoryJobStore({ ttl: TTL, now: () => Date.now() });
+    const settled: Settlement[] = [];
+    const recorded: string[] = [];
+    const cleaned: string[] = [];
+    const taken: Array<{ job: Job; source: JobSource }> = [];
+    const runner = new JobRunner({
+      store,
+      worker,
+      concurrency: 1,
+      creditsFor: () => 1,
+      recordOutcome: async (_job, outcome) => {
+        recorded.push(outcome);
+      },
+      handoff: (job, source, code) => {
+        if (code !== "blocked_bot_check") return false;
+        taken.push({ job, source });
+        return true;
+      },
+    });
+    const job = await createJob(store, "job_h");
+    runner.submit(job, sourceFor(settled, "job_h", { cleanup: async () => void cleaned.push("job_h") }));
+    await waitUntil(() => taken.length === 1);
+    await delay(20, undefined);
+    expect((await store.get("job_h"))?.status).toBe("running");
+    expect(settled).toEqual([]);
+    expect(recorded).toEqual([]);
+    expect(cleaned).toEqual([]);
+    expect(runner.runningCount).toBe(0);
+
+    const handed = taken[0];
+    if (handed === undefined) throw new Error("not handed off");
+    await runner.fail(handed.job, handed.source, "unavailable", "http_404");
+    expect(await store.get("job_h")).toMatchObject({ status: "failed", failure: "unavailable" });
+    expect(settled).toEqual([{ id: "job_h", credits: 0 }]);
+    await waitUntil(() => recorded.length === 1);
+    expect(recorded).toEqual(["unavailable"]);
+    expect(cleaned).toEqual(["job_h"]);
+  });
+
+  it("applies adjustResult before the transcript is stored and billed", async () => {
+    const worker: MediaWorker = { transcribe: async () => transcriptFixture(60) };
+    const { store, runner, settled } = setup(worker);
+    const job = await createJob(store, "job_a");
+    runner.submit(
+      job,
+      sourceFor(settled, "job_a", { adjustResult: (t) => ({ ...t, source: { ...t.source, title: "Relayed", duration_seconds: 1200 } }) }),
+    );
+    await waitUntil(async () => (await store.get("job_a"))?.status === "succeeded");
+    expect((await store.get("job_a"))?.result?.source.title).toBe("Relayed");
+    await waitUntil(() => settled.length === 1);
+    expect(settled).toEqual([{ id: "job_a", credits: 2 }]);
+  });
+});

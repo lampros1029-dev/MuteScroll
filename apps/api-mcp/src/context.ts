@@ -14,6 +14,7 @@ import { CreditQuota } from "./quota/credit-quota.js";
 import { SlidingWindowLimiter } from "./quota/sliding-window.js";
 import { createGoogleAuthClient, type GoogleAuthClient } from "./accounts/google-oauth.js";
 import { createMailer, type Mailer } from "./mail/gmail.js";
+import { RelayCoordinator } from "./relay/coordinator.js";
 import { createStores, type Stores } from "./stores.js";
 import { accountCallerFor } from "./teams/access.js";
 import { UploadTokenStore } from "./upload/tokens.js";
@@ -40,6 +41,8 @@ export interface AppContext {
   /** Google account sign-in. Tests inject a fake that never calls Google. */
   readonly google: GoogleAuthClient;
   readonly uploads: UploadTokenStore;
+  /** The home relay for `blocked_bot_check` links. Inert when RELAY_TOKEN is unset. */
+  readonly relay: RelayCoordinator;
   readonly now: () => number;
   close(): Promise<void>;
 }
@@ -85,13 +88,15 @@ export function createContext(config: Config, overrides: ContextOverrides = {}):
   });
   const billingProvider = overrides.billingProvider ?? createBillingProvider(config, fetch, stores.billingLinks, stores.userAttribution);
   const uploads = new UploadTokenStore({ ttlMs: config.uploadTokenTtlMs, now });
-  const runner = new JobRunner({
+  const runner: JobRunner = new JobRunner({
     store: stores.jobs,
     worker,
     concurrency: config.jobConcurrency,
     creditsFor: (transcript) => creditsForDuration(Math.max(0, transcript.source.duration_seconds ?? 0)),
     recordOutcome: (job, outcome) => recordJobOutcome(stores, job, outcome, now()),
+    ...(config.relay.token === undefined ? {} : { handoff: (job, source, code, reason): boolean => relay.offer(job, source, code, reason) }),
   });
+  const relay: RelayCoordinator = new RelayCoordinator({ config: config.relay, runner, now });
   const service = new TranscriptionService({
     store: stores.jobs,
     runner,
@@ -119,8 +124,12 @@ export function createContext(config: Config, overrides: ContextOverrides = {}):
     mailer: overrides.mailer ?? createMailer(config, fetch),
     google: overrides.google ?? createGoogleAuthClient(config.google, fetch),
     uploads,
+    relay,
     now,
-    close: () => stores.close(),
+    close: () => {
+      relay.close();
+      return stores.close();
+    },
   };
 }
 
@@ -141,6 +150,8 @@ export async function runMaintenance(ctx: AppContext): Promise<void> {
   // settle still charges correctly, because it shares the release row.
   await ctx.stores.ledger.releaseStaleHolds(ctx.now() - ctx.config.jobTtl.activeMs, ctx.now());
   await applyDueDowngrades(ctx.stores.users, ctx.stores.billingEvents, ctx.now());
+  // A relay handoff past its deadline falls back to blocked_bot_check, in case its timer did not fire.
+  await ctx.relay.sweep();
   ctx.uploads.prune();
   ctx.quota.prune();
   ctx.rateLimiter.prune();
