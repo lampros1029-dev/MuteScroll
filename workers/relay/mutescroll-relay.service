@@ -11,6 +11,8 @@ EnvironmentFile=/etc/mutescroll-relay.env
 Environment=XDG_CACHE_HOME=/var/cache/mutescroll-relay
 Environment=DENO_DIR=/var/cache/mutescroll-relay/deno
 Environment=PYTHONUNBUFFERED=1
+# yt-dlp looks for deno on PATH; it lives next to the relay.
+Environment=PATH=/opt/mutescroll-relay:/usr/local/bin:/usr/bin:/bin
 CacheDirectory=mutescroll-relay
 ExecStart=/opt/mutescroll-relay/venv/bin/python /opt/mutescroll-relay/mutescroll_relay.py
 Restart=always
