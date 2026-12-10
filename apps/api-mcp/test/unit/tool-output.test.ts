@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { failureOutput, toCallToolResult } from "../../src/mcp/output.js";
+import { LONG_TRANSCRIPT_WORDS, failureOutput, isLongTranscript, toCallToolResult } from "../../src/mcp/output.js";
 import { toolOutputSchema } from "../../src/mcp/schemas.js";
 
 const PLANS = "https://mutescroll.xyz/plans";
@@ -52,5 +52,44 @@ describe("upload fallback text", () => {
       type: "text",
       text: "Reason: an internal fault on MuteScroll's side, not a problem with the link. Please try again in a few minutes. You weren't charged for this.",
     });
+  });
+});
+
+describe("long transcripts", () => {
+  const WEB = "https://mutescroll.xyz";
+  const completed = (text: string) => ({ status: "completed" as const, job_id: JOB_ID, transcript_text: text });
+  const textOf = (result: ReturnType<typeof toCallToolResult>) => (result.content[0] as { text: string }).text;
+
+  it("leaves a short transcript as the transcript alone", () => {
+    const text = "[00:00] Hello there";
+    expect(textOf(toCallToolResult(completed(text), undefined, WEB))).toBe(text);
+  });
+
+  it("ends a long transcript with the full-text note and the transcript page link, text unchanged", () => {
+    const text = Array.from({ length: LONG_TRANSCRIPT_WORDS }, (_, i) => `w${i}`).join(" ");
+    const output = completed(text);
+    const result = toCallToolResult(output, undefined, WEB);
+    const shown = textOf(result);
+    expect(shown.startsWith(`${text}
+
+---
+Note: this transcript is long.`)).toBe(true);
+    expect(shown).toContain("canvas");
+    expect(shown).toContain("file");
+    expect(shown).toContain(`https://mutescroll.xyz/try?job=${JOB_ID}`);
+    expect(shown).not.toMatch(/pricing|checkout|upgrade|plans/i);
+    // Structured content carries the transcript only, exactly as before.
+    expect(result.structuredContent).toEqual(output);
+  });
+
+  it("counts characters for text written without spaces", () => {
+    expect(isLongTranscript("字".repeat(6000))).toBe(true);
+    expect(isLongTranscript("字".repeat(500))).toBe(false);
+    expect(isLongTranscript(Array.from({ length: LONG_TRANSCRIPT_WORDS - 1 }, () => "a").join(" "))).toBe(false);
+  });
+
+  it("adds nothing when no website origin is given", () => {
+    const text = Array.from({ length: LONG_TRANSCRIPT_WORDS }, () => "word").join(" ");
+    expect(textOf(toCallToolResult(completed(text)))).toBe(text);
   });
 });

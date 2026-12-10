@@ -65,19 +65,48 @@ export interface WwwAuthenticate {
 }
 
 /** Text for hosts that only read `content`; `structuredContent` carries the full PRD 8.1 shape. */
-export function toCallToolResult(output: ToolOutput, wwwAuthenticate?: WwwAuthenticate): CallToolResult {
+/**
+ * A chat reply shows roughly this much text before a host starts to shorten or summarize it. Past it,
+ * the text result ends with a note asking for the full text in a canvas or a file, and a link to the
+ * transcript page. Counted in words, or in characters for scripts written without spaces.
+ */
+export const LONG_TRANSCRIPT_WORDS = 1000;
+export const LONG_TRANSCRIPT_CHARS = 6000;
+
+export function isLongTranscript(text: string): boolean {
+  if (text.length >= LONG_TRANSCRIPT_CHARS) return true;
+  return text.split(/\s+/).filter((word) => word !== "").length >= LONG_TRANSCRIPT_WORDS;
+}
+
+/** The website page that shows a finished job in full, with its exports. */
+export function transcriptPageUrl(webOrigin: string, jobId: string): string {
+  return `${webOrigin}/try?job=${encodeURIComponent(jobId)}`;
+}
+
+/**
+ * `webOrigin` adds the long-transcript note to the text result. The structured content and the tool
+ * definitions are the same with or without it.
+ */
+export function toCallToolResult(output: ToolOutput, wwwAuthenticate?: WwwAuthenticate, webOrigin?: string): CallToolResult {
   return {
-    content: [{ type: "text", text: textFor(output) }],
+    content: [{ type: "text", text: textFor(output, webOrigin) }],
     structuredContent: output,
     isError: output.status === "failed",
     ...(wwwAuthenticate === undefined ? {} : { _meta: { "mcp/www_authenticate": wwwAuthenticate } }),
   };
 }
 
-function textFor(output: ToolOutput): string {
+function textFor(output: ToolOutput, webOrigin?: string): string {
   switch (output.status) {
-    case "completed":
-      return output.transcript_text ?? "";
+    case "completed": {
+      const text = output.transcript_text ?? "";
+      if (webOrigin === undefined || !isLongTranscript(text)) return text;
+      const page = output.job_id === undefined ? "" : ` The full transcript, with exports, is also here: ${transcriptPageUrl(webOrigin, output.job_id)}`;
+      return `${text}
+
+---
+Note: this transcript is long. Show the person the full text exactly as written, not a summary: open it in a canvas or give it as a file when you can.${page}`;
+    }
     case "processing":
       return `The transcription is still running. Call get_transcription with job_id "${output.job_id ?? ""}" in a moment.`;
     case "failed": {
