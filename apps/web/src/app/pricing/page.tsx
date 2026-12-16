@@ -6,10 +6,11 @@ import { FoundingCheckout } from "../../components/pricing/checkout-button";
 import { formatUsd } from "../../lib/format";
 import { TAX_NOTE } from "../../lib/legal";
 import { FOUNDING_PASS, PLANS, type PlanFeatures } from "../../lib/pricing";
+import { ACCEPTED_LABEL } from "../../lib/upload";
 
 export const metadata: Metadata = {
   title: "Pricing — timestamped transcripts",
-  description: "MuteScroll plans for a timestamped transcript of a public video link. Creator starts at $7.99 a month, or $59 a year.",
+  description: "MuteScroll plans for a timestamped transcript of a public video link, or of an audio or video file you upload. Creator starts at $7.99 a month, or $59 a year.",
   alternates: { canonical: "/pricing" },
 };
 
@@ -18,7 +19,7 @@ const COMPARE_ROWS: ReadonlyArray<{
   readonly key: keyof PlanFeatures;
 }> = [
   { label: "Credits", key: "credits" },
-  { label: "Longest video", key: "maxLength" },
+  { label: "Longest video or audio file", key: "maxLength" },
   { label: "Where you can use it", key: "surfaces" },
   { label: "Transcript library", key: "library" },
   { label: "Exports", key: "exports" },
@@ -38,10 +39,10 @@ export default function PricingPage() {
         <p className="kicker">Pricing</p>
         <h1 className="display-small">Start small. Upgrade when the month runs out.</h1>
         <p className="section-lede">
-          A timestamped transcript of a public video link, or of a file you upload, with uncertain words flagged and
-          exports you can keep. MuteScroll does not return video frames. ChatGPT, Claude, or Cursor does the summary,
-          the translation, and the claim check. Monthly and annual are the same three paid plans. Annual costs less
-          than twelve monthly payments.
+          A timestamped transcript of a public video link, or of an audio or video file you upload, with uncertain words
+          flagged and exports you can keep. MuteScroll does not return video frames. ChatGPT, Claude, or Cursor does
+          the summary, the translation, and the claim check. Monthly and annual are the same three paid plans. Annual
+          costs less than twelve monthly payments.
         </p>
       </header>
 
@@ -52,6 +53,9 @@ export default function PricingPage() {
         <p>
           A signed-in account continues to Paddle from the plan button. Paddle is the merchant of record. {TAX_NOTE}{" "}
           Free anonymous use is available now in the <Link href="/try">transcriber</Link>.
+        </p>
+        <p>
+          Have a promo code? Enter it at <Link href="/checkout">checkout</Link>.
         </p>
       </aside>
 
@@ -91,7 +95,7 @@ export default function PricingPage() {
           </li>
           <li className="rule">
             <h3 className="rule-title">Failed jobs never use credits.</h3>
-            <p>If we cannot transcribe a video, the job fails for free and the credit goes back to your balance.</p>
+            <p>If we cannot transcribe a video or an audio file, the job fails for free and the credit goes back to your balance.</p>
           </li>
         </ul>
       </section>
@@ -103,7 +107,7 @@ export default function PricingPage() {
         <div className="credit-grid">
           <p>
             <strong>1 credit = up to 10 minutes of audio.</strong> Each started 10 minutes costs one credit. A short video
-            costs 1 credit, and a 45-minute podcast costs 5.
+            or a voice note costs 1 credit, and a 45-minute podcast costs 5. Audio and video files cost the same.
           </p>
           <p>
             Need more than the monthly allowance? A pack adds 500 credits for $5 or 2,000 for $15. A pack does not change
@@ -192,7 +196,12 @@ const PRICING_FAQ: ReadonlyArray<{ readonly question: string; readonly answer: s
   },
   {
     question: "What counts as a credit?",
-    answer: "One credit is up to 10 minutes of audio. A short video costs 1 credit. A 45-minute recording costs 5.",
+    answer: "One credit is up to 10 minutes of audio. A short video or a voice note costs 1 credit. A 45-minute recording costs 5.",
+  },
+  {
+    question: "Can I upload audio?",
+    answer:
+      `Yes, on every plan, Free included. Upload a voice note, an interview, a meeting, a podcast or a lecture as an audio file. ${ACCEPTED_LABEL} It costs the same credits as a video of the same length.`,
   },
   {
     question: "Should I pay monthly or annually?",
@@ -207,7 +216,7 @@ const PRICING_FAQ: ReadonlyArray<{ readonly question: string; readonly answer: s
   {
     question: "Do you offer a discount?",
     answer:
-      `Annual billing costs less than paying monthly. The Founding Pass is $${FOUNDING_PASS.priceUsd} for ${FOUNDING_PASS.termMonths} months of Pro, for the first ${FOUNDING_PASS.seatLimit} members, and that price stays while the subscription stays.`,
+      `Annual billing costs less than paying monthly. The Founding Pass is $${FOUNDING_PASS.priceUsd} for ${FOUNDING_PASS.termMonths} months of Pro, for the first ${FOUNDING_PASS.seatLimit} members, and that price stays while the subscription stays. You can also get that price by typing ${FOUNDING_PASS.promoCode} on a Pro yearly checkout. It is the same offer, for the same first ${FOUNDING_PASS.seatLimit} members.`,
   },
   {
     question: "What if a transcription fails?",

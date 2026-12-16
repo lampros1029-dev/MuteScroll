@@ -66,7 +66,7 @@ export function LibraryPanel() {
       <div className="paste">
         <p>No transcripts yet.</p>
         <Link className="btn btn-primary" href="/try">
-          Transcribe a video
+          Transcribe a video or audio file
         </Link>
       </div>
     );

@@ -1,3 +1,4 @@
+import { hasUnlimitedCredits } from "../accounts/entitlement.js";
 import type { ApiKeyRecord, UserRecord } from "../accounts/types.js";
 import { includedSeats, type PlanDefinition } from "../billing/plans.js";
 import type { Transcription } from "../export/model.js";
@@ -19,7 +20,8 @@ export interface CreditsView {
 
 /**
  * GET /v1/me, also returned by sign-up and log-in. `plan` is the account's own plan. For an active
- * team member `credits` is the team's pool, and `team` says whose team it is.
+ * team member `credits` is the team's pool, and `team` says whose team it is. When `unlimited` is true
+ * the credits figures are only a finite stand-in: no run is refused.
  */
 export function meView(user: UserRecord, credits: CreditsView, team: TeamView = null) {
   return {
@@ -27,6 +29,7 @@ export function meView(user: UserRecord, credits: CreditsView, team: TeamView = 
     email_verified: user.emailVerifiedAt !== null,
     plan: user.plan,
     billing_interval: user.billingInterval,
+    unlimited: hasUnlimitedCredits(user),
     credits: {
       remaining: credits.remaining,
       allowance: credits.allowance,

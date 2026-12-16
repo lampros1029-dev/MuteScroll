@@ -21,8 +21,8 @@ export default function PrivacyPage() {
   return (
     <LegalDocument
       title="Privacy"
-      lede="This explains what MuteScroll stores when you transcribe a video or open an account, where it goes, and how long it stays."
-      updated="21 October 2026"
+      lede="This explains what MuteScroll stores when you transcribe a video or an audio file, or open an account, where it goes, and how long it stays."
+      updated="16 December 2026"
     >
       <section aria-labelledby="who">
         <h2 id="who">Who we are</h2>
@@ -51,8 +51,8 @@ export default function PrivacyPage() {
                 <td>With the transcript. Anonymous results: 24 hours.</td>
               </tr>
               <tr>
-                <td>Audio taken from the video, or the file you upload</td>
-                <td>To run speech recognition when the video's own captions are missing.</td>
+                <td>Audio taken from the video, or the audio or video file you upload</td>
+                <td>To run speech recognition on an upload, or on a link when the video&apos;s own captions are missing.</td>
                 <td>Deleted when the job finishes. Not returned to you, and not shared between users.</td>
               </tr>
               <tr>
@@ -81,8 +81,16 @@ export default function PrivacyPage() {
                 <td>While the account exists. Deleting the account removes them.</td>
               </tr>
               <tr>
+                <td>Promo code redemption: which account redeemed a code, and when</td>
+                <td>
+                  To give the account what the code is for, once. The code itself is kept only as a hash. A discount code
+                  used at checkout is recorded by Paddle with the payment.
+                </td>
+                <td>While the account exists. Deleting the account removes it.</td>
+              </tr>
+              <tr>
                 <td>Network address (IP address)</td>
-                <td>To apply the anonymous usage limit and to slow abusive sign-ups and logins.</td>
+                <td>To apply the anonymous usage limit and to slow abusive sign-ups, logins, and promo code attempts.</td>
                 <td>The anonymous credit limit keeps it in the running process for up to 7 days, then it ages out. A restart drops it sooner.</td>
               </tr>
               <tr>
@@ -111,10 +119,11 @@ export default function PrivacyPage() {
           browser, and does not use a person&apos;s cookies to reach a video. There is no retrieval vendor. When the
           site that hosts a video blocks our server, the link may be read once more from a computer the operator runs
           in Greece, which keeps nothing after it hands the audio to our server. An upload is transcribed from its
-          audio.
+          audio. An audio file you upload, such as a voice note or a recorded meeting, is handled exactly like a video
+          file you upload: its audio goes to Groq, and the file is deleted when the job finishes.
         </p>
         <p>
-          We store the link, the metadata, and the transcript. We do not store the content of your conversations with
+          We store the transcript, the metadata, and the link when you gave one. We do not store the content of your conversations with
           ChatGPT, Claude, or Cursor, and we do not ask for it.
         </p>
         <p>
@@ -243,7 +252,7 @@ export default function PrivacyPage() {
       <section aria-labelledby="report">
         <h2 id="report">Report a transcript</h2>
         <p>
-          If you own a video, or you believe a stored transcript is illegal, email{" "}
+          If you own a video or a recording, or you believe a stored transcript is illegal, email{" "}
           <a href={CONTACT_MAILTO}>{CONTACT_EMAIL}</a> with:
         </p>
         <ul>

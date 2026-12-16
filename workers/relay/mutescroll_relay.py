@@ -35,7 +35,8 @@ from mutescroll_media.sources import MediaSource, RetrievalError, YtDlpSource
 DEFAULT_API = "https://api.mutescroll.xyz"
 # Low bitrate saves the home connection. Speech recognition does not need more.
 AUDIO_FORMAT = "bestaudio[abr<=64]/bestaudio/best"
-# What the API accepts (apps/api-mcp/src/upload/media-types.ts). Anything else is re-encoded to MP3.
+# Posted as they are. The API accepts more audio formats (apps/api-mcp/src/upload/media-types.ts), but
+# anything not listed here is re-encoded to MP3, which is small and works with an older API too.
 UPLOAD_TYPES = {
     "m4a": "audio/mp4",
     "mp4": "video/mp4",
@@ -177,7 +178,7 @@ def _reason(value: str) -> str:
 
 
 def to_mp3(source: Path, target: Path) -> Path:
-    """Re-encode audio the API does not accept (for example Ogg Opus) to mono 64 kbit/s MP3."""
+    """Re-encode audio that is not in UPLOAD_TYPES (for example Ogg Opus) to mono 64 kbit/s MP3."""
     subprocess.run(
         ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), "-vn", "-ac", "1", "-b:a", "64k", str(target)],
         check=True,

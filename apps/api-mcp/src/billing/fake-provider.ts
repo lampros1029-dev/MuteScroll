@@ -22,6 +22,10 @@ export class FakeBillingProvider implements BillingProvider {
     return { transactionId: `fake_${this.checkouts.length}`, url: null };
   }
 
+  async applyFoundingDiscount(_input: { readonly userId: string; readonly transactionId: string }): Promise<void> {
+    throw new BillingNotConfiguredError();
+  }
+
   async createAddonCheckout(input: AddonCheckoutInput): Promise<CheckoutSession> {
     this.addons.push(input);
     return { transactionId: `fake_addon_${this.addons.length}`, url: null };

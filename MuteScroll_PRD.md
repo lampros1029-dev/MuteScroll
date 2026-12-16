@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Product | **MuteScroll** — read any video, right inside your AI chat |
+| Product | **MuteScroll** — video and voice as text, right inside your AI chat |
 | Surfaces | ChatGPT app (Apps SDK / MCP) · Claude, Cursor & any MCP client · Web app · REST API |
 | Version | PRD v2.0 (MVP scope) |
 | Date | 2026-10-12 |
@@ -11,6 +11,7 @@
 
 ### Changelog
 
+- **Audio and promo codes (2026-12-16, built, not live yet)**: uploads now take audio files and voice recordings (voice notes, interviews, meetings, podcasts, lectures), not only video. Audio: MP3, M4A, WAV, OGG, OPUS, FLAC, AAC, AMR. Video: MP4, MOV, WebM. The MCP tool definitions are unchanged on purpose, so the approved ChatGPT listing stays as it is. Checkout takes a promo code: `MUTESCROLL100` gives the Founding Pass price on Pro yearly for the first 100 members. A promo code is website-only and never appears in a tool message (§4.1).
 - **v2.0 (2026-10-12)**: rewrite. Added the platform-policy constraints that change the business model (§4), competitive and open-source landscape (§3), a retrieval strategy that survives datacenter IP blocking (§9), the "ears first, eyes when needed" accuracy model (§11), a tool contract compliant with the ChatGPT app guidelines (§8), unit economics (§19), and a Hormozi-based pricing and offer model (§20). Original v1.0 requirements were kept and tightened.
 - **v1.0**: initial "Universal Video Transcriber for ChatGPT" PRD.
 
@@ -18,7 +19,7 @@
 
 ## 1. Summary
 
-MuteScroll turns a video link into a timestamped, trustworthy transcript **inside the AI assistant the user already works in**: ChatGPT, Claude, Cursor or any MCP client. The assistant then does what it is good at: summarizing, translating, extracting hooks, fact-checking, comparing.
+MuteScroll turns a video link, or an uploaded audio or video file, into a timestamped, trustworthy transcript **inside the AI assistant the user already works in**: ChatGPT, Claude, Cursor or any MCP client. The assistant then does what it is good at: summarizing, translating, extracting hooks, fact-checking, comparing.
 
 ```
 Today:   Video → download → extract audio → transcription site → copy → paste into ChatGPT → analyze
@@ -127,7 +128,7 @@ These come from the current [ChatGPT plugin/app submission guidelines](https://d
 
 ### 5.1 MVP goals
 
-1. Accept a supported URL **or an uploaded file** and return a timestamped transcript in the chat.
+1. Accept a supported URL **or an uploaded audio or video file** and return a timestamped transcript in the chat.
 2. Auto-detect spoken language; handle code-switching (e.g. Greek + English).
 3. Prefer existing captions; run ASR only when needed.
 4. Never alter meaning (numbers, names, negations). Flag low-confidence spans instead of guessing.
@@ -160,7 +161,8 @@ A video editor, a social-media downloader (we never return the media file to the
 | Source | MVP | Retrieval notes |
 |---|---|---|
 | Public video link | ✅ | Read when MuteScroll can reach it. Captions first, then audio. Other links get the one-time upload path. |
-| **Uploaded file** (mp4, mov, webm, m4a, mp3, wav) | ✅ | Same pipeline, same output |
+| **Uploaded audio file** (mp3, m4a, wav, ogg, oga, opus, flac, aac, amr) | ✅ | Same pipeline, same output. Added 2026-12-16: ogg, oga, opus, flac, aac, amr |
+| **Uploaded video file** (mp4, mov, webm) | ✅ | Same pipeline, same output |
 | Private / login-required / DRM / paywalled | ❌ never | Explain + offer upload |
 
 Platform adapters live behind one interface (§9.2), so adding a source is a single file plus tests.
@@ -513,7 +515,7 @@ Built with the Hormozi knowledge base (*$100M Offers*, *$100M Leads*, *$100M Mon
 | Monthly | $0 | **$7.99** | **$16.99** | **$49** |
 | Annual (default toggle) | — | $59 / yr ($4.92/mo) | **$119 / yr ($9.92/mo)** | $468 / yr |
 | Credits / month (1 credit = ≤10 min audio) | **20** | 400 | 1,500 | 6,000 pooled |
-| Max length per video | 10 min | 60 min | 3 h | 3 h |
+| Max length per video or audio file | 10 min | 60 min | 3 h | 3 h |
 | Surfaces | ChatGPT, Claude, web | all | all | all + REST API keys |
 | Timestamps, auto-language, captions-first | ✅ | ✅ | ✅ | ✅ |
 | Uncertainty flags | ✅ | ✅ | ✅ | ✅ |
@@ -576,13 +578,13 @@ Named with Hormozi's MAGIC naming: **M**agnet reason (launch), **A**vatar (creat
 
 ## 21. Go-to-market and copy (initial)
 
-**Positioning one-liner:** *MuteScroll gives your AI ears for any video. Paste a link and get a timestamped, trustworthy transcript right inside ChatGPT or Claude.*
+**Positioning one-liner:** *MuteScroll gives your AI ears for video and voice. Paste a public video link, or upload a recording, and get a timestamped, trustworthy transcript right inside ChatGPT or Claude.*
 
 **Landing page headline candidates (A/B):**
 
-1. "Stop rewatching. Start reading." — Turn a public video, or a file you upload, into text inside ChatGPT.
+1. "Stop rewatching. Start reading." — Turn a public video link, or an audio or video file you upload, into text inside ChatGPT.
 2. "Your competitors' scripts, in 10 seconds."
-3. "Read any video. Right in your AI chat."
+3. "Video and voice, as text. Right in your AI chat."
 
 **Directory listing** (no pricing words, no comparisons): "Transcribe a public video link, or a file you upload, into timestamped text you can summarize, translate and analyze."
 

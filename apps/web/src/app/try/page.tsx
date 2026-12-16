@@ -4,9 +4,9 @@ import { TryClient } from "../../components/try/try-client";
 import { normalizeLink } from "../../lib/platform";
 
 export const metadata: Metadata = {
-  title: "Transcribe a video",
+  title: "Transcribe a video or audio file",
   description:
-    "Paste a public video link or upload a file to get a timestamped transcript with flagged uncertain words.",
+    "Paste a public video link, or upload an audio or video file, to get a timestamped transcript with flagged uncertain words.",
   alternates: { canonical: "/try" },
 };
 
@@ -29,11 +29,11 @@ export default async function TryPage({ searchParams }: TryPageProps) {
   return (
     <div className="container page try-page">
       <header className="page-head">
-        <h1 className="display-small">Transcribe a video</h1>
+        <h1 className="display-small">Transcribe a video or audio file</h1>
         <p className="section-lede">
-          Paste a public video link, or upload a file. MuteScroll reads a public video link when it can reach it. Other
-          links get the one-time upload path. You get a timestamped transcript, with uncertain words flagged, that you
-          can copy or export.
+          Paste a public video link, or upload a voice note, an interview, a meeting, a podcast or a lecture as a file.
+          MuteScroll reads a public video link when it can reach it. Other links get the one-time upload path. You get a
+          timestamped transcript, with uncertain words flagged, that you can copy or export.
         </p>
       </header>
       <TryClient initialUrl={initialUrl} initialJobId={initialJobId} />

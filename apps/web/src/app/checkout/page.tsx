@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 
-import { PaddleCheckout } from "./paddle-checkout";
+import { CheckoutFlow } from "./checkout-flow";
 
 export const metadata: Metadata = {
   title: "Checkout",
@@ -21,13 +21,8 @@ export default async function CheckoutPage({ searchParams }: CheckoutPageProps) 
       <header className="page-head">
         <p className="kicker">Payment</p>
         <h1 className="display-small">Checkout</h1>
-        {transactionId.length === 0 ? (
-          <p className="section-lede">This page opens when you start a payment.</p>
-        ) : (
-          <p className="section-lede">The payment form uses the email on the signed-in account when there is one.</p>
-        )}
       </header>
-      <PaddleCheckout transactionId={transactionId} />
+      <CheckoutFlow transactionId={transactionId} />
     </div>
   );
 }

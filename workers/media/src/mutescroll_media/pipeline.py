@@ -17,7 +17,7 @@ from typing import TypeVar
 
 from .agreement import find_disagreements
 from .asr import AsrError, TranscriptionProvider
-from .audio import NoSpeechError, extract_audio, probe_duration, split_audio
+from .audio import NoSpeechError, extract_audio, media_kind, probe_duration, split_audio
 from .cache import TranscriptCache
 from .models import AsrOutput, Method, Segment, TranscriptResult, UncertainSpan, VideoMetadata, Word
 from .postprocess import (
@@ -92,7 +92,7 @@ def _transcribe_uncached(
 
     duration = info.metadata.duration_seconds
     if duration is not None and duration > max_seconds:
-        raise RetrievalError("too_long", f"Video is {int(duration)}s; the limit is {int(max_seconds)}s.")
+        raise RetrievalError("too_long", f"Media is {int(duration)}s; the limit is {int(max_seconds)}s.")
 
     manual = source.fetch_captions(info, requested, automatic=False)
     if manual is not None:
@@ -189,7 +189,12 @@ def _transcribe_media(
     segments = [replace(s, text=clean_text(s.text)) for s in segments if s.text.strip()]
     if not segments:
         raise NoSpeechError("Processed the media but found no meaningful speech (music or sound only).")
-    metadata = replace(metadata, duration_seconds=metadata.duration_seconds or duration)
+    metadata = replace(
+        metadata,
+        duration_seconds=metadata.duration_seconds or duration,
+        # An upload, or a link whose formats did not say: look at the file itself.
+        content_type=metadata.content_type or media_kind(media),
+    )
     return _assemble(metadata, detected, "asr", segments, duration, doubts)
 
 
@@ -214,6 +219,7 @@ def _listen_twice(
 
 def _from_captions(metadata: VideoMetadata, captions: CaptionResult, method: Method) -> TranscriptResult:
     segments = [replace(s, text=clean_text(s.text)) for s in captions.segments if s.text.strip()]
+    metadata = replace(metadata, content_type=metadata.content_type or "video")  # captions belong to a video
     duration = metadata.duration_seconds or (segments[-1].end if segments else 0.0)
     return _assemble(metadata, captions.language, method, segments, duration)
 

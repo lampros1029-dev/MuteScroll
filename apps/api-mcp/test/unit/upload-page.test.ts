@@ -26,8 +26,12 @@ describe("upload page copy", () => {
     expect(html).toContain("This is the one-time upload.");
     expect(html).toContain("Choose a file");
     expect(html).toContain("No file chosen");
-    expect(html).toContain("Accepted: MP4, MOV, WebM, M4A, MP3, WAV.");
-    expect(html).toContain("Maximum size: 2048 MB.");
+    expect(html).toContain("Choose an audio or video file");
+    expect(html).toContain("Audio: MP3, M4A, WAV, OGG, OPUS, FLAC, AAC, AMR. Video: MP4, MOV, WebM. Maximum size: 2048 MB.");
+    const accept = html.match(/accept="([^"]*)"/)?.[1]?.split(",") ?? [];
+    for (const type of ["mp3", "m4a", "wav", "ogg", "oga", "opus", "flac", "aac", "amr", "mp4", "mov", "webm"]) expect(accept).toContain(`.${type}`);
+    expect(accept).toEqual(expect.arrayContaining(["audio/*", "video/*"]));
+    expect(html).not.toMatch(/\bprice|discount|promo|upgrade|\/pricing|\/checkout/i);
     expect(html).toContain('id="file"');
     expect(html).toContain('type="file"');
     expect(html).toContain('id="filename"');

@@ -1,6 +1,7 @@
 # MuteScroll REST API v1
 
 Contract for `apps/api-mcp` (implemented) and `apps/web` (consumer). Base URL: `PUBLIC_BASE_URL`. JSON in, JSON out, UTF-8.
+Input is a public video link (`POST /v1/transcriptions`) or an audio or video file (`POST /v1/uploads`).
 There are no CORS headers: call the API from the web app's own origin, or through the same host.
 
 Every error, on every `/v1` route, has this shape:
@@ -19,10 +20,10 @@ Messages are copy from `apps/api-mcp/src/mcp/messages.ts` (PRD 13). Responses ne
 | 401 | `unauthorized`, `invalid_credentials` | A presented API key is unknown or malformed, or the endpoint needs an account. Wrong email or password gives the same answer for unknown addresses. |
 | 402 | `quota_exceeded` | Account has too few credits left this period. |
 | 403 | `forbidden`, `csrf_failed`, `plan_required`, `insufficient_scope` | API keys cannot manage API keys. A cookie-authenticated write lacks a matching `x-csrf-token`. Creating an API key requires the Team plan. An OAuth token lacks the scope that call needs. `email_not_verified` (403): a team invite was opened by an account whose address is not confirmed. |
-| 404 | `not_found` | Unknown id, or a job the caller may not see. Never 403. |
+| 404 | `not_found`, `promo_not_found` | Unknown id, or a job the caller may not see. Never 403. A promo code that is not valid. |
 | 405 | `method_not_allowed` | `Allow` header lists the methods. |
-| 409 | `email_taken`, `not_ready`, `job_failed`, `already_in_team`, `seats_full` | Address already registered. Export or delete while a job runs. Export of a failed job. The person is already in a team, or holds their own Team plan. The team has no free seat. |
-| 413 | `too_large`, `too_long` | Body or upload over its limit. Video longer than the plan allows. |
+| 409 | `email_taken`, `not_ready`, `job_failed`, `already_in_team`, `seats_full`, `promo_used_up`, `promo_not_applicable`, `promo_payment_started` | Address already registered. Export or delete while a job runs. Export of a failed job. The person is already in a team, or holds their own Team plan. The team has no free seat. A promo code reached its limit, the open checkout is for something the code does not cover, or its payment has already started. |
+| 413 | `too_large`, `too_long` | Body or upload over its limit. Video or audio longer than the plan allows. |
 | 415 | `unsupported_media_type`, `unsupported_file_type` | Wrong request `Content-Type`. Upload extension, MIME type or file bytes not supported. |
 | 422 | `no_speech`, `no_audio_track`, `media_error`, `live_stream`, `drm_protected` | The media cannot be transcribed. Nothing is charged. |
 | 429 | `rate_limited`, `quota_exceeded` | Too many requests, or an anonymous caller's quota is spent. `Retry-After` gives seconds. |
@@ -53,12 +54,13 @@ Messages are copy from `apps/api-mcp/src/mcp/messages.ts` (PRD 13). Responses ne
 | `DELETE /v1/api-keys/:id` | session + CSRF | 204. 404 for another account's id. |
 | `GET /v1/oauth/grants` | session or Bearer | `{ "grants": [{ id, client_name, scope, created_at }] }`. Names and scopes only. `id` is the OAuth client id. No tokens or hashes. |
 | `DELETE /v1/me` | session + CSRF | 204. Deletes the account. The cascade removes transcripts, API keys, and OAuth grants, and cancels a Paddle subscription when one is stored. |
-| `POST /v1/checkout` | session + CSRF | Body `{ "plan": "creator" \| "pro" \| "team" \| "founding", "interval": "month" \| "year" }`, or `{ "addon": "pack_500" \| "pack_2000" \| "seat" }` with no plan and no interval. Plan bodies map to the price keys `creator_month`, `creator_year`, `pro_month`, `pro_year`, `team_month`, `team_year`, and `founding` (`founding` uses the founding price). A pack adds credits and does not replace the subscription. `seat` adds one Team seat and does not replace the Team plan; on any other plan it is 403. 200 `{ "url" }` is the Paddle checkout address. 503 `billing_not_configured` when that price is not configured. |
+| `POST /v1/checkout` | session + CSRF | Body `{ "plan": "creator" \| "pro" \| "team" \| "founding", "interval": "month" \| "year" }`, or `{ "addon": "pack_500" \| "pack_2000" \| "seat" }` with no plan and no interval. Plan bodies map to the price keys `creator_month`, `creator_year`, `pro_month`, `pro_year`, `team_month`, `team_year`, and `founding` (`founding` uses the founding price). A pack adds credits and does not replace the subscription. `seat` adds one Team seat and does not replace the Team plan; on any other plan it is 403. 200 `{ "url" }` is the Paddle checkout address. 503 `billing_not_configured` when that price is not configured. 409 `promo_used_up` for `founding` when all 100 Founding Passes are taken. |
+| `POST /v1/promo` | session + CSRF | Redeems a promo code. See [`POST /v1/promo`](#post-v1promo). |
 | `POST /v1/billing/portal` | session + CSRF | 200 `{ "url" }` opens the Paddle customer portal. 503 `billing_not_configured` when billing is not configured. |
 
 Rules: email is trimmed and lower-cased, and must be a plausible address. Password is 10 to 128 characters. Passwords are stored as scrypt hashes with a per-user salt. Sign-ups are limited per IP (`AUTH_SIGNUPS_PER_IP_PER_HOUR`, default 5). Log-in attempts are limited per IP (`AUTH_LOGINS_PER_IP_PER_MINUTE`, default 10).
 
-`Me` body: `{ "email", "plan", "credits": { "remaining", "resets_at" }, "team", "created_at" }`. `resets_at` is the next UTC month start. `plan` is always the account's own plan. `team` is the `Team` object below, or `null`. For a member whose membership is in effect, `credits` is the team's pool, not the member's own allowance.
+`Me` body: `{ "email", "plan", "unlimited", "credits": { "remaining", "resets_at" }, "team", "created_at" }`. `unlimited` is a boolean: when it is `true`, no run is refused for credits, and the `credits` figures are only a finite stand-in. It does not change `plan`. `resets_at` is the next UTC month start. `plan` is always the account's own plan. `team` is the `Team` object below, or `null`. For a member whose membership is in effect, `credits` is the team's pool, not the member's own allowance.
 
 Keys have the form `msk_` plus 43 random base64url characters. Only a SHA-256 hash is stored.
 
@@ -110,11 +112,30 @@ Rules:
 
 - Free accounts get **20 credits per calendar month (UTC)**. 1 credit = up to 10 minutes of audio (started minutes round up).
 - A run **holds 1 credit** when it starts. On success the hold is released and the real cost charged. On failure the hold is released and nothing is charged. A run that never finishes (for example, the server restarted mid-job) has its hold released by maintenance once the active-job window (2 h) has passed.
-- Each plan has a **longest video**: free 10 min, creator 60 min, pro and team 3 h. `MEDIA_MAX_SECONDS` still caps every plan.
+- Each plan has a **longest recording**, the same for a link, a video file and an audio file: free 10 min, creator 60 min, pro and team 3 h. `MEDIA_MAX_SECONDS` still caps every plan.
 - Anonymous use is 5 credits per rolling 7 days. That allowance is separate from a signed-in plan's monthly credits. The longest video without an account is the Free plan's 10 min. Anonymous results are kept for 24 hours.
 - The plan table is `apps/api-mcp/src/billing/plans.ts`.
 
-`GET /v1/plans` (public, no auth): `{ "plans": [{ id, name, monthly_credits, max_video_minutes, price_usd_monthly }] }`. The list has no checkout URLs. Signed-in checkout is `POST /v1/checkout` on the website.
+`GET /v1/plans` (public, no auth): `{ "plans": [{ id, name, monthly_credits, max_video_minutes, price_usd_monthly }] }`. `max_video_minutes` keeps its name and covers audio files too. The list has no checkout URLs. Signed-in checkout is `POST /v1/checkout` on the website.
+
+### `POST /v1/promo`
+
+Website session and CSRF, like `POST /v1/checkout`. An API key or an OAuth token gets 403 `forbidden`.
+
+Body: `{ "code": string (1 to 64 characters), "transaction_id"?: string }`. `transaction_id` is the Paddle transaction of the checkout that is open on the page. The code is trimmed and matched without regard to letter case, and it may contain symbols.
+
+| Response | Meaning |
+|---|---|
+| 200 `{ "kind": "unlimited" }` | The account now has free unlimited use. Sending the same code again from the same account gives the same answer. |
+| 200 `{ "kind": "discount_applied" }` | The discount is on the open transaction. Load the payment form again. |
+| 200 `{ "kind": "checkout", "url": "https://..." }` | A discount code was sent with no `transaction_id`. `url` is a new Pro yearly checkout with the discount already on it. |
+| 404 `promo_not_found` | "That code isn't valid." |
+| 409 `promo_used_up` | "This code has reached its limit." |
+| 409 `promo_not_applicable` | "This code is for Pro, billed yearly." The open transaction is for something else. Send the code again without `transaction_id` to open the right checkout. |
+| 409 `promo_payment_started` | "This payment is already being processed or is finished, so a code can't be added to it." Do not open another checkout for the person: it could charge them twice. |
+| 429 `rate_limited` | Too many attempts, counted per account and per client IP (`PROMO_ATTEMPTS_PER_15_MINUTES`, default 10). `Retry-After` gives seconds. |
+
+The API stores a hash of a free-use code, the account, and the time. Deleting the account deletes that row. Paddle counts the uses of a discount.
 
 ### `POST /v1/paddle/webhook`
 
@@ -188,7 +209,7 @@ Errors: `400` for an unknown format, `409 not_ready` while running, `409 job_fai
 
 ```json
 {
-  "metadata": { "platform": "upload", "content_type": "file", "title": "…", "author": "…", "duration_seconds": 58 },
+  "metadata": { "platform": "upload", "content_type": "audio", "title": "…", "author": "…", "duration_seconds": 58 },
   "language": "en",
   "method": "asr",
   "transcript_text": "[00:00] …",
@@ -199,17 +220,32 @@ Errors: `400` for an unknown format, `409 not_ready` while running, `409 job_fai
 }
 ```
 
-`metadata` is the worker's `source` block, renamed as the contract requires. The MCP tools keep the name `source`.
+`metadata` is the worker's `source` block, renamed as the contract requires. The MCP tools keep the name `source`. `platform` is `public` or `upload`. `content_type` is `audio`, `video` or `null` when it is not known.
 
 ## Uploads
 
 ### `POST /v1/uploads`
 
-- Raw body, up to `MAX_UPLOAD_BYTES` (2 GB). `Content-Type` must be `video/*` or `audio/*` and on the allow-list.
+- The body is an audio or video file: a voice note, an interview, a meeting, a podcast, a lecture, or a video.
+- Raw body, up to `MAX_UPLOAD_BYTES` (2 GB). `Content-Type` must be `video/*`, `audio/*` or `application/ogg`, and on the allow-list. The table has the one to send; common variants such as `audio/x-m4a`, `audio/opus` and `audio/x-flac` are accepted too.
 - `X-Filename` is required, percent-encoded if needed. Only its extension is used.
+
+  | Kind | Extension | Content-Type |
+  |---|---|---|
+  | Audio | `mp3` | `audio/mpeg` |
+  | Audio | `m4a` | `audio/mp4` |
+  | Audio | `wav` | `audio/wav` |
+  | Audio | `ogg`, `oga`, `opus` | `audio/ogg` |
+  | Audio | `flac` | `audio/flac` |
+  | Audio | `aac` | `audio/aac` |
+  | Audio | `amr` | `audio/amr` |
+  | Video | `mp4` | `video/mp4` |
+  | Video | `mov` | `video/quicktime` |
+  | Video | `webm` | `video/webm` |
+
 - Same validation as the `/upload/:token` page: extension, MIME type, magic bytes and size.
 - `202` `{ "status": "processing", "job_id" }`. Each upload is a new job and is never shared between users.
-- Anonymous uploads use the IP quota. Account uploads use credits and the plan's longest-video limit.
+- Anonymous uploads use the IP quota. Account uploads use credits and the plan's length limit. Audio and video files cost the same: 1 credit per started 10 minutes.
 - Errors: 415 `unsupported_media_type` or `unsupported_file_type`, 413 `too_large`, 400 `invalid_request` (missing name, or interrupted), 402 or 429 `quota_exceeded`, 429 `rate_limited`.
 
 The single-use upload links from a failed job (`upload_url`, the `/upload/:token` page) still continue that job under the same `job_id`. The job's owner pays.

@@ -228,19 +228,25 @@ export function AccountPanel() {
         <section className="usage-card" aria-labelledby="account-summary">
           <p className="kicker">Current plan</p>
           <h2 id="account-summary" className="usage-plan">
-            {me.team_owner_email === null ? planLabel(me.plan) : "Team member"}
+            {me.unlimited ? "Unlimited" : me.team_owner_email === null ? planLabel(me.plan) : "Team member"}
           </h2>
-          {currentPrice === null ? null : (
+          {currentPrice === null || me.unlimited ? null : (
             <p className="usage-price">
               {currentPrice.amountLabel} <span>{currentPrice.period === "year" ? "per year" : "per month"}</span>
             </p>
           )}
           <p className="usage-meta">{me.email}</p>
-          {me.team_owner_email === null ? null : (
+          {me.team_owner_email === null || me.unlimited ? null : (
             <p className="usage-meta">You are in the team of {me.team_owner_email}. The credits below are the team&rsquo;s.</p>
           )}
-          <CreditsMeter allowance={me.credits.allowance} used={me.credits.used} bonus={me.credits.bonus} resetsAt={me.credits.resets_at} />
-          <p className="usage-meta">{me.credits.remaining} credits remaining.</p>
+          {me.unlimited ? (
+            <p className="usage-meta">Free unlimited use is on for this account.</p>
+          ) : (
+            <>
+              <CreditsMeter allowance={me.credits.allowance} used={me.credits.used} bonus={me.credits.bonus} resetsAt={me.credits.resets_at} />
+              <p className="usage-meta">{me.credits.remaining} credits remaining.</p>
+            </>
+          )}
           {team ? (
             <p className="usage-meta">
               {me.seats.included} seats included
@@ -252,6 +258,9 @@ export function AccountPanel() {
           </p>
           {me.plan === "free" ? null : (
             <>
+              {me.unlimited ? (
+                <p className="usage-meta">This account also has the {planLabel(me.plan)} plan. You can cancel it below.</p>
+              ) : null}
               <button className="btn btn-quiet" type="button" disabled={pending} onClick={() => void manageSubscription()}>
                 {pending ? "Opening the portal" : "Manage subscription"}
               </button>
@@ -260,7 +269,7 @@ export function AccountPanel() {
           )}
         </section>
 
-        {next === null || nextDefinition === undefined || interval === null || nextPrice === null ? null : (
+        {me.unlimited || next === null || nextDefinition === undefined || interval === null || nextPrice === null ? null : (
           <section className="upgrade-card" aria-labelledby="upgrade-title">
             <p className="kicker">Next plan</p>
             <h2 id="upgrade-title" className="section-title-small">
@@ -299,26 +308,28 @@ export function AccountPanel() {
         )}
       </section>
 
-      <section className="section" aria-labelledby="packs-title">
-        <h2 id="packs-title" className="section-title-small">
-          Credit packs
-        </h2>
-        <p className="usage-meta">
-          {me.team_owner_email === null
-            ? "A pack adds credits. It does not change the plan."
-            : "Your credits come from your team. The team owner adds credit packs."}
-        </p>
-        {(me.team_owner_email === null ? CREDIT_PACKS : []).map((pack) => (
-          <div className="addon-row" key={pack.id}>
-            <p>
-              {pack.credits.toLocaleString("en-US")} credits · {formatUsd(pack.priceUsd)}
-            </p>
-            <button className="btn" type="button" disabled={pending} onClick={() => void buyAddon(pack.id)}>
-              {pending ? "Opening checkout" : "Add credits"}
-            </button>
-          </div>
-        ))}
-      </section>
+      {me.unlimited ? null : (
+        <section className="section" aria-labelledby="packs-title">
+          <h2 id="packs-title" className="section-title-small">
+            Credit packs
+          </h2>
+          <p className="usage-meta">
+            {me.team_owner_email === null
+              ? "A pack adds credits. It does not change the plan."
+              : "Your credits come from your team. The team owner adds credit packs."}
+          </p>
+          {(me.team_owner_email === null ? CREDIT_PACKS : []).map((pack) => (
+            <div className="addon-row" key={pack.id}>
+              <p>
+                {pack.credits.toLocaleString("en-US")} credits · {formatUsd(pack.priceUsd)}
+              </p>
+              <button className="btn" type="button" disabled={pending} onClick={() => void buyAddon(pack.id)}>
+                {pending ? "Opening checkout" : "Add credits"}
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
 
       {team ? (
         <section className="section" aria-labelledby="seat-title">

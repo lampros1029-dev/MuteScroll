@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { viewerOf, type Caller, type Viewer } from "../caller.js";
 import type { Billing } from "../billing/billing.js";
 import { planDefinition } from "../billing/plans.js";
+import { effectivePlan, hasUnlimitedCredits } from "../accounts/entitlement.js";
 import type { UserRecord, UserStore } from "../accounts/types.js";
 import type { UploadTokenStore } from "../upload/tokens.js";
 import type { WorkerTarget } from "../worker/types.js";
@@ -10,7 +11,7 @@ import { canDelete, canView } from "./ownership.js";
 import { LiveJobConflictError, type CreateOrReuseResult, type JobStore, type PageRequest } from "./job-store.js";
 import type { JobRunner } from "./job-runner.js";
 import { UNKNOWN_JOB_CLIENT } from "./client.js";
-import type { Job, JobClient, JobSummary } from "./types.js";
+import type { Job, JobClient, JobSummary, NewJob } from "./types.js";
 
 export type RequestOutcome =
   | { readonly kind: "job"; readonly job: Job }
@@ -97,6 +98,19 @@ export class TranscriptionService {
     });
   }
 
+  /**
+   * A job that waits for a file, for a caller who named one that only they can open. It is stored as
+   * failed with `upload_required`, so its one-time upload continues it like any failed link. Nothing runs
+   * and no credits are held; the outcome counters belong to the runner, so they never count it.
+   */
+  async createAwaitingUpload(caller: Caller, language: string, client: JobClient = UNKNOWN_JOB_CLIENT): Promise<Job> {
+    const jobId = newJobId();
+    await this.deps.store.createOrReuse(newJobFor(caller, { jobId, key: `upload|${jobId}`, language, platform: "upload", client }));
+    const job = await this.deps.store.update(jobId, { status: "failed", failure: "upload_required" });
+    if (job === undefined) throw new Error("job vanished before it could wait for an upload");
+    return job;
+  }
+
   /** Continues a failed job with an uploaded file under the same job_id (PRD 14). The owner pays. */
   async continueFailedJob(jobId: string, file: UploadFile, clientKey: string): Promise<UploadStart> {
     const job = await this.deps.store.get(jobId);
@@ -106,7 +120,13 @@ export class TranscriptionService {
     if (payer === undefined) return "not_found";
     const outcome = await this.deps.billing.hold(payer, jobId);
     if (!outcome.ok) return "quota_exceeded";
-    const requeued = await this.requeue(jobId);
+    let requeued: Job | undefined;
+    try {
+      requeued = await this.requeue(jobId);
+    } catch (error) {
+      await outcome.hold.settle(0).catch(() => undefined);
+      throw error;
+    }
     if (requeued === undefined) {
       await outcome.hold.settle(0);
       return "not_failed";
@@ -143,10 +163,9 @@ export class TranscriptionService {
     }
   }
 
-  /** Issues a fresh one-time upload link for a failed job. Older links for that job are revoked. */
+  /** The one-time upload link of a failed job: the one it already has while that is open, else a new one. */
   issueUploadToken(jobId: string): string {
-    this.deps.uploads.revokeForJob(jobId);
-    return this.deps.uploads.issue(jobId);
+    return this.deps.uploads.renew(jobId) ?? this.deps.uploads.issue(jobId);
   }
 
   /** The longest video this caller can transcribe in one request, in seconds. */
@@ -176,15 +195,7 @@ export class TranscriptionService {
     if (!outcome.ok) return { kind: "quota_exceeded", resetAt: outcome.resetAt };
     let created: CreateOrReuseResult;
     try {
-      created = await this.deps.store.createOrReuse({
-        id: input.jobId,
-        key: input.key,
-        language: input.language,
-        platform: input.platform,
-        ownerUserId: input.caller.kind === "account" ? input.caller.userId : null,
-        teamOwnerId: viewerOf(input.caller).teamOwnerId ?? null,
-        client: input.client,
-      });
+      created = await this.deps.store.createOrReuse(newJobFor(input.caller, input));
     } catch (error) {
       await outcome.hold.settle(0).catch(() => undefined);
       throw error;
@@ -229,7 +240,7 @@ export class TranscriptionService {
     const owner = await this.deps.users.findById(job.ownerUserId);
     if (owner === undefined) return undefined;
     if (this.deps.callerFor !== undefined) return this.deps.callerFor(owner);
-    return { kind: "account", userId: owner.id, plan: owner.plan, operator: owner.isOperator };
+    return { kind: "account", userId: owner.id, plan: effectivePlan(owner), operator: owner.isOperator, unlimited: hasUnlimitedCredits(owner) };
   }
 }
 
@@ -247,6 +258,19 @@ export function dedupeKeyFor(caller: Caller, canonicalUrl: string, language: str
 
 export function isTerminal(job: Job): boolean {
   return job.status === "succeeded" || job.status === "failed";
+}
+
+/** The stored row for a caller's job: who owns it, and whose team shares it. */
+function newJobFor(caller: Caller, fields: Pick<StartInput, "jobId" | "key" | "language" | "platform" | "client">): NewJob {
+  return {
+    id: fields.jobId,
+    key: fields.key,
+    language: fields.language,
+    platform: fields.platform,
+    ownerUserId: caller.kind === "account" ? caller.userId : null,
+    teamOwnerId: viewerOf(caller).teamOwnerId ?? null,
+    client: fields.client,
+  };
 }
 
 function newJobId(): string {

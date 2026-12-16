@@ -8,11 +8,15 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 FFMPEG_TIMEOUT_SECONDS = 600
 # Whisper models resample to 16 kHz mono internally, so we do it up front: smaller upload, same accuracy.
 AUDIO_ARGS = ["-vn", "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "24k", "-application", "voip"]
 CHUNK_SECONDS = 20 * 60
+
+
+MediaKind = Literal["audio", "video"]
 
 
 class MediaError(RuntimeError):
@@ -70,10 +74,31 @@ def has_audio_stream(path: Path) -> bool:
     return result.stdout.strip() != ""
 
 
+def media_kind(path: Path) -> MediaKind | None:
+    """"video" when the file has a moving-picture stream, otherwise "audio". Cover art in an MP3, FLAC,
+    Ogg or M4A file is a video stream flagged as an attached picture, so it does not count.
+    None when ffprobe cannot say: the label is never worth failing a transcription for."""
+    try:
+        result = _run(
+            [
+                _require("ffprobe"), "-v", "error", "-print_format", "json",
+                "-select_streams", "v", "-show_entries", "stream_disposition=attached_pic", str(path),
+            ],  # fmt: skip
+            timeout=60,
+        )
+        if result.returncode != 0:
+            return None
+        streams = json.loads(result.stdout).get("streams", [])
+        pictures = [stream.get("disposition", {}).get("attached_pic") == 1 for stream in streams]
+    except (MediaError, ValueError, AttributeError):
+        return None
+    return "audio" if all(pictures) else "video"
+
+
 def extract_audio(source: Path, destination: Path) -> Path:
     """Convert any local media file to small mono opus (ogg). Rejects network protocols."""
     if not has_audio_stream(source):
-        raise NoSpeechError("This video has no audio track.", code="no_audio_track")
+        raise NoSpeechError("This file has no audio track.", code="no_audio_track")
     result = _run(
         [
             _require("ffmpeg"), "-nostdin", "-y", "-hide_banner", "-loglevel", "error",

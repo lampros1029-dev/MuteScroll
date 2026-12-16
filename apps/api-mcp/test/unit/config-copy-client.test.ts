@@ -77,8 +77,8 @@ describe("tool failure copy (PRD 13)", () => {
     }
   });
 
-  it("offers an upload only for retrieval failures", () => {
-    const retrieval = ["blocked_bot_check", "private_or_login_required", "retrieval_failed", "unavailable", "drm_protected", "live_stream", "too_long"];
+  it("offers an upload only for retrieval failures and a file that still has to arrive", () => {
+    const retrieval = ["blocked_bot_check", "private_or_login_required", "retrieval_failed", "unavailable", "drm_protected", "live_stream", "too_long", "upload_required"];
     for (const code of retrieval) expect(offersUpload(code as ToolErrorCode)).toBe(true);
     for (const code of ["no_speech", "no_audio_track", "asr_error", "worker_timeout", "quota_exceeded", "invalid_url"]) {
       expect(offersUpload(code as ToolErrorCode)).toBe(false);
@@ -87,12 +87,25 @@ describe("tool failure copy (PRD 13)", () => {
 
   it("sends unreachable links to the one-time upload path without naming a video platform", () => {
     const platformName = /youtube|tiktok|instagram|facebook|reels|shorts|fb\.watch|developer mode/i;
-    for (const code of ["unsupported_url", "private_or_login_required", "drm_protected", "blocked_bot_check"] as const) {
+    for (const code of ["unsupported_url", "private_or_login_required", "drm_protected", "blocked_bot_check", "upload_required"] as const) {
       const message = copyFor(code, { plansUrl: PLANS }).message;
       expect(message).toContain("one-time upload path");
       expect(message).not.toMatch(/any public video link/i);
       expect(message).not.toMatch(platformName);
     }
+  });
+
+  it("does not call the input a video when it can be an audio file", () => {
+    for (const code of allCodes) {
+      const { message } = copyFor(code, { plansUrl: PLANS });
+      expect([code, message]).not.toEqual([code, expect.stringMatching(/\b(?:this|the|a) video\b(?! (?:or|and) )/i)]);
+    }
+  });
+
+  it("tells someone who gave a file what to do, with the accepted formats and no sales copy", () => {
+    const { message } = copyFor("upload_required", { plansUrl: PLANS });
+    expect(message).toContain("Audio: MP3, M4A, WAV, OGG, OPUS, FLAC, AAC, AMR. Video: MP4, MOV, WebM.");
+    expect(message).not.toMatch(/\bprice|discount|promo|upgrade|\/pricing|\/checkout|\/plans/i);
   });
 
   it("links to the plans page on quota and length messages, never a checkout link", () => {
@@ -118,7 +131,7 @@ describe("tool failure copy (PRD 13)", () => {
     expect(free).not.toMatch(/checkout|upgrade|\$|€/i);
     expect(copyFor("too_long", { plansUrl: PLANS, limitSeconds: 3 * 3600 }).message).toContain("the 3-hour limit");
 
-    const unknown = "Reason: this video is longer than the limit for one transcription on this account.";
+    const unknown = "Reason: this video or audio is longer than the limit for one transcription on this account.";
     expect(copyFor("too_long", { plansUrl: PLANS }).message.startsWith(unknown)).toBe(true);
     expect(copyFor("too_long", { plansUrl: PLANS, limitSeconds: 0 }).message.startsWith(unknown)).toBe(true);
   });

@@ -2,8 +2,11 @@ import type { PlanId } from "./billing/plans.js";
 
 /**
  * Who is making a request. Anonymous callers pay from the IP quota (PRD D5); accounts pay from
- * their plan's monthly credits and own the jobs they create. `operator` is the account's
- * `isOperator` flag from the user row: no credit limit and the server's longest video.
+ * their plan's monthly credits and own the jobs they create.
+ *
+ * `unlimited` means runs are never refused for credits: the operator's account, or one that redeemed the
+ * unlimited promo code. `operator` is the account's `isOperator` flag and adds only the server's longest
+ * file. `plan` already carries the limits a promo code gives (see `effectivePlan`).
  *
  * `userId` is always the real person. For an active member of a team, `plan` is `team`,
  * `billingUserId` is the team owner (whose credits pay) and `teamOwnerId` names the team whose shared
@@ -17,6 +20,7 @@ export type Caller =
       readonly userId: string;
       readonly plan: PlanId;
       readonly operator: boolean;
+      readonly unlimited: boolean;
       readonly billingUserId?: string;
       readonly teamOwnerId?: string | null;
     };

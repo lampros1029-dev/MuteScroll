@@ -2,6 +2,7 @@ import { MemoryAuthTokenStore, type AuthTokenStore } from "./accounts/auth-token
 import { MemoryExternalIdentityStore, type ExternalIdentityStore } from "./accounts/external-identities.js";
 import type { ApiKeyStore, SessionStore, UserStore } from "./accounts/types.js";
 import { MemoryApiKeyStore, MemorySessionStore, MemoryUserStore } from "./accounts/memory-stores.js";
+import { MemoryPromoStore, type PromoStore } from "./accounts/promo-store.js";
 import type { Config } from "./config.js";
 import { MemoryBillingLinkStore, type BillingLinkStore } from "./billing/billing-links.js";
 import { MemoryBillingEventLog, type BillingEventLog } from "./billing/event-log.js";
@@ -43,6 +44,8 @@ export interface Stores {
   readonly mcpSessions: McpClientSessionStore;
   /** Team members and pending invites. */
   readonly teams: TeamStore;
+  /** Accounts that redeemed the unlimited promo code. */
+  readonly promos: PromoStore;
   /** Names of migrations not yet applied. Always empty for memory stores. */
   pendingMigrations(): Promise<string[]>;
   close(): Promise<void>;
@@ -55,10 +58,11 @@ export interface MemoryStoresOptions {
 
 export function createMemoryStores(options: MemoryStoresOptions): Stores {
   const ledger = new MemoryCreditLedger();
+  const users = new MemoryUserStore();
   return {
     jobs: new MemoryJobStore({ ttl: options.ttl, now: options.now }),
     jobOutcomes: new MemoryJobOutcomeStore(),
-    users: new MemoryUserStore(),
+    users,
     sessions: new MemorySessionStore(),
     apiKeys: new MemoryApiKeyStore(),
     oauth: new MemoryOAuthStore(),
@@ -71,6 +75,7 @@ export function createMemoryStores(options: MemoryStoresOptions): Stores {
     conversionEvents: new MemoryConversionEventStore(() => ledger.firstChargeTimes()),
     mcpSessions: new MemoryMcpClientSessionStore(),
     teams: new MemoryTeamStore(),
+    promos: new MemoryPromoStore(users),
     pendingMigrations: async () => [],
     close: async () => undefined,
   };

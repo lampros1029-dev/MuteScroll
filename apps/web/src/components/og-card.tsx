@@ -30,7 +30,7 @@ export function renderOgCard(): ImageResponse {
           <span style={{ color: ACCENT }}>Start reading.</span>
         </div>
         <div style={{ display: "flex", fontSize: 30, color: MUTED, lineHeight: 1.3 }}>
-          Timestamped transcripts of public videos and uploads, inside ChatGPT, Claude and Cursor.
+          Timestamped transcripts of a public video link, or an audio or video file you upload. Inside ChatGPT, Claude and Cursor.
         </div>
       </div>
     ),

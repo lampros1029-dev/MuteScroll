@@ -35,7 +35,7 @@ def _fail(args: argparse.Namespace, code: str, exit_code: int, reason: str = "")
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mutescroll-transcribe", description=__doc__)
-    parser.add_argument("target", help="video URL or path to a local media file")
+    parser.add_argument("target", help="public video or audio URL, or path to a local media file")
     parser.add_argument("--language", default="auto", help="ISO 639-1 code or 'auto' (default)")
     parser.add_argument("--json", action="store_true", help="print the full structured result")
     parser.add_argument("--max-seconds", type=float, default=DEFAULT_MAX_SECONDS)
@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"retrieval failed [{exc.code}]{reason}: {exc}", file=sys.stderr)
         if args.verbose and exc.detail:
             print(f"  detail: {exc.detail}", file=sys.stderr)
-        print("Tip: if you can access the video, upload the file instead (same pipeline).", file=sys.stderr)
+        print("Tip: if you have the video or audio file, upload it instead (same pipeline).", file=sys.stderr)
         return _fail(args, exc.code, 2, exc.reason or "")
     except NoSpeechError as exc:
         print(f"no speech [{exc.code}]: {exc}", file=sys.stderr)

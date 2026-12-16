@@ -1,6 +1,9 @@
 import type { WorkerTranscript } from "./transcript-schema.js";
 
-/** Stable error codes emitted by the media worker (PRD 9.3, 13). Never carries upstream text. */
+/**
+ * Stable error codes emitted by the media worker (PRD 9.3, 13). Never carries upstream text.
+ * `upload_required` is the one the worker never sends: the API sets it on a job that waits for a file.
+ */
 export const WORKER_ERROR_CODES = [
   "blocked_bot_check",
   "private_or_login_required",
@@ -20,6 +23,7 @@ export const WORKER_ERROR_CODES = [
   "worker_unavailable",
   "worker_failed",
   "invalid_output",
+  "upload_required",
 ] as const;
 
 export type WorkerErrorCode = (typeof WORKER_ERROR_CODES)[number];

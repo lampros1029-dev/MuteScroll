@@ -97,6 +97,40 @@ describe("TranscriptView", () => {
     expect(within(review).getByText("On screen")).toBeTruthy();
   });
 
+  it("names an uploaded audio file as audio, never as a video", () => {
+    const audio: Transcription = {
+      ...transcription,
+      metadata: { platform: "upload", content_type: "audio", title: null, author: null, duration_seconds: 74 },
+    };
+    const { container } = render(<TranscriptView transcription={audio} />);
+    expect(screen.getByRole("heading", { level: 2, name: "Untitled audio" })).toBeTruthy();
+    expect(screen.getByText(/^Uploaded file · Audio · 1:14/)).toBeTruthy();
+    expect(screen.getByText(/so there is no picture to check/)).toBeTruthy();
+    expect(container.textContent).not.toMatch(/video/i);
+  });
+
+  it("does not call a link that turned out to be audio a public video", () => {
+    render(
+      <TranscriptView
+        transcription={{ ...transcription, metadata: { ...transcription.metadata, content_type: "audio" } }}
+      />,
+    );
+    expect(screen.getByText(/^Public link · Audio · 1:14/)).toBeTruthy();
+  });
+
+  it("does not guess when the API gives no content type for an upload", () => {
+    render(
+      <TranscriptView
+        transcription={{
+          ...transcription,
+          metadata: { platform: "upload", content_type: null, title: " ", author: null, duration_seconds: 74 },
+        }}
+      />,
+    );
+    expect(screen.getByRole("heading", { level: 2, name: "Untitled file" })).toBeTruthy();
+    expect(screen.getByText(/^Uploaded file · 1:14/)).toBeTruthy();
+  });
+
   it("hides the review panel in the compact sample variant", () => {
     render(<TranscriptView transcription={transcription} variant="sample" />);
     expect(screen.queryByRole("region", { name: "Review before you quote" })).toBeNull();

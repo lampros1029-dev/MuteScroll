@@ -1,4 +1,5 @@
 import { readPaddleConfig, type PaddleConfig } from "./billing/paddle-config.js";
+import { readPromoCodes, type PromoConfig } from "./billing/promo-config.js";
 import type { JobTtls } from "./jobs/types.js";
 
 export class ConfigError extends Error {
@@ -80,6 +81,8 @@ export interface Config {
   readonly worker: WorkerConfig;
   /** Paddle Billing. Absent key means the in-memory billing provider and no outbound calls. */
   readonly paddle: PaddleConfig;
+  /** Promo codes. Off when their variables are unset. The values are never logged. */
+  readonly promo: PromoConfig;
   /**
    * Public OpenAI domain-ownership token served at `/.well-known/openai-apps-challenge`.
    * Unset means that path stays 404. The value is never logged.
@@ -117,6 +120,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, platform: NodeJ
   const publicBaseUrl = urlEnv(env, "PUBLIC_BASE_URL", `http://localhost:${port}`);
   const paddle = readPaddleConfig(env);
   if (!paddle.ok) throw new ConfigError(paddle.message);
+  const promo = readPromoCodes(env);
+  if (!promo.ok) throw new ConfigError(promo.message);
   const plansUrl = urlEnv(env, "PLANS_URL", "https://mutescroll.xyz/plans");
   return {
     port,
@@ -157,6 +162,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, platform: NodeJ
       timeoutMs: intEnv(env, "MEDIA_WORKER_TIMEOUT_SECONDS", 900, 10, 6 * 3600) * 1000,
     },
     paddle: paddle.config,
+    promo: {
+      unlimitedCode: promo.unlimitedCode,
+      unlimitedMaxAccounts: intEnv(env, "PROMO_UNLIMITED_MAX_ACCOUNTS", 50, 0, 100_000),
+      founding: promo.founding,
+      attemptsPerWindow: intEnv(env, "PROMO_ATTEMPTS_PER_15_MINUTES", 10, 1, 10_000),
+    },
     openaiAppsChallenge: readOpenAiAppsChallenge(env),
     attributionAdminToken: nonEmpty(env["ATTRIBUTION_ADMIN_TOKEN"]),
     adminStatsToken: readAdminStatsToken(env),

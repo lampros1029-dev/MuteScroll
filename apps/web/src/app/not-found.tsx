@@ -8,7 +8,7 @@ export default function NotFound() {
       <p className="section-lede">The address may be mistyped, or the page may have moved.</p>
       <div className="actions">
         <Link href="/try" className="btn btn-primary">
-          Transcribe a video
+          Transcribe a video or audio file
         </Link>
         <Link href="/" className="btn btn-quiet">
           Back to the start

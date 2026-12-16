@@ -10,6 +10,7 @@ import { openPostgresFixture, POSTGRES_AVAILABLE } from "../helpers/postgres.js"
 
 const TTL = { activeMs: 60_000, succeededMs: 60_000, accountSucceededMs: 120_000, failedMs: 60_000 };
 const OCT_15 = Date.UTC(2026, 9, 15, 12);
+const CODE_A = "a".repeat(64);
 
 /**
  * Runs only when TEST_DATABASE_URL is set (for example `postgres://postgres:pw@localhost:55432/ms`).
@@ -253,6 +254,91 @@ describe.skipIf(!POSTGRES_AVAILABLE)("Postgres stores against a real database", 
       await fixture.pool.query(file.sql);
       expect((await users.findById("usr_op"))?.isOperator).toBe(true);
       await expect(fixture.pool.query("UPDATE users SET is_operator = NULL WHERE id = $1", ["usr_op"])).rejects.toThrow(/not-null/);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("maps users.promo_unlimited: off for every created account, and safe to re-apply", async () => {
+    const fixture = await openPostgresFixture(TTL, () => OCT_15);
+    try {
+      const { users, promos } = fixture.stores;
+      const smuggled = { id: "usr_smuggle", email: "smuggle@example.test", passwordHash: "x", plan: "free" as const, createdAt: OCT_15, promoUnlimited: true };
+      expect((await users.create(smuggled)).promoUnlimited).toBe(false);
+      await users.create({ id: "usr_promo", email: "promo@example.test", passwordHash: "x", plan: "creator", createdAt: OCT_15 });
+      expect(await promos.redeemUnlimited({ codeHash: CODE_A, userId: "usr_promo", maxAccounts: 5, now: OCT_15 })).toBe("granted");
+      expect(await users.findById("usr_promo")).toMatchObject({ promoUnlimited: true, isOperator: false, plan: "creator" });
+      const rows = await fixture.pool.query("SELECT code_hash, user_id, redeemed_at FROM promo_redemptions");
+      expect(rows.rows).toEqual([{ code_hash: CODE_A, user_id: "usr_promo", redeemed_at: new Date(OCT_15) }]);
+
+      const file = (await loadMigrations()).find((migration) => migration.name === "015_promo_codes.sql");
+      if (file === undefined) throw new Error("migration missing");
+      await fixture.pool.query(file.sql);
+      expect((await users.findById("usr_promo"))?.promoUnlimited).toBe(true);
+      expect((await users.findById("usr_smuggle"))?.promoUnlimited).toBe(false);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("holds the promo cap when many accounts redeem at once, and counts each code on its own", async () => {
+    const fixture = await openPostgresFixture(TTL, () => OCT_15);
+    try {
+      const { users, promos } = fixture.stores;
+      const ids = Array.from({ length: 20 }, (_, index) => `usr_p${index}`);
+      for (const id of ids) await users.create({ id, email: `${id}@example.test`, passwordHash: "x", plan: "free", createdAt: OCT_15 });
+      const results = await Promise.all(ids.map((userId) => promos.redeemUnlimited({ codeHash: CODE_A, userId, maxAccounts: 5, now: OCT_15 })));
+      expect(results.filter((result) => result === "granted")).toHaveLength(5);
+      expect(results.filter((result) => result === "full")).toHaveLength(15);
+      const flagged = await fixture.pool.query("SELECT id FROM users WHERE promo_unlimited ORDER BY id");
+      expect(flagged.rows.map((row: { id: string }) => row.id)).toEqual(ids.filter((_, index) => results[index] === "granted").sort());
+
+      // One place and warm connections, many times over: without the lock two accounts read the same count.
+      for (let round = 0; round < 10; round += 1) {
+        const codeHash = `${round}`.repeat(64);
+        const race = await Promise.all(ids.map((userId) => promos.redeemUnlimited({ codeHash, userId, maxAccounts: 1, now: OCT_15 })));
+        expect(race.filter((result) => result === "granted")).toHaveLength(1);
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("takes one place for an account that redeems many times at once, and frees it when the account is deleted", async () => {
+    const fixture = await openPostgresFixture(TTL, () => OCT_15);
+    try {
+      const { users, promos } = fixture.stores;
+      for (const id of ["usr_a", "usr_b"]) await users.create({ id, email: `${id}@example.test`, passwordHash: "x", plan: "free", createdAt: OCT_15 });
+      const redeem = (userId: string) => promos.redeemUnlimited({ codeHash: CODE_A, userId, maxAccounts: 1, now: OCT_15 });
+      const results = await Promise.all(Array.from({ length: 10 }, () => redeem("usr_a")));
+      expect(results.filter((result) => result === "granted")).toHaveLength(1);
+      expect(results.filter((result) => result === "already")).toHaveLength(9);
+      expect(await redeem("usr_b")).toBe("full");
+      expect(await redeem("usr_missing")).toBe("unknown_user");
+      expect(await users.delete("usr_a")).toBe(true);
+      expect(await redeem("usr_b")).toBe("granted");
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("withdraws the promo from everybody with the SQL in the migration, and the same code does not bring it back", async () => {
+    const fixture = await openPostgresFixture(TTL, () => OCT_15);
+    try {
+      const { users, promos } = fixture.stores;
+      for (const id of ["usr_a", "usr_b"]) {
+        await users.create({ id, email: `${id}@example.test`, passwordHash: "x", plan: "free", createdAt: OCT_15 });
+        await promos.redeemUnlimited({ codeHash: CODE_A, userId: id, maxAccounts: 5, now: OCT_15 });
+      }
+      const file = (await loadMigrations()).find((migration) => migration.name === "015_promo_codes.sql");
+      const withdraw = /^-- {3}(UPDATE .*;)$/m.exec(file?.sql ?? "")?.[1];
+      if (withdraw === undefined) throw new Error("the migration does not document the withdrawal");
+      expect((await fixture.pool.query(withdraw)).rowCount).toBe(2);
+      for (const id of ["usr_a", "usr_b"]) {
+        expect((await users.findById(id))?.promoUnlimited).toBe(false);
+        expect(await promos.redeemUnlimited({ codeHash: CODE_A, userId: id, maxAccounts: 5, now: OCT_15 })).toBe("withdrawn");
+        expect((await users.findById(id))?.promoUnlimited).toBe(false);
+      }
     } finally {
       await fixture.close();
     }

@@ -29,6 +29,7 @@ export interface Job {
   /** The team whose credits paid for the job, so its people share it. Null outside a team. */
   readonly teamOwnerId: string | null;
   readonly result: WorkerTranscript | null;
+  /** Why it failed. `upload_required` means it never ran: it waits for the one-time upload. */
   readonly failure: WorkerErrorCode | null;
   readonly creditsCharged: number;
   readonly createdAt: number;

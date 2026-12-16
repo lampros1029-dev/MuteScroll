@@ -4,8 +4,9 @@ import type { AppContext } from "../context.js";
 import { sendHtml, sendJson } from "../http/respond.js";
 import { headerString } from "../http/headers.js";
 import { acceptUpload, fileNameFromHeader, type UploadRejection } from "./accept.js";
+import { ACCEPTED_FORMATS } from "./media-types.js";
 import { messagePageHtml, uploadPageCsp, uploadPageHtml } from "./page.js";
-import type { UploadFile } from "../jobs/transcription-service.js";
+import type { UploadFile, UploadStart } from "../jobs/transcription-service.js";
 
 interface UploadResult {
   readonly status: number;
@@ -14,7 +15,7 @@ interface UploadResult {
   readonly consumed: boolean;
 }
 
-const UNSUPPORTED_TYPE = "This file type isn't supported. Accepted: MP4, MOV, WebM, M4A, MP3, WAV.";
+const UNSUPPORTED_TYPE = `This file type isn't supported. Choose an audio or video file. ${ACCEPTED_FORMATS}`;
 const LINK_INVALID = "This upload link is invalid or has expired. Ask your assistant for a new one.";
 const LINK_USED = "This upload link has already been used or replaced. Ask your assistant for a new one.";
 
@@ -54,7 +55,14 @@ async function handleUploadPost(
     const message = lease.reason === "used" ? LINK_USED : lease.reason === "busy" ? "An upload is already in progress for this link." : LINK_INVALID;
     return sendJson(res, status, { status: "error", message });
   }
-  const result = await acceptUploadFromLink(req, lease.jobId, clientKey, ctx);
+  let result: UploadResult;
+  try {
+    result = await acceptUploadFromLink(req, lease.jobId, clientKey, ctx);
+  } catch (error) {
+    // Nothing was started, so the person can send the file again with the same link.
+    ctx.uploads.release(token);
+    throw error;
+  }
   if (result.consumed) ctx.uploads.complete(token);
   else ctx.uploads.release(token);
   sendJson(res, result.status, result.body);
@@ -78,7 +86,13 @@ async function acceptUploadFromLink(req: IncomingMessage, jobId: string, clientK
 }
 
 async function startJob(ctx: AppContext, jobId: string, staged: UploadFile, clientKey: string): Promise<UploadResult> {
-  const outcome = await ctx.service.continueFailedJob(jobId, staged, clientKey);
+  let outcome: UploadStart;
+  try {
+    outcome = await ctx.service.continueFailedJob(jobId, staged, clientKey);
+  } catch (error) {
+    await staged.cleanup();
+    throw error;
+  }
   switch (outcome) {
     case "accepted":
       return {
@@ -100,7 +114,7 @@ async function startJob(ctx: AppContext, jobId: string, staged: UploadFile, clie
       await staged.cleanup();
       return {
         status: 409,
-        body: { status: "error", message: "This video already has a result or is being processed." },
+        body: { status: "error", message: "This transcription already has a result or is being processed." },
         consumed: true,
       };
     default: {

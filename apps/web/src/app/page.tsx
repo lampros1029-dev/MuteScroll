@@ -8,6 +8,7 @@ import { FlagMark } from "../components/transcript/flag-mark";
 import { TranscriptView } from "../components/transcript/transcript-view";
 import { FIDELITY_EXAMPLE, HERO_EXAMPLE } from "../content/examples";
 import { MCP_URL, SITE_DESCRIPTION } from "../lib/site";
+import { ACCEPTED_LABEL } from "../lib/upload";
 
 export const metadata: Metadata = {
   title: "Stop rewatching. Start reading.",
@@ -22,14 +23,19 @@ const FAQ: ReadonlyArray<{ readonly question: string; readonly answer: string }>
       "MuteScroll reads a public video link when it can reach it. Other links get the one-time upload path. For a link it can reach, the server reads it with yt-dlp. It uses the video's own captions when they exist. Otherwise it takes the audio. If the audio cannot be fetched, automatic captions are used when the video has them. The server does not sign in, and it does not use an account on the video host or that account's cookies.",
   },
   {
-    question: "Do you keep the video?",
+    question: "Can I transcribe a voice note or a recording?",
     answer:
-      "A video that already has its own captions can be transcribed from those captions. When speech recognition runs, the server takes the audio for that job, does not return the media file, and deletes the temporary file when the job finishes. Uploads are not shared between users.",
+      `Yes. Upload the audio file: a voice note, an interview, a meeting, a podcast, a lecture. You get the same timestamped transcript as for a video. ${ACCEPTED_LABEL} Audio comes in as an uploaded file. A link has to be a public video link.`,
+  },
+  {
+    question: "Do you keep the video or the recording?",
+    answer:
+      "A video that already has its own captions can be transcribed from those captions. When speech recognition runs, the server takes the audio for that job, does not return the media file, and deletes the temporary file when the job finishes. An audio file you upload is handled the same way as a video file you upload. Uploads are not shared between users.",
   },
   {
     question: "What do you store?",
     answer:
-      "The link, the transcript, and basic details such as title, author and duration. Anonymous results are kept for 24 hours. Transcripts on an account are kept for 7 days. Uploads are never shared between users.",
+      "The transcript, basic details such as title, author and duration, and the link when you gave one. Anonymous results are kept for 24 hours. Transcripts on an account are kept for 7 days. Uploads are never shared between users.",
   },
   {
     question: "Do you use my content to train AI?",
@@ -53,7 +59,7 @@ const FAQ: ReadonlyArray<{ readonly question: string; readonly answer: string }>
   {
     question: "Who is responsible for the content?",
     answer:
-      "You are. Only process content you have the right to use. The host's own terms still apply to that video. For takedown requests, see the privacy page.",
+      "You are. Only process content you have the right to use. For a link, the host's own terms still apply to that video. For a recording of other people, you need the right to upload their voices. For takedown requests, see the privacy page.",
   },
 ];
 
@@ -65,21 +71,21 @@ const CHAPTERS: ReadonlyArray<{
 }> = [
   {
     index: "01",
-    name: "Paste",
+    name: "Paste or upload",
     title: "Paste a link or drop a file.",
-    body: "Paste a public video link, or upload a file. MuteScroll reads a public video link when it can reach it. Other links get the one-time upload path.",
+    body: "Paste a public video link, or upload an audio or video file: a voice note, an interview, a meeting, a podcast, a lecture. MuteScroll reads a public video link when it can reach it. Other links get the one-time upload path.",
   },
   {
     index: "02",
     name: "Transcribe",
     title: "Get a timestamped transcript.",
-    body: "The video's own captions are used when they exist. Otherwise speech recognition runs. If the audio cannot be fetched, automatic captions are used when the video has them. Every line keeps its timestamp.",
+    body: "For a link, the video's own captions are used when they exist. Otherwise, and for a file you upload, speech recognition runs on the audio. If the audio of a link cannot be fetched, automatic captions are used when the video has them. Every line keeps its timestamp.",
   },
   {
     index: "03",
     name: "Use",
     title: "Use the text where you work.",
-    body: "Copy it, export SRT, VTT, Markdown, TXT, DOCX or JSON, or ask ChatGPT, Claude or Cursor to summarize, translate or pull the hooks.",
+    body: "Copy it, export SRT, VTT, Markdown, TXT, DOCX or JSON, or ask ChatGPT, Claude or Cursor to summarize, translate, pull the hooks or list the action points.",
   },
 ];
 
@@ -92,7 +98,7 @@ export default function HomePage() {
       <section className="cinema-stage" data-mouse-parallax aria-labelledby="hero-title">
         <div className="cinema-inset">
           <div className="container cinema-frame">
-            <p className="cinema-slate">A public video, as text</p>
+            <p className="cinema-slate">Video and voice, as text</p>
             <h1 id="hero-title" className="display cinema-title" aria-label={HERO_LABEL}>
               <span className="cinema-line" aria-hidden="true" data-motion-text="words">
                 Stop rewatching.
@@ -103,13 +109,14 @@ export default function HomePage() {
             </h1>
             <div className="cinema-copy">
               <p className="lede">
-                Paste a public video link. MuteScroll reads it when it can reach it. Other links get the one-time
-                upload path. You get a timestamped transcript you can check, copy, and hand to ChatGPT, Claude, or
-                Cursor. Numbers stay as spoken. Unclear words are flagged, not guessed.
+                Paste a public video link, or upload a recording: a voice note, an interview, a meeting, a podcast, a
+                lecture. You get a timestamped transcript you can check, copy, and hand to ChatGPT, Claude, or Cursor.
+                Numbers stay as spoken. Unclear words are flagged, not guessed.
               </p>
               <PasteLinkForm />
               <p className="fine-print">
-                Or <Link href="/try">upload a file</Link> (MP4, MOV, WebM, M4A, MP3 or WAV) when a link cannot be reached.
+                Or <Link href="/try">upload an audio or video file</Link>. {ACCEPTED_LABEL} MuteScroll reads a public
+                video link when it can reach it. Other links get the one-time upload path.
               </p>
             </div>
             <figure className="caption-sheet">
@@ -126,7 +133,7 @@ export default function HomePage() {
         <div className="container">
           <div className="section-head">
             <p className="kicker">How it works</p>
-            <MotionHeading id="how-title" className="section-title" text="From a link to text you can use, in three steps" />
+            <MotionHeading id="how-title" className="section-title" text="From a link or a recording to text you can use, in three steps" />
           </div>
           <div className="chapter-block">
             <div className="chapter-rail" aria-hidden="true">
@@ -237,7 +244,7 @@ export default function HomePage() {
       <section id="faq" className="section container" aria-labelledby="faq-title">
         <div className="section-head">
           <p className="kicker">Questions</p>
-          <MotionHeading id="faq-title" className="section-title" text="Before you paste a link" />
+          <MotionHeading id="faq-title" className="section-title" text="Before you paste or upload" />
         </div>
         <div className="faq" data-reveal-group>
           {FAQ.map((item) => (
@@ -251,8 +258,8 @@ export default function HomePage() {
 
       <section className="closing-band" aria-labelledby="closing-title">
         <div className="container closing">
-          <MotionHeading id="closing-title" className="section-title" text="Try it on a real link" />
-          <p className="section-lede">Start with a public video, or upload a file you are allowed to process.</p>
+          <MotionHeading id="closing-title" className="section-title" text="Try it on a real link or recording" />
+          <p className="section-lede">Start with a public video link, or upload an audio or video file you are allowed to process.</p>
           <Link href="/try" className="btn btn-primary btn-large" data-magnetic>
             Open the transcriber
           </Link>

@@ -15,14 +15,23 @@ describe("describeFailure", () => {
     expect(view.offerUpload).toBe(false);
   });
 
-  it("offers an upload for retrieval failures and when an upload URL is present", () => {
+  it("offers an upload for retrieval failures", () => {
     const retrieval = describeFailure({ status: 502, code: "retrieval_failed", message: "" });
     expect(retrieval.offerUpload).toBe(true);
     expect(retrieval.retryable).toBe(true);
     expect(retrieval.message).toContain("The site returned no video or audio we could read.");
+  });
 
-    const withLink = describeFailure({ status: 400, code: "invalid_url", message: "", uploadUrl: "https://x/upload/abc" });
-    expect(withLink.offerUpload).toBe(true);
+  it("sends a chat job that waits for a file to its own upload page, and does not blame a link", () => {
+    const message = "That doesn't look like a valid link. Paste the full https:// link, or upload the audio or video file.";
+    const waiting = describeFailure({ status: 200, code: "invalid_url", message, uploadUrl: "https://api.example.test/upload/abc" });
+    expect(waiting.title).toBe("This one is waiting for your file");
+    expect(waiting.link).toEqual({ href: "https://api.example.test/upload/abc", label: "Open the upload page" });
+    expect(`${waiting.message} ${waiting.nextStep}`).not.toMatch(/valid link|https:/);
+    expect(waiting.offerUpload).toBe(false); // the box on the page would start another job
+
+    expect(describeFailure({ status: 400, code: "invalid_url", message }).title).toBe("That link isn't valid");
+    expect(describeFailure({ status: 400, code: "invalid_url", message, uploadUrl: "javascript:alert(1)" }).link).toBeNull();
   });
 
   it("points quota and length problems at the plans page", () => {
@@ -65,11 +74,21 @@ describe("describeFailure", () => {
 
   it("states the length limit when the API supplies it", () => {
     const tenMinutes = describeFailure({ status: 413, code: "too_long", message: "Reason: anything.", limitSeconds: 600 });
-    expect(tenMinutes.message).toBe("This video is longer than the 10-minute limit for one transcription. No credits were used.");
+    expect(tenMinutes.message).toBe("This video or audio file is longer than the 10-minute limit for one transcription. No credits were used.");
     expect(describeFailure({ status: 413, code: "too_long", message: "", limitSeconds: 3 * 3600 }).message).toContain("the 3-hour limit");
     expect(describeFailure({ status: 413, code: "too_long", message: "", limitSeconds: 5400 }).message).toContain("the 1-hour 30-minute limit");
     expect(describeFailure({ status: 413, code: "too_long", message: "" }).message).toBe(
-      "This video is longer than the limit for one transcription. No credits were used.",
+      "This video or audio file is longer than the limit for one transcription. No credits were used.",
+    );
+  });
+
+  it("does not call an uploaded audio file a video when the failure can come from either", () => {
+    for (const code of ["too_long", "no_speech", "asr_error", "media_error", "not_found", "unsupported_file", "file_too_large"]) {
+      const view = describeFailure({ status: 422, code, message: "" });
+      expect(`${view.title} ${view.message} ${view.nextStep}`).not.toMatch(/this video(?! or audio)|the video\b/i);
+    }
+    expect(describeFailure({ status: 415, code: "unsupported_file", message: "" }).nextStep).toContain(
+      "Audio: MP3, M4A, WAV, OGG, OPUS, FLAC, AAC, AMR. Video: MP4, MOV, WebM.",
     );
   });
 

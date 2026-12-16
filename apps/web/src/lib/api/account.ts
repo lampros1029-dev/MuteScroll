@@ -15,6 +15,8 @@ export interface Me {
     readonly resets_at: string;
   };
   readonly seats: { readonly included: number; readonly extra: number };
+  /** Free unlimited use is on, so `credits` is not a limit for this account. */
+  readonly unlimited: boolean;
   /** The owner's email while this account is an active member of someone's team: `credits` is then that team's pool. */
   readonly team_owner_email: string | null;
   readonly created_at: string;
@@ -54,6 +56,15 @@ export type CheckoutPlan = "creator" | "pro" | "team" | "founding";
 export type CheckoutInterval = "month" | "year";
 export type CheckoutAddon = "pack_500" | "pack_2000" | "seat";
 
+/**
+ * What a promo code did. `unlimited` is on the account already, `discount_applied` is on the open
+ * transaction, and `checkout` is a new transaction to open.
+ */
+export type PromoResult =
+  | { readonly kind: "unlimited" }
+  | { readonly kind: "discount_applied" }
+  | { readonly kind: "checkout"; readonly url: string };
+
 export const BILLING_CLOSED_MESSAGE = "Billing is not open yet.";
 
 const JSON_HEADERS = { accept: "application/json" } as const;
@@ -64,6 +75,10 @@ export function isBillingClosed(error: ApiErrorBody): boolean {
 
 export function openUrl(url: string): void {
   window.location.assign(url);
+}
+
+export function reloadPage(): void {
+  window.location.reload();
 }
 
 export async function fetchMe(signal?: AbortSignal): Promise<Result<Me | null>> {
@@ -215,6 +230,20 @@ export async function startCheckout(plan: CheckoutPlan, interval: CheckoutInterv
   return { ok: true, value: url };
 }
 
+/** Sends a promo code. Without a transaction, a discount code opens a new checkout that already carries it. */
+export async function applyPromo(code: string, transactionId?: string): Promise<Result<PromoResult>> {
+  const sent = await send("POST", "/api/v1/promo", {
+    code,
+    ...(transactionId === undefined ? {} : { transaction_id: transactionId }),
+  });
+  if (!sent.ok) return sent;
+  const result = parsePromo(sent.value);
+  if (result === null) {
+    return { ok: false, error: { status: 200, code: "invalid_response", message: "That did not work. Try again." } };
+  }
+  return { ok: true, value: result };
+}
+
 export interface LibraryPage {
   readonly items: readonly LibraryItem[];
   readonly limit: number;
@@ -309,6 +338,7 @@ function parseMe(body: unknown): Me | null {
       included: typeof seatRow["included"] === "number" ? seatRow["included"] : 1,
       extra: typeof seatRow["extra"] === "number" ? seatRow["extra"] : 0,
     },
+    unlimited: row["unlimited"] === true,
     team_owner_email: activeTeamOwner(row["team"]),
     created_at: typeof row["created_at"] === "string" ? row["created_at"] : "",
   };
@@ -381,6 +411,22 @@ function parseLibrary(body: unknown): LibraryPage {
     });
   }
   return { items: rows, limit };
+}
+
+function parsePromo(body: unknown): PromoResult | null {
+  if (body === null || typeof body !== "object") return null;
+  switch ((body as Record<string, unknown>)["kind"]) {
+    case "unlimited":
+      return { kind: "unlimited" };
+    case "discount_applied":
+      return { kind: "discount_applied" };
+    case "checkout": {
+      const url = checkoutUrl(body);
+      return url === null ? null : { kind: "checkout", url };
+    }
+    default:
+      return null;
+  }
 }
 
 function checkoutUrl(body: unknown): string | null {

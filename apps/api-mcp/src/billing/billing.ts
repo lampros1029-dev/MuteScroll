@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { payerIdOf, type Caller } from "../caller.js";
 import type { CreditQuota } from "../quota/credit-quota.js";
 import type { CreditLedger } from "./credit-ledger.js";
-import { nextPeriodStart, periodKey } from "./period.js";
+import { nextPeriodStart, periodKey, unlimitedPeriodKey } from "./period.js";
 import { planDefinition, type PlanId } from "./plans.js";
 
 /**
@@ -13,10 +13,10 @@ import { planDefinition, type PlanId } from "./plans.js";
 export const RUN_HOLD_CREDITS = 1;
 
 /**
- * The monthly allowance reported for an operator account. Operator runs are never refused, so this is
- * only a finite number for the credits bar and for `quota.remaining_this_period`.
+ * The monthly allowance reported for an account with unlimited credits. Its runs are never refused, so
+ * this is only a finite number for the credits bar and for `quota.remaining_this_period`.
  */
-export const OPERATOR_ALLOWANCE_CREDITS = 1_000_000;
+export const UNLIMITED_ALLOWANCE_CREDITS = 1_000_000;
 
 /** The ledger refuses a hold only when usage would pass the allowance. Usage can never pass this. */
 const NO_LIMIT = Number.MAX_SAFE_INTEGER;
@@ -65,28 +65,31 @@ export class Billing {
   async hold(caller: Caller, jobId: string): Promise<HoldOutcome> {
     if (caller.kind === "anonymous") return this.holdAnonymous(caller.clientKey);
     // A team member's run is held against the team owner, so the whole team draws on one pool.
-    return this.holdAccount(payerIdOf(caller), caller.plan, jobId, caller.operator);
+    return this.holdAccount(payerIdOf(caller), caller.plan, jobId, caller.unlimited);
   }
 
   async remaining(caller: Caller): Promise<number> {
     if (caller.kind === "anonymous") return this.deps.quota.remaining(caller.clientKey);
-    return (await this.accountSnapshot(payerIdOf(caller), caller.plan, caller.operator)).remaining;
+    return (await this.accountSnapshot(payerIdOf(caller), caller.plan, caller.unlimited)).remaining;
   }
 
   /**
-   * Monthly allowance, period usage, and pack credits for a signed-in account. An operator account
-   * reports `OPERATOR_ALLOWANCE_CREDITS` in place of the plan's allowance; its usage is the real figure.
+   * Monthly allowance, period usage, and pack credits for a signed-in account. An unlimited account
+   * reports `UNLIMITED_ALLOWANCE_CREDITS` in place of the plan's allowance; its usage is the real figure,
+   * free runs included. Once it is not unlimited any more, only its paid usage is reported.
    */
-  async accountSnapshot(userId: string, plan: PlanId, operator = false): Promise<AccountCreditSnapshot> {
-    const used = await this.deps.ledger.used(userId, periodKey(this.deps.now()));
-    const allowance = operator ? OPERATOR_ALLOWANCE_CREDITS : planDefinition(plan).monthlyCredits;
+  async accountSnapshot(userId: string, plan: PlanId, unlimited = false): Promise<AccountCreditSnapshot> {
+    const now = this.deps.now();
+    const paid = await this.deps.ledger.used(userId, periodKey(now));
+    const used = unlimited ? paid + (await this.deps.ledger.used(userId, unlimitedPeriodKey(now))) : paid;
+    const allowance = unlimited ? UNLIMITED_ALLOWANCE_CREDITS : planDefinition(plan).monthlyCredits;
     const bonus = Math.max(0, await this.bonus.get(userId));
     return {
       remaining: Math.max(0, allowance - used) + bonus,
       allowance,
       used,
       bonus,
-      resetsAt: nextPeriodStart(this.deps.now()),
+      resetsAt: nextPeriodStart(now),
     };
   }
 
@@ -101,11 +104,11 @@ export class Billing {
     return { ok: true, hold };
   }
 
-  private async holdAccount(userId: string, plan: PlanId, jobId: string, operator: boolean): Promise<HoldOutcome> {
+  private async holdAccount(userId: string, plan: PlanId, jobId: string, unlimited: boolean): Promise<HoldOutcome> {
     const now = this.deps.now();
-    const period = periodKey(now);
     const runKey = randomUUID();
-    if (operator) return this.holdOperator(userId, jobId, runKey, period, now);
+    if (unlimited) return this.holdUnlimited(userId, jobId, runKey, now);
+    const period = periodKey(now);
     const monthly = planDefinition(plan).monthlyCredits;
     const bonus = Math.max(0, await this.bonus.get(userId));
     const budget = monthly + bonus;
@@ -143,10 +146,12 @@ export class Billing {
   }
 
   /**
-   * An operator run is written to the ledger like any other, so its usage stays visible, but it is held
-   * against no limit: it is never refused, the charge is not capped, and pack credits are not spent.
+   * An unlimited run is written to the ledger, so its usage stays visible, but under its own period key
+   * and against no limit: it is never refused, the charge is not capped, and neither the plan's credits
+   * nor pack credits are spent.
    */
-  private async holdOperator(userId: string, jobId: string, runKey: string, period: string, now: number): Promise<HoldOutcome> {
+  private async holdUnlimited(userId: string, jobId: string, runKey: string, now: number): Promise<HoldOutcome> {
+    const period = unlimitedPeriodKey(now);
     await this.deps.ledger.reserve({ userId, jobId, runKey, period, credits: RUN_HOLD_CREDITS, allowance: NO_LIMIT, now });
     const hold: Hold = {
       settle: async (creditsCharged) => {

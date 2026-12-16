@@ -51,7 +51,8 @@ export default function LegalNoticePage() {
         <p>
           MuteScroll does not affiliate with, endorse, or operate any video host. MuteScroll reads a public video link
           when it can reach it. Other links get the one-time upload path. A public video link is only the address of a
-          video. MuteScroll does not speak for the service that hosts it.
+          video. MuteScroll does not speak for the service that hosts it. A person can also upload an audio or video
+          file, and that file does not come from a video host.
         </p>
       </section>
 

@@ -3,20 +3,44 @@
  * these checks only give instant feedback and pick a Content-Type the server will accept.
  */
 
-export const ACCEPTED_EXTENSIONS = ["mp4", "mov", "webm", "m4a", "mp3", "wav"] as const;
+export const ACCEPTED_EXTENSIONS = [
+  "mp3",
+  "m4a",
+  "wav",
+  "ogg",
+  "oga",
+  "opus",
+  "flac",
+  "aac",
+  "amr",
+  "mp4",
+  "mov",
+  "webm",
+] as const;
 export type AcceptedExtension = (typeof ACCEPTED_EXTENSIONS)[number];
 
-export const ACCEPTED_LABEL = "MP4, MOV, WebM, M4A, MP3, WAV";
+/** The one list of formats shown to people. `.oga` is accepted too; it is an Ogg file under another name. */
+export const ACCEPTED_LABEL = "Audio: MP3, M4A, WAV, OGG, OPUS, FLAC, AAC, AMR. Video: MP4, MOV, WebM.";
 
-export const ACCEPT_ATTRIBUTE = ACCEPTED_EXTENSIONS.map((extension) => `.${extension}`).join(",");
+/**
+ * `audio/*` is there for phones: a picker that does not know an extension such as `.opus` or `.amr`
+ * greys the file out. A type the API does not take is still refused by `checkUploadFile`.
+ */
+export const ACCEPT_ATTRIBUTE = [...ACCEPTED_EXTENSIONS.map((extension) => `.${extension}`), "audio/*"].join(",");
 
 const MIME_BY_EXTENSION: Readonly<Record<AcceptedExtension, string>> = {
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/ogg",
+  flac: "audio/flac",
+  aac: "audio/aac",
+  amr: "audio/amr",
   mp4: "video/mp4",
   mov: "video/quicktime",
   webm: "video/webm",
-  m4a: "audio/mp4",
-  mp3: "audio/mpeg",
-  wav: "audio/wav",
 };
 
 export function extensionOf(fileName: string): string | null {
@@ -43,7 +67,7 @@ export function checkUploadFile(file: { readonly name: string; readonly size: nu
     return { ok: false, message: "This file is empty. Choose a file with audio or video in it." };
   }
   if (uploadContentType(file.name) === null) {
-    return { ok: false, message: `This file type isn't supported. Accepted: ${ACCEPTED_LABEL}.` };
+    return { ok: false, message: `This file type isn't supported. ${ACCEPTED_LABEL}` };
   }
   return { ok: true };
 }

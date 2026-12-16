@@ -153,7 +153,7 @@ describe("team job rules", () => {
   });
 
   it("shares one dedupe scope inside a team and keeps it apart from personal scopes", () => {
-    const base = { kind: "account", plan: "team", operator: false } as const;
+    const base = { kind: "account", plan: "team", operator: false, unlimited: false } as const;
     const member: Caller = { ...base, userId: "m", billingUserId: "boss", teamOwnerId: "boss" };
     const owner: Caller = { ...base, userId: "boss", billingUserId: "boss", teamOwnerId: "boss" };
     const alone: Caller = { ...base, plan: "free", userId: "m" };

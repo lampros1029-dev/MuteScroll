@@ -19,7 +19,7 @@ const PAGE_ERRORS: Record<string, string> = {
   google_unverified: "Google did not confirm that email. Choose a verified Google account, or use email and password.",
   google_existing_unverified: "An account with this email already exists and is not verified. Sign in with the password first.",
   chatgpt_start:
-    "Plugins → Add custom MCP server → https://api.mutescroll.xyz/mcp → OAuth. ChatGPT opens MuteScroll so you can allow it to read a public video link as this account.",
+    "Plugins → Add custom MCP server → https://api.mutescroll.xyz/mcp → OAuth. ChatGPT opens MuteScroll so you can allow it to transcribe a public video link, or an audio or video file you upload, as this account.",
   rate_limited: "Too many sign-in attempts. Wait a minute and try again.",
 };
 

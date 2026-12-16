@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { unlimitedPeriodKey } from "../../src/billing/period.js";
 import { ConfigError, loadConfig } from "../../src/config.js";
 import { loadMigrations, MIGRATIONS_DIR } from "../../src/db/migrate.js";
 
@@ -128,6 +129,7 @@ describe("migration files", () => {
       "012_job_outcomes.sql",
       "013_operator_flag.sql",
       "014_teams.sql",
+      "015_promo_codes.sql",
     ]);
     const [first] = migrations;
     const onDisk = await readFile(join(MIGRATIONS_DIR, "001_init.sql"), "utf8");
@@ -179,6 +181,25 @@ describe("migration files", () => {
     expect(statements).not.toMatch(/\b(DROP|DELETE|TRUNCATE|UPDATE|RENAME)\b/);
     expect(statements).not.toMatch(/ALTER TABLE (?!jobs\s+ADD COLUMN IF NOT EXISTS)/);
     expect(statements.match(/CREATE (TABLE|INDEX) (?!IF NOT EXISTS)/g)).toBeNull();
+  });
+
+  it("adds promo codes additively: one flag that is off by default, one new table, a wider period check, and the withdrawal is a comment", async () => {
+    const promo = (await loadMigrations()).find((migration) => migration.name === "015_promo_codes.sql");
+    const lines = (promo?.sql ?? "").split("\n");
+    const statements = lines
+      .filter((line) => !line.trim().startsWith("--"))
+      .join(" ")
+      .replace(/ON DELETE CASCADE/g, "");
+    expect(statements).toMatch(/ALTER TABLE users\s+ADD COLUMN IF NOT EXISTS promo_unlimited BOOLEAN NOT NULL DEFAULT FALSE;/);
+    expect(statements).toContain("CREATE TABLE IF NOT EXISTS promo_redemptions");
+    // The only drop is the ledger's period check, put back at once with one more accepted form.
+    const swap = /ALTER TABLE credit_ledger DROP CONSTRAINT IF EXISTS credit_ledger_period_check;\s+ALTER TABLE credit_ledger\s+ADD CONSTRAINT credit_ledger_period_check CHECK \(period ~ '(.+?)'\);/;
+    const pattern = new RegExp(swap.exec(statements)?.[1] ?? "(?!)");
+    for (const period of ["2026-10", unlimitedPeriodKey(Date.UTC(2026, 9, 15))]) expect(period).toMatch(pattern);
+    for (const period of ["2026-1", "2026-10:", "2026-10:other"]) expect(period).not.toMatch(pattern);
+    expect(statements.replace(swap, "")).not.toMatch(/\b(DROP|DELETE|TRUNCATE|UPDATE|RENAME)\b/);
+    expect(statements.match(/CREATE (TABLE|INDEX) (?!IF NOT EXISTS)/g)).toBeNull();
+    expect(lines).toContain("--   UPDATE users SET promo_unlimited = FALSE WHERE promo_unlimited;");
   });
 
   describe("with a scratch directory", () => {

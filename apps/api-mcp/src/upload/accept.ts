@@ -1,8 +1,8 @@
 import type { Readable } from "node:stream";
 
 import { headerString } from "../http/headers.js";
-import { containerMatchesExtension, extensionOf, isAllowedMimeType, sniffContainer } from "./media-types.js";
-import { readHead, stageUpload, UploadTooLargeError, type StagedUpload } from "./receive.js";
+import { containerMatchesExtension, extensionOf, isAllowedMimeType } from "./media-types.js";
+import { sniffStagedFile, stageUpload, UploadTooLargeError, type StagedUpload } from "./receive.js";
 
 export type UploadRejection = "unsupported_type" | "too_large" | "interrupted";
 
@@ -33,7 +33,7 @@ export async function acceptUpload(request: UploadRequest): Promise<UploadAccept
   } catch (error) {
     return { ok: false, reason: error instanceof UploadTooLargeError ? "too_large" : "interrupted" };
   }
-  const family = sniffContainer(await readHead(staged.path));
+  const family = await sniffStagedFile(staged.path);
   if (family === null || !containerMatchesExtension(extension, family)) {
     await staged.cleanup();
     return { ok: false, reason: "unsupported_type" };

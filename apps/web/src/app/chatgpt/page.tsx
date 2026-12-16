@@ -53,6 +53,10 @@ export default function ChatgptPage() {
         <p>
           MuteScroll returns the transcript. ChatGPT writes the list. Check names and numbers before you publish.
         </p>
+        <p>
+          Is it a voice note, a meeting, or another recording you have as a file?{" "}
+          <Link href="/try">Upload the audio or video file on this site</Link> and paste the transcript into ChatGPT.
+        </p>
       </section>
 
       <section aria-labelledby="not-shown">

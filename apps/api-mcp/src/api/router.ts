@@ -6,6 +6,7 @@ import { ApiError, internalError, sendApiError } from "./errors.js";
 import { login, logout, me, signup } from "./auth-routes.js";
 import { approveChatgpt, finishGoogle, startChatgpt, startGoogle } from "./provider-auth.js";
 import { billingPortal, checkout, deleteAccount } from "./billing-routes.js";
+import { redeemPromo } from "./promo-routes.js";
 import { confirmEmailVerification, forgotPassword, requestEmailVerification, resetPassword } from "./mail-routes.js";
 import { createApiKey, deleteApiKey, listApiKeys } from "./api-key-routes.js";
 import { acceptTeamInvite, createTeamInvite, getTeam, leaveTeam, removeTeamMember, revokeTeamInvite } from "./team-routes.js";
@@ -49,6 +50,7 @@ const ROUTES: readonly Route[] = [
   { method: "POST", path: /^\/v1\/auth\/forgot-password$/, handler: (req, res, ctx) => forgotPassword(req, res, ctx) },
   { method: "POST", path: /^\/v1\/auth\/reset-password$/, handler: (req, res, ctx) => resetPassword(req, res, ctx) },
   { method: "POST", path: /^\/v1\/checkout$/, handler: (req, res, ctx) => checkout(req, res, ctx) },
+  { method: "POST", path: /^\/v1\/promo$/, handler: (req, res, ctx) => redeemPromo(req, res, ctx) },
   { method: "POST", path: /^\/v1\/billing\/portal$/, handler: (req, res, ctx) => billingPortal(req, res, ctx) },
   { method: "GET", path: /^\/v1\/oauth\/grants$/, handler: (req, res, ctx) => listOAuthGrants(req, res, ctx) },
   { method: "GET", path: /^\/v1\/api-keys$/, handler: (req, res, ctx) => listApiKeys(req, res, ctx) },

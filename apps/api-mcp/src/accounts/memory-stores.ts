@@ -24,8 +24,9 @@ export class MemoryUserStore implements UserStore {
       bonusCredits: input.bonusCredits ?? 0,
       extraSeats: input.extraSeats ?? 0,
       billingInterval: input.billingInterval ?? null,
-      // Set after the spread, so an input object that carries the field at runtime cannot turn it on.
+      // Set after the spread, so an input object that carries a field at runtime cannot turn it on.
       isOperator: false,
+      promoUnlimited: false,
     };
     this.byId.set(user.id, user);
     this.idByEmail.set(user.email, user.id);
@@ -40,6 +41,19 @@ export class MemoryUserStore implements UserStore {
     const user = this.byId.get(id);
     if (user === undefined) return false;
     this.byId.set(id, { ...user, isOperator });
+    return true;
+  }
+
+  /** For `MemoryPromoStore`, which shares this process's rows. Undefined when the account does not exist. */
+  promoUnlimited(id: string): boolean | undefined {
+    return this.byId.get(id)?.promoUnlimited;
+  }
+
+  /** Also stands in for the manual SQL that withdraws a promo code. Not part of `UserStore`. */
+  markPromoUnlimited(id: string, promoUnlimited: boolean): boolean {
+    const user = this.byId.get(id);
+    if (user === undefined) return false;
+    this.byId.set(id, { ...user, promoUnlimited });
     return true;
   }
 

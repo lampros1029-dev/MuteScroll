@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { periodKey } from "../../src/billing/period.js";
+import { periodKey, unlimitedPeriodKey } from "../../src/billing/period.js";
 import { planDefinition } from "../../src/billing/plans.js";
 import { MailDeliveryError, type OutboundMail } from "../../src/mail/gmail.js";
 import { FakeWorker, delay } from "../helpers/fake-worker.js";
@@ -74,7 +74,10 @@ function transcribe(server: RunningServer, session: AccountSession, id: string, 
 }
 
 async function usedBy(server: RunningServer, session: AccountSession): Promise<number> {
-  return server.ctx.stores.ledger.used((await userOf(server, session)).id, periodKey(server.ctx.now()));
+  const { ledger } = server.ctx.stores;
+  const { id } = await userOf(server, session);
+  const now = server.ctx.now();
+  return (await ledger.used(id, periodKey(now))) + (await ledger.used(id, unlimitedPeriodKey(now)));
 }
 
 async function eventually(check: () => Promise<boolean> | boolean, timeoutMs = 3000): Promise<void> {
