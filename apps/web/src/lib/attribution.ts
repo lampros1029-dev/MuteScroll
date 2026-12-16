@@ -5,6 +5,7 @@ const STORAGE_KEY_LAST = "ms_attr_last";
 /** First-party cookie the API reads on sign-up, including the Google redirect. */
 export const ATTRIBUTION_COOKIE = "ms_attr";
 const EXPIRY_DAYS = 90;
+const CHATGPT_PLUGIN_SOURCE = "chatgpt-plugin";
 
 export interface AttributionParams {
   readonly utmSource: string | null;
@@ -28,8 +29,11 @@ interface StoredAttribution extends AttributionParams {
 export function captureAttribution(): void {
   if (typeof window === "undefined" || typeof document === "undefined") return;
 
-  const params = parseAttributionFromUrl(window.location.search, document.referrer, window.location.pathname);
+  const tagged = parseAttributionFromUrl(window.location.search, document.referrer, window.location.pathname);
+  const params = tagged ?? chatgptPluginVisit(window.location.search, window.location.pathname);
   if (params === null) return;
+  // A post that already brought this browser keeps the credit.
+  if (tagged === null && hasStoredTouch()) return;
 
   const now = Date.now();
   const expiresAt = now + EXPIRY_DAYS * 24 * 60 * 60 * 1000;
@@ -137,6 +141,28 @@ function parseAttributionFromUrl(search: string, referrer: string, pathname: str
     landingPath,
     capturedAt: Date.now(),
   };
+}
+
+/** A sign-up that starts inside ChatGPT opens /connect with ChatGPT's return address and no campaign tag. */
+function chatgptPluginVisit(search: string, pathname: string): AttributionParams | null {
+  if (pathname !== "/connect") return null;
+  const host = extractHost(new URLSearchParams(search).get("redirect_uri") ?? "");
+  if (host === null || !/(^|\.)(chatgpt|openai)\.com$/.test(host)) return null;
+  return {
+    utmSource: CHATGPT_PLUGIN_SOURCE,
+    utmMedium: "connect",
+    utmCampaign: null,
+    utmContent: null,
+    utmTerm: null,
+    referrerHost: null,
+    landingPath: pathname,
+    capturedAt: Date.now(),
+  };
+}
+
+function hasStoredTouch(): boolean {
+  const { firstTouch, lastTouch } = getStoredAttribution();
+  return firstTouch !== null || lastTouch !== null;
 }
 
 function parseStoredAttribution(json: string): StoredAttribution | null {

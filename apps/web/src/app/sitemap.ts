@@ -8,6 +8,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
   const pages: MetadataRoute.Sitemap = [
     { url: `${SITE_URL}/`, lastModified: LAST_MODIFIED, changeFrequency: "weekly", priority: 1 },
     { url: `${SITE_URL}/try`, lastModified: LAST_MODIFIED, changeFrequency: "weekly", priority: 0.8 },
+    { url: `${SITE_URL}/chatgpt`, lastModified: new Date("2026-12-16T00:00:00Z"), changeFrequency: "monthly", priority: 0.7 },
     { url: `${SITE_URL}/pricing`, lastModified: LAST_MODIFIED, changeFrequency: "monthly", priority: 0.7 },
     { url: `${SITE_URL}/plans`, lastModified: LAST_MODIFIED, changeFrequency: "monthly", priority: 0.4 },
     { url: `${SITE_URL}/developers`, lastModified: LAST_MODIFIED, changeFrequency: "monthly", priority: 0.6 },

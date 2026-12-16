@@ -8,7 +8,7 @@ import { ApiError } from "./errors.js";
 /**
  * GET /v1/admin/attribution/conversions?start_date=...&end_date=...&format=json|csv
  * Admin-only endpoint (protected by ATTRIBUTION_ADMIN_TOKEN) that returns conversion data
- * grouped by utm_source, utm_medium, utm_campaign.
+ * grouped by utm_source, utm_medium, utm_campaign. Counts only: no account id, email or link.
  */
 export async function getConversions(req: IncomingMessage, res: ServerResponse, ctx: AppContext, query: URLSearchParams): Promise<void> {
   requireBearerToken(req, ctx.config.attributionAdminToken);
@@ -51,6 +51,7 @@ export async function getConversions(req: IncomingMessage, res: ServerResponse, 
         utm_medium: agg.utmMedium,
         utm_campaign: agg.utmCampaign,
         signup_count: agg.signupCount,
+        first_transcript_count: agg.firstTranscriptCount,
         purchase_count: agg.purchaseCount,
         total_revenue_cents: agg.totalRevenueCents,
         currency: agg.currency,
@@ -74,11 +75,12 @@ function generateCsv(aggregations: ReadonlyArray<{
   utmMedium: string | null;
   utmCampaign: string | null;
   signupCount: number;
+  firstTranscriptCount: number;
   purchaseCount: number;
   totalRevenueCents: number;
   currency: string | null;
 }>): string {
-  const rows: string[] = ["utm_source,utm_medium,utm_campaign,signup_count,purchase_count,total_revenue_cents,currency"];
+  const rows: string[] = ["utm_source,utm_medium,utm_campaign,signup_count,purchase_count,total_revenue_cents,currency,first_transcript_count"];
   for (const agg of aggregations) {
     rows.push(
       [
@@ -89,6 +91,7 @@ function generateCsv(aggregations: ReadonlyArray<{
         agg.purchaseCount.toString(),
         agg.totalRevenueCents.toString(),
         escapeCsv(agg.currency),
+        agg.firstTranscriptCount.toString(),
       ].join(","),
     );
   }

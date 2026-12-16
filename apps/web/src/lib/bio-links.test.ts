@@ -11,7 +11,7 @@ const appDir = fileURLToPath(new URL("../app/", import.meta.url));
 describe("short bio links", () => {
   it("send each short path to /try with its UTM tags, as a temporary redirect", async () => {
     const redirects = (await nextConfig(PHASE_PRODUCTION_SERVER).redirects?.()) ?? [];
-    expect(redirects).toHaveLength(BIO_LINKS.length);
+    expect(redirects).toHaveLength(BIO_LINKS.length + 1);
     for (const { path, utmSource } of BIO_LINKS) {
       const rule = redirects.find((entry) => entry.source === path);
       expect(rule, path).toBeDefined();
@@ -24,6 +24,15 @@ describe("short bio links", () => {
         utm_campaign: "bio",
       });
     }
+  });
+
+  it("come after one rule that moves www to the main host and leaves the API alone", async () => {
+    const [www] = (await nextConfig(PHASE_PRODUCTION_SERVER).redirects?.()) ?? [];
+    expect(www).toMatchObject({
+      source: "/:path((?!api/).*)",
+      has: [{ type: "host", value: "www.mutescroll.xyz" }],
+      destination: "https://mutescroll.xyz/:path",
+    });
   });
 
   it("use paths no page already owns", () => {

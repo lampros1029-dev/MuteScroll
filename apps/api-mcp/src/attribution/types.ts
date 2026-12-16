@@ -67,6 +67,8 @@ export interface ConversionAggregation {
   readonly utmMedium: string | null;
   readonly utmCampaign: string | null;
   readonly signupCount: number;
+  /** Accounts whose first charged transcript falls in the range, under the tags of their sign-up. */
+  readonly firstTranscriptCount: number;
   readonly purchaseCount: number;
   readonly totalRevenueCents: number;
   readonly currency: string | null;

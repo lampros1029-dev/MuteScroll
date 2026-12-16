@@ -126,4 +126,40 @@ describe("attribution client-side storage", () => {
     expect(getStoredAttribution().firstTouch).toBeNull();
     expect(getStoredAttribution().lastTouch).toBeNull();
   });
+
+  describe("a sign-up that starts in ChatGPT", () => {
+    function visit(pathname: string, search: string): void {
+      vi.stubGlobal("window", { location: { search, pathname, protocol: "https:" } });
+      vi.stubGlobal("document", { referrer: "", cookie: "" });
+    }
+    const connect = (redirect: string) => `?client_id=c1&redirect_uri=${encodeURIComponent(redirect)}`;
+
+    it("is stored as chatgpt-plugin, without a campaign", async () => {
+      const { captureAttribution, getStoredAttribution } = await import("./attribution");
+      visit("/connect", connect("https://chatgpt.com/connector/oauth/callback"));
+      captureAttribution();
+      expect(getStoredAttribution().lastTouch).toMatchObject({ utmSource: "chatgpt-plugin", utmMedium: "connect", utmCampaign: null });
+    });
+
+    it("does not replace the post that brought this browser", async () => {
+      const { captureAttribution, getStoredAttribution } = await import("./attribution");
+      visit("/try", "?utm_source=tiktok&utm_medium=social&utm_campaign=week3");
+      captureAttribution();
+      visit("/connect", connect("https://chatgpt.com/connector/oauth/callback"));
+      captureAttribution();
+      expect(getStoredAttribution().lastTouch?.utmCampaign).toBe("week3");
+      expect(getStoredAttribution().firstTouch?.utmSource).toBe("tiktok");
+    });
+
+    it("ignores other assistants, look-alike hosts and other pages", async () => {
+      const { captureAttribution, getStoredAttribution } = await import("./attribution");
+      visit("/connect", connect("https://claude.ai/api/mcp/auth_callback"));
+      captureAttribution();
+      visit("/connect", connect("https://notchatgpt.com/callback"));
+      captureAttribution();
+      visit("/try", connect("https://chatgpt.com/connector/oauth/callback"));
+      captureAttribution();
+      expect(getStoredAttribution()).toEqual({ firstTouch: null, lastTouch: null });
+    });
+  });
 });
