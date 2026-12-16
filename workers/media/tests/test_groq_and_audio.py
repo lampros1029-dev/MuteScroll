@@ -4,7 +4,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from mutescroll_media.asr import AsrError, GroqProvider
+from mutescroll_media.asr import AsrError, GroqProvider, second_listener
 from mutescroll_media.audio import plan_chunks
 
 VERBOSE = {
@@ -136,3 +136,24 @@ def test_plan_chunks(duration: float, expected: list[tuple[float, float]]) -> No
     assert windows == expected
     assert sum(length for _s, length in windows) == pytest.approx(duration)
     assert json.dumps(windows)  # serializable
+
+
+def test_the_second_listener_asks_the_larger_model_once_and_does_not_wait(audio: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.content)
+        return httpx.Response(429, headers={"retry-after": "60"}, json={"error": {"message": "daily limit"}})
+
+    second = second_listener("test-key")
+    monkeypatch.setattr(second, "_client", httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(AsrError):
+        second.transcribe(audio, None)
+    assert len(calls) == 1
+    assert b"whisper-large-v3\r\n" in calls[0]
+
+
+@pytest.mark.parametrize(("name", "code"), [("modern greek (1453-)", "el"), ("Greek", "el"), ("klingon", None)])
+def test_language_names_become_codes_groq_accepts_for_the_next_chunk(audio: Path, name: str, code: str | None) -> None:
+    out = provider(lambda _request: httpx.Response(200, json={**VERBOSE, "language": name})).transcribe(audio, None)
+    assert out.language == code

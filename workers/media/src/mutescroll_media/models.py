@@ -56,6 +56,8 @@ class AsrOutput:
     language: str | None
     duration_seconds: float
     segments: tuple[Segment, ...]
+    # Every word heard. A segment can miss a word that crosses its edge.
+    words: tuple[Word, ...] = ()
 
 
 @dataclass

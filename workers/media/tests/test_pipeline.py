@@ -196,3 +196,50 @@ def test_extract_audio_rejects_network_inputs(tmp_path: Path) -> None:
 
 def test_probe_duration_on_real_audio(tmp_path: Path) -> None:
     assert probe_duration(make_tone(tmp_path / "a.wav", 2.0)) == pytest.approx(2.0, abs=0.1)
+
+
+class SaidAsr:
+    """Hears fixed words, one per second."""
+
+    name = "said"
+
+    def __init__(self, text: str, *, language: str = "en", error: Exception | None = None) -> None:
+        self.text, self.language, self.error = text, language, error
+
+    def transcribe(self, audio_path: Path, language: str | None) -> AsrOutput:
+        if self.error is not None:
+            raise self.error
+        words = tuple(Word(i, i + 0.9, w) for i, w in enumerate(self.text.split()))
+        segment = Segment(0.0, float(len(words)), self.text, confidence=0.95, words=words)
+        return AsrOutput(language=self.language, duration_seconds=3.0, segments=(segment,), words=words)
+
+
+def test_second_listen_flags_words_and_never_changes_the_transcript(tmp_path: Path) -> None:
+    result = pipeline.transcribe_file(
+        make_tone(tmp_path / "a.wav"), asr=SaidAsr("then Buzz Alder spoke"), second_listen=SaidAsr("then Buzz Aldrin spoke")
+    )
+    assert result.transcript_text == "[00:00] Then Buzz Alder spoke"
+    assert [(s.text, s.reason, s.start) for s in result.uncertain_spans] == [("Alder", "models_disagree", 2)]
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        SaidAsr("", error=AsrError("groq failed after 1 attempts (HTTP 429)", retryable=True)),
+        SaidAsr("", error=RuntimeError("anything else")),
+        SaidAsr("alors Buzz Aldrin parle", language="fr"),
+    ],
+)
+def test_a_failed_or_confused_second_listen_leaves_the_transcript_without_flags(tmp_path: Path, second: SaidAsr) -> None:
+    result = pipeline.transcribe_file(
+        make_tone(tmp_path / "a.wav"), asr=SaidAsr("then Buzz Alder spoke"), second_listen=second
+    )
+    assert result.transcript_text == "[00:00] Then Buzz Alder spoke"
+    assert result.uncertain_spans == []
+
+
+def test_a_failed_first_listen_still_fails_the_job(tmp_path: Path) -> None:
+    with pytest.raises(AsrError):
+        pipeline.transcribe_file(
+            make_tone(tmp_path / "a.wav"), asr=SaidAsr("", error=AsrError("down")), second_listen=SaidAsr("hello")
+        )
