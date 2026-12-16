@@ -23,7 +23,7 @@ export default function TermsPage() {
     <LegalDocument
       title="Terms of use"
       lede={`These terms apply to the ${SITE_NAME} website, the transcription service, and the API.`}
-      updated="18 October 2026"
+      updated="16 December 2026"
     >
       <section aria-labelledby="service">
         <h2 id="service">1. What MuteScroll does</h2>
@@ -85,7 +85,7 @@ export default function TermsPage() {
       <section aria-labelledby="accuracy">
         <h2 id="accuracy">5. Accuracy</h2>
         <p>
-          Transcripts are produced by automated speech recognition. They can contain errors. Uncertain words are flagged.
+          Transcripts are produced by automated speech recognition. They can contain errors.
           Check names, numbers, and quotes against the audio before you rely on them or publish them. A transcript is not
           professional, legal, or medical advice.
         </p>

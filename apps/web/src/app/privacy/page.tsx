@@ -217,7 +217,7 @@ export default function PrivacyPage() {
           </li>
           <li>
             <strong>ms_attr</strong> is a first-party cookie. It remembers campaign parameters (utm_*) and the referrer
-            host from a visit, so a later sign-up can be tied to that visit. It lasts 90 days.
+            host from a visit, or that the visit came from ChatGPT, so a later sign-up can be tied to that visit. It lasts 90 days.
           </li>
         </ul>
         <p>

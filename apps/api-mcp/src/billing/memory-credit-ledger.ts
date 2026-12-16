@@ -55,6 +55,16 @@ export class MemoryCreditLedger implements CreditLedger {
     return this.usage(userId, period);
   }
 
+  /** When each account was first charged for a finished transcript. */
+  firstChargeTimes(): ReadonlyMap<string, number> {
+    const first = new Map<string, number>();
+    for (const entry of this.entries) {
+      if (entry.kind !== "charge") continue;
+      first.set(entry.userId, Math.min(first.get(entry.userId) ?? entry.createdAt, entry.createdAt));
+    }
+    return first;
+  }
+
   private usage(userId: string, period: string): number {
     let total = 0;
     for (const entry of this.entries) {

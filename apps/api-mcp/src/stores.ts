@@ -54,6 +54,7 @@ export interface MemoryStoresOptions {
 }
 
 export function createMemoryStores(options: MemoryStoresOptions): Stores {
+  const ledger = new MemoryCreditLedger();
   return {
     jobs: new MemoryJobStore({ ttl: options.ttl, now: options.now }),
     jobOutcomes: new MemoryJobOutcomeStore(),
@@ -62,12 +63,12 @@ export function createMemoryStores(options: MemoryStoresOptions): Stores {
     apiKeys: new MemoryApiKeyStore(),
     oauth: new MemoryOAuthStore(),
     authTokens: new MemoryAuthTokenStore(),
-    ledger: new MemoryCreditLedger(),
+    ledger,
     billingEvents: new MemoryBillingEventLog(),
     billingLinks: new MemoryBillingLinkStore(),
     identities: new MemoryExternalIdentityStore(),
     userAttribution: new MemoryUserAttributionStore(),
-    conversionEvents: new MemoryConversionEventStore(),
+    conversionEvents: new MemoryConversionEventStore(() => ledger.firstChargeTimes()),
     mcpSessions: new MemoryMcpClientSessionStore(),
     teams: new MemoryTeamStore(),
     pendingMigrations: async () => [],

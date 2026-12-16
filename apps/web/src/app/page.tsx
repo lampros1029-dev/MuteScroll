@@ -4,7 +4,6 @@ import Link from "next/link";
 import { HomeMotion } from "../components/cinematic/home-motion";
 import { PasteLinkForm } from "../components/paste-link-form";
 import { DeveloperSetup } from "./developers/setup";
-import { FlagMark } from "../components/transcript/flag-mark";
 import { TranscriptView } from "../components/transcript/transcript-view";
 import { FIDELITY_EXAMPLE, HERO_EXAMPLE } from "../content/examples";
 import { MCP_URL, SITE_DESCRIPTION } from "../lib/site";
@@ -38,7 +37,7 @@ const FAQ: ReadonlyArray<{ readonly question: string; readonly answer: string }>
   {
     question: "How accurate is it?",
     answer:
-      "We don't promise perfect accuracy. Speech recognition makes mistakes, especially with names and noisy audio. We flag the words the model was unsure of, and we keep numbers exactly as spoken. Check names and numbers before you publish.",
+      "We don't promise perfect accuracy. Speech recognition makes mistakes, especially with names, numbers, and noisy audio. Check names and numbers before you publish.",
   },
   {
     question: "What are the limits?",
@@ -105,7 +104,7 @@ export default function HomePage() {
               <p className="lede">
                 Paste a public video link. MuteScroll reads it when it can reach it. Other links get the one-time
                 upload path. You get a timestamped transcript you can check, copy, and hand to ChatGPT, Claude, or
-                Cursor. Numbers stay as spoken. Unclear words are flagged, not guessed.
+                Cursor. Check names and numbers before you publish.
               </p>
               <PasteLinkForm />
               <p className="fine-print">
@@ -156,8 +155,7 @@ export default function HomePage() {
             <p className="kicker">Fidelity</p>
             <MotionHeading id="fidelity-title" className="section-title" text="The transcript is the source of truth" />
             <p className="section-lede">
-              Analysis is only as good as the text under it. We change formatting, never meaning, and we say so when we
-              are not sure.
+              Analysis is only as good as the text under it. We change formatting, never meaning.
             </p>
           </div>
 
@@ -204,10 +202,10 @@ export default function HomePage() {
               </p>
             </li>
             <li className="rule" data-reveal-item>
-              <h3 className="rule-title">Unsure means flagged.</h3>
+              <h3 className="rule-title">Check names and numbers.</h3>
               <p>
-                Words the speech model was not confident about are highlighted, with the reason. Check them against the
-                audio before you quote them.
+                Speech recognition can mishear a name or a number. Every line keeps its timestamp, so you can check it
+                against the audio before you publish.
               </p>
             </li>
             <li className="rule" data-reveal-item>
@@ -280,26 +278,13 @@ function MotionHeading({
   );
 }
 
-/** The formatted line with the one uncertain word flagged. Built from the example constants. */
+/** The formatted line, with the one changed letter marked. Built from the example constants. */
 function FidelityFormatted() {
-  const { formattedLead, formattedRest, flagged, flagReason } = FIDELITY_EXAMPLE;
-  const index = formattedRest.indexOf(flagged);
-  const lead = <mark className="diff diff-add">{formattedLead}</mark>;
-  if (index < 0) {
-    return (
-      <>
-        {lead}
-        {formattedRest}
-      </>
-    );
-  }
+  const { formattedLead, formattedRest } = FIDELITY_EXAMPLE;
   return (
     <>
-      {lead}
-      {formattedRest.slice(0, index)}
-      <FlagMark id="fidelity-flag" text={flagged} reason="low_confidence" />
-      {formattedRest.slice(index + flagged.length)}
-      <span className="sr-only"> ({flagReason})</span>
+      <mark className="diff diff-add">{formattedLead}</mark>
+      {formattedRest}
     </>
   );
 }

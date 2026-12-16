@@ -81,11 +81,20 @@ export default function nextConfig(phase: string): NextConfig {
       agentUpgrade: "security",
     },
     async redirects() {
-      return BIO_LINKS.map(({ path, utmSource }) => ({
-        source: path,
-        destination: `/try?utm_source=${utmSource}&utm_medium=bio&utm_campaign=bio`,
-        permanent: false,
-      }));
+      return [
+        // One host only: the campaign cookie and the Google sign-in cookie do not cross from www to the main site.
+        {
+          source: "/:path((?!api/).*)",
+          has: [{ type: "host" as const, value: "www.mutescroll.xyz" }],
+          destination: "https://mutescroll.xyz/:path",
+          permanent: false,
+        },
+        ...BIO_LINKS.map(({ path, utmSource }) => ({
+          source: path,
+          destination: `/try?utm_source=${utmSource}&utm_medium=bio&utm_campaign=bio`,
+          permanent: false,
+        })),
+      ];
     },
     async rewrites() {
       return {

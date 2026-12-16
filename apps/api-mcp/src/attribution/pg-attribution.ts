@@ -148,6 +148,7 @@ export class PgConversionEventStore implements ConversionEventStore {
       utm_medium: string | null;
       utm_campaign: string | null;
       signup_count: string;
+      first_transcript_count: string;
       purchase_count: string;
       total_revenue_cents: string;
       currency: string | null;
@@ -157,11 +158,23 @@ export class PgConversionEventStore implements ConversionEventStore {
         utm_medium,
         utm_campaign,
         COUNT(*) FILTER (WHERE event_type = 'signup') AS signup_count,
+        COUNT(*) FILTER (WHERE event_type = 'first_transcript') AS first_transcript_count,
         COUNT(*) FILTER (WHERE event_type = 'purchase') AS purchase_count,
         COALESCE(SUM(amount_cents) FILTER (WHERE event_type = 'purchase'), 0) AS total_revenue_cents,
         MAX(currency) FILTER (WHERE event_type = 'purchase') AS currency
-      FROM conversion_events
-      WHERE created_at >= $1 AND created_at < $2
+      FROM (
+        SELECT utm_source, utm_medium, utm_campaign, event_type, amount_cents, currency
+        FROM conversion_events
+        WHERE created_at >= $1 AND created_at < $2
+        UNION ALL
+        -- The first charge in the append-only credit ledger is the account's first finished transcript.
+        SELECT signup.utm_source, signup.utm_medium, signup.utm_campaign, 'first_transcript', NULL::integer, NULL::text
+        FROM conversion_events AS signup
+        JOIN (
+          SELECT user_id, MIN(created_at) AS first_at FROM credit_ledger WHERE kind = 'charge' GROUP BY user_id
+        ) AS charge ON charge.user_id = signup.user_id
+        WHERE signup.event_type = 'signup' AND charge.first_at >= $1 AND charge.first_at < $2
+      ) AS counted
       GROUP BY utm_source, utm_medium, utm_campaign
       ORDER BY purchase_count DESC, signup_count DESC`,
       [new Date(startDate), new Date(endDate)],
@@ -172,6 +185,7 @@ export class PgConversionEventStore implements ConversionEventStore {
       utmMedium: row.utm_medium,
       utmCampaign: row.utm_campaign,
       signupCount: Number.parseInt(row.signup_count, 10),
+      firstTranscriptCount: Number.parseInt(row.first_transcript_count, 10),
       purchaseCount: Number.parseInt(row.purchase_count, 10),
       totalRevenueCents: Number.parseInt(row.total_revenue_cents, 10),
       currency: row.currency,

@@ -9,7 +9,7 @@ export function SiteFooter() {
       <div className="container site-footer-inner">
         <div className="footer-brand">
           <p className="footer-name">{SITE_NAME}</p>
-          <p className="footer-line">Read any video. Right in your AI chat.</p>
+          <p className="footer-line">Read a video. Right in your AI chat.</p>
         </div>
         <nav aria-label="Footer" className="footer-nav">
           <ul>
