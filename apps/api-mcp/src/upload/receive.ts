@@ -6,7 +6,7 @@ import type { Readable } from "node:stream";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-import { SNIFF_BYTES } from "./media-types.js";
+import { familyBehindId3, id3TagLength, SNIFF_BYTES, sniffContainer, type ContainerFamily } from "./media-types.js";
 
 export class UploadTooLargeError extends Error {
   constructor() {
@@ -37,12 +37,28 @@ export async function stageUpload(body: Readable, extension: string, maxBytes: n
   return { path, cleanup };
 }
 
-/** First bytes of a staged file, for magic-byte sniffing. */
-export async function readHead(path: string): Promise<Uint8Array> {
+/** Some taggers leave the old ID3 tag behind the new one. More than this is not a real file. */
+const MAX_ID3_TAGS = 4;
+
+/** The container of a staged file, from its own bytes. ID3 tags at the start are looked past. */
+export async function sniffStagedFile(path: string): Promise<ContainerFamily | null> {
+  let head = await readHead(path);
+  let position = 0;
+  for (let tags = 0; tags < MAX_ID3_TAGS; tags += 1) {
+    const tagLength = id3TagLength(head);
+    if (tagLength === null) break;
+    position += tagLength;
+    head = await readHead(path, position);
+  }
+  return position === 0 ? sniffContainer(head) : familyBehindId3(head);
+}
+
+/** A few bytes of a staged file from `position`, for magic-byte sniffing. Empty past the end. */
+export async function readHead(path: string, position = 0): Promise<Uint8Array> {
   const handle = await open(path, "r");
   try {
     const buffer = Buffer.alloc(SNIFF_BYTES);
-    const { bytesRead } = await handle.read(buffer, 0, SNIFF_BYTES, 0);
+    const { bytesRead } = await handle.read(buffer, 0, SNIFF_BYTES, position);
     return buffer.subarray(0, bytesRead);
   } finally {
     await handle.close();

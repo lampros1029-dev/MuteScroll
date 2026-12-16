@@ -13,6 +13,7 @@ import {
   type PollResult,
 } from "../../lib/jobs/poll";
 import { normalizeLink } from "../../lib/platform";
+import { ACCEPTED_LABEL } from "../../lib/upload";
 import { TranscriptToolbar } from "../transcript/transcript-toolbar";
 import { TranscriptView } from "../transcript/transcript-view";
 
@@ -254,14 +255,17 @@ export function TryClient({
                   </dd>
                 </div>
                 <div>
-                  <dt>Uploads</dt>
-                  <dd>MP4, MOV, WebM, M4A, MP3 or WAV, within the size limit shown if a file is too big.</dd>
+                  <dt>Audio or video file</dt>
+                  <dd>
+                    {ACCEPTED_LABEL} Voice notes and recordings come in as a file. If a file is too big, the message
+                    shows the size limit.
+                  </dd>
                 </div>
               </dl>
             </section>
             <UploadBox
-              heading="Or upload a file"
-              description="Uploads go through the same pipeline and produce the same output."
+              heading="Or upload an audio or video file"
+              description="Voice notes, interviews, meetings, podcasts, lectures. An audio file gets the same transcript as a video."
               onFile={(file) => void startUpload(file)}
             />
           </>
@@ -284,11 +288,11 @@ export function TryClient({
         return (
           <WorkingPanel
             title="Transcribing"
-            detail="The video's own captions are used when they exist. Otherwise the audio is sent for speech recognition. Automatic captions are used only if that audio cannot be fetched."
+            detail="For a link, the video's own captions are used when they exist. Otherwise, and for an uploaded file, the audio is sent for speech recognition. Automatic captions are used only if the audio of a link cannot be fetched."
             elapsed={elapsed}
           >
             <p className="panel-next">
-              Longer videos take longer. If you leave, this page&apos;s address resumes the same job.
+              Longer recordings take longer. If you leave, this page&apos;s address resumes the same job.
             </p>
           </WorkingPanel>
         );
@@ -307,7 +311,7 @@ export function TryClient({
                 claims. Check any flagged words against the audio first.
               </p>
               <button type="button" className="btn btn-quiet" onClick={reset}>
-                Transcribe another video
+                Transcribe another link or file
               </button>
             </div>
           </section>
@@ -323,8 +327,8 @@ export function TryClient({
             />
             {linkForm}
             <UploadBox
-              heading={phase.view.offerUpload ? "Upload the file instead" : "Or upload a file"}
-              description="Uploads go through the same pipeline and produce the same output. A failed job never uses credits."
+              heading={phase.view.offerUpload ? "Upload the file instead" : "Or upload an audio or video file"}
+              description="Audio and video files go through the same pipeline and produce the same output. A failed job never uses credits."
               onFile={(file) => void startUpload(file)}
             />
           </>

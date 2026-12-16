@@ -2301,6 +2301,116 @@ html.has-motion .chapter-rail-fill {
   box-shadow: inset 0 4px 0 var(--accent);
 }
 
+.checkout-shell .page-head {
+  margin-bottom: 0;
+}
+
+.promo {
+  display: grid;
+  justify-items: start;
+  min-width: 0;
+}
+
+.promo-row {
+  display: flex;
+  gap: 0.6rem;
+  width: 100%;
+}
+
+.promo-row .field-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.promo-apply {
+  flex: none;
+  min-width: 6.5rem;
+  min-height: 3.25rem;
+}
+
+.promo-apply[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.promo-status:not(:empty) {
+  margin-top: 0.45rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+.promo > .btn {
+  margin-top: 0.6rem;
+}
+
+.promo-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+}
+
+.promo-done .section-title-small {
+  margin-bottom: 0;
+}
+
+.promo-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 0.4rem;
+}
+
+.order-summary {
+  padding: 1.1rem 1.25rem;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--paper-raised);
+}
+
+.order-summary-title {
+  font-family: var(--serif);
+  font-size: 1.3rem;
+  margin-bottom: 0.6rem;
+}
+
+.order-summary dl {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0;
+}
+
+.order-summary dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1rem;
+  justify-content: space-between;
+}
+
+.order-summary dt {
+  color: var(--ink-soft);
+}
+
+.order-summary dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.order-summary .order-discount dd {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.order-summary .order-total {
+  margin-top: 0.35rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--rule);
+  font-weight: 600;
+}
+
+.order-summary .order-total dt {
+  color: var(--ink);
+}
+
 .plan-usage {
   display: grid;
   gap: 1rem;

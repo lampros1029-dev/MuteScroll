@@ -1,13 +1,14 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { PaddleApiError } from "../billing/paddle-client.js";
-import type { AddonKey, BillingInterval, CatalogPlan } from "../billing/provider.js";
-import { BillingCustomerMissingError, BillingNotConfiguredError } from "../billing/provider.js";
+import type { AddonKey, BillingInterval, CatalogPlan, DiscountRefusal } from "../billing/provider.js";
+import { BillingCustomerMissingError, BillingNotConfiguredError, DiscountRefusedError } from "../billing/provider.js";
 import type { AppContext } from "../context.js";
 import { sendJson } from "../http/respond.js";
 import { deleteAccountData } from "../accounts/delete-account.js";
 import { clearedSessionCookies } from "../http/cookies.js";
 import { objectBody, readJsonRequest, requiredString } from "./body.js";
+import { logEvent } from "../log.js";
 import { resolveTeamAccess } from "../teams/access.js";
 import { ApiError } from "./errors.js";
 import { identify, requireAccount, requireCsrf, type AccountRequester } from "./identity.js";
@@ -41,8 +42,32 @@ export async function checkout(req: IncomingMessage, res: ServerResponse, ctx: A
   if (plan === undefined || interval === undefined) {
     throw new ApiError(400, "invalid_request", "plan must be creator, pro, team or founding, and interval must be month or year.");
   }
-  const url = await openCheckout(ctx, { userId: account.user.id, email: account.user.email, plan, interval });
-  sendJson(res, 200, { url });
+  try {
+    const url = await openCheckout(ctx, { userId: account.user.id, email: account.user.email, plan, interval });
+    sendJson(res, 200, { url });
+  } catch (error) {
+    if (error instanceof DiscountRefusedError) throw foundingRefused(error.reason);
+    throw error;
+  }
+}
+
+/** The Founding Pass button cannot use its discount. */
+function foundingRefused(reason: DiscountRefusal): ApiError {
+  switch (reason) {
+    case "used_up":
+      return new ApiError(409, "promo_used_up", "All 100 Founding Passes are taken. Pro billed yearly is still available.");
+    case "expired":
+    case "not_found":
+    case "not_applicable":
+    case "payment_started":
+      // The configured discount is expired, archived or not for Pro yearly. That needs the operator.
+      logEvent("billing.founding_discount_refused", { reason });
+      return billingNotConfigured();
+    default: {
+      const neverReason: never = reason;
+      return neverReason;
+    }
+  }
 }
 
 /** POST /v1/billing/portal. Session and CSRF. The in-memory provider never returns a URL. */
@@ -82,7 +107,8 @@ async function openAddon(
   }
 }
 
-async function openCheckout(
+/** Opens a plan checkout and returns its address. `promo-routes` also uses it, for a code sent with no open checkout. */
+export async function openCheckout(
   ctx: AppContext,
   input: { readonly userId: string; readonly email: string; readonly plan: CatalogPlan; readonly interval: BillingInterval },
 ): Promise<string> {
@@ -92,6 +118,8 @@ async function openCheckout(
     if (session.url === null || !session.url.startsWith("https://")) throw billingNotConfigured();
     return session.url;
   } catch (error) {
+    // The caller words a refused discount: the button and the typed code say different things.
+    if (error instanceof DiscountRefusedError) throw error;
     throw billingFailure(error);
   }
 }
@@ -117,7 +145,7 @@ async function cancelLinkedSubscription(ctx: AppContext, userId: string): Promis
   }
 }
 
-function billingFailure(error: unknown): unknown {
+export function billingFailure(error: unknown): unknown {
   if (error instanceof ApiError) return error;
   if (error instanceof BillingNotConfiguredError) return billingNotConfigured();
   if (error instanceof BillingCustomerMissingError) {
@@ -127,7 +155,7 @@ function billingFailure(error: unknown): unknown {
   return error;
 }
 
-function billingNotConfigured(): ApiError {
+export function billingNotConfigured(): ApiError {
   return new ApiError(503, "billing_not_configured", "Billing is not configured.");
 }
 
@@ -164,7 +192,8 @@ function billingInterval(value: string): BillingInterval | undefined {
   }
 }
 
-async function webSession(req: IncomingMessage, res: ServerResponse, ctx: AppContext): Promise<AccountRequester> {
+/** The signed-in website account behind a billing write: session cookie and CSRF, never a key or a token. */
+export async function webSession(req: IncomingMessage, res: ServerResponse, ctx: AppContext): Promise<AccountRequester> {
   const account = requireAccount(await identify(req, res, ctx, { allowSession: true }));
   if (!account.cookieAuth) throw new ApiError(403, "forbidden", "Sign in on the website to use this endpoint.");
   requireCsrf(req, account);

@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import { ACCEPTED_FORMATS, ALLOWED_EXTENSIONS } from "./media-types.js";
+
 /** Inline script for the upload form. Its hash goes into the CSP, so no external asset is loaded. */
 const SCRIPT = `(function () {
   var input = document.getElementById("file");
@@ -99,16 +101,19 @@ export function messagePageHtml(title: string, message: string): string {
   return pageDocument(title, `<h1>${title}</h1><p>${message}</p>`);
 }
 
+/** Extensions first, because some systems have no type for AMR, OPUS or FLAC files. */
+const FILE_PICKER_ACCEPT = [...ALLOWED_EXTENSIONS.map((extension) => `.${extension}`), "audio/*", "video/*"].join(",");
+
 export function uploadPageHtml(maxBytes: number): string {
   const megabytes = Math.round(maxBytes / (1024 * 1024));
   return pageDocument(
     "One-time upload — MuteScroll",
     `<h1>One-time upload</h1>
-<p class="lede">This is the one-time upload. Choose a file and MuteScroll will transcribe it.</p>
-<p id="rules" class="rules">Accepted: MP4, MOV, WebM, M4A, MP3, WAV. Maximum size: ${megabytes} MB.</p>
+<p class="lede">This is the one-time upload. Choose an audio or video file and MuteScroll will transcribe it.</p>
+<p id="rules" class="rules">${ACCEPTED_FORMATS} Maximum size: ${megabytes} MB.</p>
 <div class="panel">
 <div class="picker">
-<input id="file" class="file-input" type="file" accept=".mp4,.mov,.webm,.m4a,.mp3,.wav,video/*,audio/*" aria-describedby="rules">
+<input id="file" class="file-input" type="file" accept="${FILE_PICKER_ACCEPT}" aria-describedby="rules">
 <label class="choose" for="file">Choose a file</label>
 <span id="filename" class="filename">No file chosen</span>
 </div>

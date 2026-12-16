@@ -47,7 +47,7 @@ export default function SubprocessorsPage() {
   return (
     <LegalDocument
       title="Subprocessors"
-      lede="These companies process data so MuteScroll can transcribe a video. The contract column says how that arrangement was accepted."
+      lede="These companies process data so MuteScroll can transcribe a video or an audio file. The contract column says how that arrangement was accepted."
     >
       <section aria-labelledby="list">
         <h2 id="list">Processors</h2>

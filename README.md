@@ -1,6 +1,6 @@
 # MuteScroll
 
-Read any video, right inside your AI chat. Paste a link (or upload a file) and get a timestamped, trustworthy transcript in ChatGPT, Claude, Cursor or any MCP client. The host LLM does the summarizing, translating and analysis; MuteScroll gets the text.
+Video and voice as text, right inside your AI chat. Paste a public video link, or upload an audio or video file (a voice note, an interview, a meeting, a podcast, a lecture), and get a timestamped transcript in ChatGPT, Claude, Cursor or any MCP client. The host LLM does the summarizing, translating and analysis; MuteScroll gets the text.
 
 Full spec: [`MuteScroll_PRD.md`](./MuteScroll_PRD.md).
 
@@ -26,11 +26,11 @@ npm run test:media   # Python tests (pytest)
 
 Copy `.env.example` to `.env` for local config. Never commit secrets.
 
-A public video link is read with yt-dlp. When yt-dlp already returns the video's own captions, those captions are used. Otherwise the audio goes to Groq. If the audio cannot be fetched, automatic captions are used when yt-dlp already returned them. The server does not sign in, does not use cookies, and does not impersonate a browser. If that fetch fails, the API keeps the retrieval error and offers upload. An upload is transcribed from its audio. A Groq transcript is speech recognition, not the video's own captions.
+A public video link is read with yt-dlp. When yt-dlp already returns the video's own captions, those captions are used. Otherwise the audio goes to Groq. If the audio cannot be fetched, automatic captions are used when yt-dlp already returned them. The server does not sign in, does not use cookies, and does not impersonate a browser. If that fetch fails, the API keeps the retrieval error and offers upload. An upload is an audio or video file, and it is transcribed from its audio. Audio: MP3, M4A, WAV, OGG, OPUS, FLAC, AAC, AMR. Video: MP4, MOV, WebM. A Groq transcript is speech recognition, not the video's own captions.
 
 ## Run the MCP server locally
 
-The server exposes two tools, `transcribe_video` and `get_transcription`, over Streamable HTTP at `/mcp`. It runs the Python media worker as a subprocess, so install that first (`pip install -e "workers/media[dev]"`, plus `ffmpeg` on PATH).
+The server exposes two tools, `transcribe_video` and `get_transcription`, over Streamable HTTP at `/mcp`. An audio or video file goes in through a one-time upload link; the tool definitions did not change when audio formats were added. It runs the Python media worker as a subprocess, so install that first (`pip install -e "workers/media[dev]"`, plus `ffmpeg` on PATH).
 
 ```bash
 npm install
@@ -83,6 +83,7 @@ The same server also serves the REST API v1 under `/v1`. The full contract, with
 - **API keys:** Team plan only. Create one in a signed-in session (`POST /v1/api-keys`, shown once), then send `Authorization: Bearer msk_...` to any `/v1` route or to `/mcp`. Any other plan gets 403 `plan_required`. A key whose account is not on Team is rejected.
 - **OAuth:** ChatGPT, Claude, and Cursor can connect on every plan. `GET /v1/oauth/grants` lists those connections. `POST /oauth/revoke` removes one. The account page does both.
 - **Checkout and deletion:** a signed-in session starts checkout with `POST /v1/checkout` and opens the customer portal with `POST /v1/billing/portal`. `DELETE /v1/me` deletes the account, its transcripts, its keys, and its OAuth grants.
+- **Promo codes:** a signed-in session redeems a code with `POST /v1/promo`. Each half is off until its variables are set on the API service: `PROMO_FOUNDING_CODE` with `PROMO_FOUNDING_DISCOUNT_ID` for a discount, and `PROMO_UNLIMITED_CODE` (a secret, never in this repo) with `PROMO_UNLIMITED_MAX_ACCOUNTS`. `PROMO_ATTEMPTS_PER_15_MINUTES` limits guessing.
 - **Credits:** free accounts get 20 credits a month (UTC). A transcription costs 1 credit per started 10 minutes. Failed jobs are free.
 
 Email verification and password reset are implemented. Those routes answer 503 `email_not_configured` when the mailer variables are missing. Once mail can be sent, the forgot-password reply is the same whether or not the address exists. This file does not claim that mail is configured in production. Sign-ups and log-ins are rate-limited per IP.

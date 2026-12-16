@@ -16,5 +16,6 @@ export function createBillingProvider(
 ): BillingProvider {
   const { apiKey, apiBaseUrl, webhookSecret, prices } = config.paddle;
   if (apiKey === undefined || apiBaseUrl === undefined) return new FakeBillingProvider();
-  return new PaddleBillingProvider(new PaddleClient(apiKey, apiBaseUrl, fetchImpl), webhookSecret, prices, links, attribution);
+  const client = new PaddleClient(apiKey, apiBaseUrl, fetchImpl);
+  return new PaddleBillingProvider(client, webhookSecret, prices, links, attribution, config.promo.founding?.discountId);
 }

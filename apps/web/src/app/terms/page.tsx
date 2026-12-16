@@ -11,6 +11,7 @@ import {
   REFUND_DAYS,
 } from "../../lib/legal";
 import { CONTACT_EMAIL, SITE_NAME } from "../../lib/site";
+import { ACCEPTED_LABEL } from "../../lib/upload";
 
 export const metadata: Metadata = {
   title: "Terms",
@@ -33,8 +34,8 @@ export default function TermsPage() {
           exist. Otherwise it takes the audio and sends that audio to Groq for speech recognition. If the audio cannot
           be fetched, and the video has automatic captions, those captions are used. The server does not sign in, does
           not impersonate a browser, and does not use a person&apos;s cookies to reach a video. There is no retrieval
-          vendor. An upload is a file you provide (MP4, MOV, WebM, M4A, MP3, or WAV), transcribed from its audio in
-          the same way.
+          vendor. An upload is an audio or video file you provide, such as a voice note, an interview, or a meeting. It
+          is transcribed from its audio, and that audio goes to Groq in the same way. The formats are: {ACCEPTED_LABEL}
         </p>
         <p>
           MuteScroll returns timestamped text, confidence flags, and exports. It does not return video frames. It does
@@ -61,6 +62,11 @@ export default function TermsPage() {
           have that right. MuteScroll may refuse a job, remove a cached transcript, and suspend an account.
         </p>
         <p>
+          If you upload a recording of other people&apos;s voices, such as an interview, a meeting, or a voice note, you
+          must have the right to upload it and to have it transcribed. Where the law where you are asks for the consent
+          of the people who speak, you are responsible for having it before you upload.
+        </p>
+        <p>
           We do not sign in to a video platform. We do not take private, login-only, DRM-protected, or paywalled videos,
           and you must not ask us to.
         </p>
@@ -68,7 +74,7 @@ export default function TermsPage() {
           You keep your file. You give us a limited licence to process the link or the file only to produce the
           transcript, to show it to you, and to keep it for the retention period in the{" "}
           <Link href="/privacy">privacy page</Link>. We do not use your media, uploads, or transcripts to train models.
-          We do not claim the copyright in someone else&apos;s video or in the words spoken in it.
+          We do not claim the copyright in someone else&apos;s video or recording, or in the words spoken in it.
         </p>
       </section>
 
@@ -103,7 +109,7 @@ export default function TermsPage() {
       </section>
 
       <section aria-labelledby="credits">
-        <h2 id="credits">7. Credits, plans, and tax</h2>
+        <h2 id="credits">7. Credits, plans, promo codes, and tax</h2>
         <p>
           Anonymous use is 5 credits in a rolling 7 days, and those results are kept for 24 hours. A signed-in account has the monthly allowance for its plan.
           That allowance resets at the start of the next calendar month, in UTC. Unused monthly credits do not roll over. One
@@ -115,6 +121,12 @@ export default function TermsPage() {
           The prices on the <Link href="/pricing">pricing page</Link> are catalog prices in US dollars. They do not
           include VAT or sales tax. A signed-in person starts checkout on this website. Paddle adds the tax for your
           country at checkout and shows the total before you pay.
+        </p>
+        <p>
+          A promo code has no cash value, and it cannot be exchanged for money or for credits. A discount code lowers
+          the price of the plan it is for, and it stops working when its limit is reached. A code for free use works
+          once per account and can be withdrawn at any time. The account then goes back to its own plan and credits,
+          and its transcripts stay for their usual time.
         </p>
       </section>
 

@@ -152,7 +152,7 @@ export async function me(req: IncomingMessage, res: ServerResponse, ctx: AppCont
   const caller = callerOf(requester);
   if (caller.kind !== "account") throw new ApiError(401, "unauthorized", "Sign in to see this account.");
   const user = await rememberBillingInterval(ctx.stores.users, ctx.billingProvider, requester.user);
-  const credits = await ctx.billing.accountSnapshot(payerIdOf(caller), caller.plan, caller.operator);
+  const credits = await ctx.billing.accountSnapshot(payerIdOf(caller), caller.plan, caller.unlimited);
   sendJson(res, 200, meView(user, credits, await teamView(ctx.stores, user, ctx.now())));
 }
 
@@ -161,7 +161,7 @@ async function openAccountSession(ctx: AppContext, res: ServerResponse, user: Us
   const cookies = sessionCookies(token, newCsrfToken(), cookieSettingsFor(ctx));
   const caller = accountCaller(user, await resolveTeamAccess(ctx.stores, user));
   if (caller.kind !== "account") throw new Error("an account caller was expected");
-  const credits = await ctx.billing.accountSnapshot(payerIdOf(caller), caller.plan, caller.operator);
+  const credits = await ctx.billing.accountSnapshot(payerIdOf(caller), caller.plan, caller.unlimited);
   sendJson(res, status, meView(user, credits, await teamView(ctx.stores, user, ctx.now())), { "set-cookie": cookies });
 }
 

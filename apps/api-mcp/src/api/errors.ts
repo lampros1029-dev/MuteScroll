@@ -50,7 +50,9 @@ export type FailureErrorCode =
   | "media_error"
   | "asr_error";
 
-export type ApiErrorCode = AuthErrorCode | RequestErrorCode | FailureErrorCode;
+export type PromoErrorCode = "promo_not_found" | "promo_used_up" | "promo_not_applicable" | "promo_payment_started";
+
+export type ApiErrorCode = PromoErrorCode | AuthErrorCode | RequestErrorCode | FailureErrorCode;
 
 /** Worker-internal codes are never shown: they collapse to `internal` (PRD 13). */
 const CODE_FOR_TOOL_ERROR: Record<ToolErrorCode, ApiErrorCode> = {
@@ -79,6 +81,8 @@ const CODE_FOR_TOOL_ERROR: Record<ToolErrorCode, ApiErrorCode> = {
   worker_unavailable: "internal",
   worker_failed: "internal",
   invalid_output: "internal",
+  // Only a chat can leave this job, by passing a file where a link goes. REST already has a code for that.
+  upload_required: "invalid_url",
 };
 
 /** Status per code. Quota is special-cased in `statusFor`: 402 for accounts, 429 for anonymous callers. */
@@ -93,6 +97,10 @@ const STATUS: Record<ApiErrorCode, number> = {
   email_not_verified: 403,
   already_in_team: 409,
   seats_full: 409,
+  promo_not_found: 404,
+  promo_used_up: 409,
+  promo_not_applicable: 409,
+  promo_payment_started: 409,
   billing_not_configured: 503,
   email_not_configured: 503,
   invalid_request: 400,

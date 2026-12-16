@@ -25,6 +25,7 @@ interface UserRow {
   readonly email_verified_at: Date | null;
   readonly created_at: Date;
   readonly is_operator: boolean;
+  readonly promo_unlimited: boolean;
 }
 
 interface SessionRow {
@@ -236,6 +237,7 @@ function toUser(row: UserRow): UserRecord {
     createdAt: row.created_at.getTime(),
     // Only the boolean true counts. Anything else, including a missing column, is not an operator.
     isOperator: row.is_operator === true,
+    promoUnlimited: row.promo_unlimited === true,
   };
 }
 

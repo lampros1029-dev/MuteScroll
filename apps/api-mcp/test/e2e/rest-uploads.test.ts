@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { periodKey } from "../../src/billing/period.js";
-import { mp4Bytes } from "../helpers/fixtures.js";
+import { AUDIO_HEADS, audioBytes, mp4Bytes } from "../helpers/fixtures.js";
 import { FakeWorker, delay } from "../helpers/fake-worker.js";
 import { api, sessionHeaders, signUp, type AccountSession } from "../helpers/rest.js";
 import type { RunningServer } from "../helpers/harness.js";
@@ -65,12 +65,35 @@ describe.each(STORE_MODES)("REST uploads on $name stores", (mode) => {
     expect(generic.status).toBe(415);
   });
 
+  it("accepts every audio format with the type a browser sends for it", async () => {
+    const worker = new FakeWorker();
+    const server = await start({}, worker);
+    const types: Record<keyof typeof AUDIO_HEADS, string> = {
+      "note.ogg": "application/ogg",
+      "note.oga": "audio/ogg",
+      "note.opus": "audio/ogg; codecs=opus",
+      "take.flac": "audio/x-flac",
+      "memo.aac": "audio/vnd.dlna.adts",
+      "narrow.amr": "audio/amr",
+      "wide.amr": "audio/3gpp",
+      "bare.mp3": "audio/mpeg",
+      "memo.m4a": "audio/x-m4a",
+      "take.wav": "audio/vnd.wave",
+    };
+    const headers = sessionHeaders(await signUp(server));
+    for (const name of Object.keys(types) as Array<keyof typeof types>) {
+      const result = await upload(server, new Uint8Array(audioBytes(name)), name, types[name], headers);
+      expect([name, result.status]).toEqual([name, 202]);
+    }
+  });
+
   it("refuses a file whose extension or bytes do not match a supported media type with 415", async () => {
     const worker = new FakeWorker();
     const server = await start({}, worker);
     const wrongExtension = await upload(server, new Uint8Array(mp4Bytes()), "notes.txt");
     expect(wrongExtension.status).toBe(415);
     expect(wrongExtension.body.error.code).toBe("unsupported_file_type");
+    expect(wrongExtension.body.error.message).toContain("Audio: MP3, M4A, WAV, OGG, OPUS, FLAC, AAC, AMR. Video: MP4, MOV, WebM.");
     const wrongBytes = await upload(server, new Uint8Array(Buffer.from("plain text, not media")), "clip.mp4");
     expect(wrongBytes.status).toBe(415);
     expect(wrongBytes.body.error.code).toBe("unsupported_file_type");

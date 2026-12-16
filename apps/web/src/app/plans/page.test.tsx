@@ -15,11 +15,14 @@ describe("plans page", () => {
     expect(screen.getByText(/One credit covers up to 10 minutes of audio/)).toBeTruthy();
     expect(screen.getByText("Paid plans are described on the website.")).toBeTruthy();
 
+    expect(screen.getByText(/public video link, or an audio or video file you upload/)).toBeTruthy();
+    expect(screen.getByText(/Audio: MP3, M4A, WAV, OGG, OPUS, FLAC, AAC, AMR/)).toBeTruthy();
+
     expect(screen.queryAllByRole("link")).toHaveLength(0);
     expect(screen.queryByRole("button")).toBeNull();
 
     const text = document.body.textContent ?? "";
-    expect(text).not.toMatch(/\$|save|Founding Pass|checkout|upgrade/i);
+    expect(text).not.toMatch(/\$|save|Founding Pass|checkout|upgrade|promo|discount|pricing/i);
   });
 });
 

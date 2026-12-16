@@ -21,7 +21,7 @@ export function buildMarkdown(transcription: Transcription, options: MarkdownOpt
   const duration = durationSeconds(transcription);
   const title = transcription.metadata.title?.trim() || "Transcript";
 
-  const facts: string[] = [`Platform: ${platformLabel(transcription.metadata.platform)}`];
+  const facts: string[] = [`Platform: ${platformLabel(transcription.metadata.platform, transcription.metadata.content_type)}`];
   if (transcription.metadata.author) facts.push(`Author: ${transcription.metadata.author}`);
   facts.push(`Duration: ${formatDuration(duration)}`);
   const language = languageName(transcription.language);

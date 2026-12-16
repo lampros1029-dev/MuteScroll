@@ -13,4 +13,4 @@ export const CONTACT_EMAIL = "mutescroll.xyz@gmail.com";
 export const PLANS_PATH = "/plans";
 
 export const SITE_DESCRIPTION =
-  "Paste a public video link. MuteScroll reads it when it can reach it. Other links get the one-time upload path. You get a timestamped transcript you can check, copy, and use in ChatGPT, Claude, or Cursor.";
+  "Paste a public video link, or upload an audio or video file such as a voice note, an interview, or a meeting. You get a timestamped transcript you can check, copy, and use in ChatGPT, Claude, or Cursor. MuteScroll reads a public video link when it can reach it. Other links get the one-time upload path.";

@@ -73,7 +73,7 @@ export function ConnectForm({ query }: { readonly query: ConnectQuery }) {
           <h1 className="display-small">Connect ChatGPT</h1>
           <p className="section-lede">
             Plugins → Add custom MCP server → https://api.mutescroll.xyz/mcp → OAuth. ChatGPT opens this page so you
-            can allow it to read a public video link as this account.
+            can allow it to transcribe a public video link, or an audio or video file you upload, as this account.
           </p>
         </header>
         {signedIn === null ? (
@@ -145,7 +145,9 @@ export function ConnectForm({ query }: { readonly query: ConnectQuery }) {
       <header className="page-head">
         <h1 className="display-small">{clientName === null ? "Allow" : `Allow ${clientName}`}</h1>
         {clientName === null ? null : (
-          <p className="section-lede">Allow {clientName} to read a public video link as this account.</p>
+          <p className="section-lede">
+            Allow {clientName} to transcribe a public video link, or an audio or video file you upload, as this account.
+          </p>
         )}
       </header>
 

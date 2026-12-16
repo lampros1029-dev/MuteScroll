@@ -12,6 +12,7 @@ import { PgExternalIdentityStore } from "./pg-identities.js";
 import { PgApiKeyStore, PgSessionStore, PgUserStore } from "./pg-accounts.js";
 import { PgOAuthStore } from "./pg-oauth.js";
 import { PgMcpClientSessionStore } from "./pg-mcp-sessions.js";
+import { PgPromoStore } from "./pg-promos.js";
 import { PgTeamStore } from "./pg-teams.js";
 import { createPool } from "./pool.js";
 import { pendingMigrations } from "./migrate.js";
@@ -53,6 +54,7 @@ export function createPostgresStores(options: PostgresStoresOptions): PostgresSt
     conversionEvents: new PgConversionEventStore(pool),
     mcpSessions: new PgMcpClientSessionStore(pool),
     teams: new PgTeamStore(pool),
+    promos: new PgPromoStore(pool),
     pendingMigrations: () => pendingMigrations(pool),
     close: () => pool.end(),
   };

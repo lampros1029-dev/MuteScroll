@@ -22,7 +22,7 @@ export default function RefundsPage() {
     <LegalDocument
       title="Refunds and cancellation"
       lede={`This is the refund rule for a paid ${SITE_NAME} plan. It matches the guarantee on the pricing page.`}
-      updated="18 October 2026"
+      updated="16 December 2026"
     >
       <section aria-labelledby="cancel">
         <h2 id="cancel">Cancel a plan</h2>
@@ -39,8 +39,9 @@ export default function RefundsPage() {
           If a paid plan is not right for you, you can ask for a full refund of the last payment within {REFUND_DAYS}{" "}
           days of that payment. Ask from the Paddle receipt, or email{" "}
           <a href={CONTACT_MAILTO}>{CONTACT_EMAIL}</a> and we will approve the refund in Paddle. {SITE_NAME} is operated
-          by an individual at {OPERATOR_ADDRESS}. Paddle is the merchant of record. A failed transcription does not
-          spend a credit, so it is not a refund case.
+          by an individual at {OPERATOR_ADDRESS}. Paddle is the merchant of record. If a promo code
+          lowered the price, the refund is the amount you paid. A failed transcription does not spend a credit, so it is
+          not a refund case.
         </p>
       </section>
 

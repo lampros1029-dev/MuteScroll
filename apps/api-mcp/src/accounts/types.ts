@@ -26,13 +26,21 @@ export interface UserRecord {
    * by hand in the database.
    */
   readonly isOperator: boolean;
+  /**
+   * Free unlimited use from a promo code. Independent of `plan` and of `isOperator`. Written only by
+   * `PromoStore.redeemUnlimited`, and taken back by hand in the database.
+   */
+  readonly promoUnlimited: boolean;
 }
 
 /**
  * `emailVerifiedAt` defaults to null. Bonus credits and extra seats default to 0.
- * `isOperator` cannot be given: every new account is created without it.
+ * `isOperator` and `promoUnlimited` cannot be given: every new account is created without them.
  */
-export type NewUser = Omit<UserRecord, "emailVerifiedAt" | "bonusCredits" | "extraSeats" | "billingInterval" | "isOperator"> & {
+export type NewUser = Omit<
+  UserRecord,
+  "emailVerifiedAt" | "bonusCredits" | "extraSeats" | "billingInterval" | "isOperator" | "promoUnlimited"
+> & {
   readonly emailVerifiedAt?: number | null;
   readonly bonusCredits?: number;
   readonly extraSeats?: number;

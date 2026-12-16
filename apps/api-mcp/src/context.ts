@@ -39,6 +39,8 @@ export interface AppContext {
   /** Failed password logins per email address, from any IP. Only failures count. */
   readonly failedLoginLimiter: SlidingWindowLimiter;
   readonly mailLimiter: SlidingWindowLimiter;
+  /** Promo codes tried, per account and per client IP. Keeps the codes from being guessed. */
+  readonly promoLimiter: SlidingWindowLimiter;
   readonly mailer: Mailer;
   /** Google account sign-in. Tests inject a fake that never calls Google. */
   readonly google: GoogleAuthClient;
@@ -65,6 +67,7 @@ export interface ContextOverrides {
 
 const RATE_WINDOW_MS = 60_000;
 const HOUR_MS = 60 * 60 * 1000;
+const PROMO_WINDOW_MS = 15 * 60 * 1000;
 
 export function createContext(config: Config, overrides: ContextOverrides = {}): AppContext {
   const now = overrides.now ?? Date.now;
@@ -124,6 +127,7 @@ export function createContext(config: Config, overrides: ContextOverrides = {}):
     loginLimiter: new SlidingWindowLimiter({ limit: config.loginsPerIpPerMinute, windowMs: RATE_WINDOW_MS, now }),
     failedLoginLimiter: new SlidingWindowLimiter({ limit: config.failedLoginsPerAccountPerHour, windowMs: HOUR_MS, now }),
     mailLimiter: new SlidingWindowLimiter({ limit: config.authMailPerIpPerHour, windowMs: HOUR_MS, now }),
+    promoLimiter: new SlidingWindowLimiter({ limit: config.promo.attemptsPerWindow, windowMs: PROMO_WINDOW_MS, now }),
     mailer: overrides.mailer ?? createMailer(config, fetch),
     google: overrides.google ?? createGoogleAuthClient(config.google, fetch),
     uploads,
@@ -163,4 +167,5 @@ export async function runMaintenance(ctx: AppContext): Promise<void> {
   ctx.loginLimiter.prune();
   ctx.failedLoginLimiter.prune();
   ctx.mailLimiter.prune();
+  ctx.promoLimiter.prune();
 }

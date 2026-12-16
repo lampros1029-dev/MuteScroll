@@ -26,6 +26,16 @@
  *   free       Free account in no team
  *   signedout  401 on /v1/me
  * Unset, the account routes answer 404 as before. Team changes are kept in memory per account kind.
+ *
+ * Promo codes for that signed-in account (POST /v1/promo, any letter case), all invented:
+ *   Plum/Kite+77 free unlimited use, kept in memory for the account kind
+ *   MOCKSAVE     a discount for Pro yearly: applied to /checkout?_ptxn=txn_mock_pro_year, refused with
+ *                promo_not_applicable on any other _ptxn, and a new checkout when there is none
+ *   MOCKFULL     409 promo_used_up
+ *   MOCKBUSY     429 rate_limited
+ * POST /v1/checkout answers with a /checkout link, except the Founding Pass, which is sold out here.
+ * The payment form itself comes from Paddle and needs NEXT_PUBLIC_PADDLE_CLIENT_TOKEN.
+ *
  * POST /v1/team/accept: a token containing "expired", "wrong", "unverified" or "full" fails that way.
  */
 
@@ -35,7 +45,8 @@ import { createServer } from "node:http";
 const PORT = Number(process.env.PORT ?? 8080);
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const MAX_JSON_BYTES = 64 * 1024;
-const ACCEPTED_EXTENSIONS = new Set(["mp4", "mov", "webm", "m4a", "mp3", "wav"]);
+const ACCEPTED_EXTENSIONS = new Set(["mp3", "m4a", "wav", "ogg", "oga", "opus", "flac", "aac", "amr", "mp4", "mov", "webm"]);
+const UNSUPPORTED_FILE = "This file type isn't supported. Audio: MP3, M4A, WAV, OGG, OPUS, FLAC, AAC, AMR. Video: MP4, MOV, WebM.";
 const PLANS_URL = "https://mutescroll.xyz/plans";
 
 const RETRIEVAL_FAILED = "Reason: MuteScroll could not fetch a video from this link. The hosting site returned no readable video or audio: the link may not open a single video, the site may not be one MuteScroll can read, or the fetch failed. Nothing was charged. Check that the link opens the video itself, or use the one-time upload path.";
@@ -44,6 +55,9 @@ const jobs = new Map();
 
 const ACCOUNT_KINDS = new Set(["owner", "over", "member", "inactive", "free", "signedout"]);
 const DAY_MS = 86_400_000;
+const PRO_YEAR_CHECKOUT = "/checkout?_ptxn=txn_mock_pro_year";
+/** Account kinds that redeemed the free-use code since the server started. */
+const unlimitedKinds = new Set();
 
 function daysFromNow(days) {
   return new Date(Date.now() + days * DAY_MS).toISOString();
@@ -100,9 +114,29 @@ function meFor(kind) {
       ? { remaining: 5788, allowance: 6000, used: 212, bonus: 0, resets_at: resetsAt() }
       : { remaining: 17, allowance: 20, used: 3, bonus: 0, resets_at: resetsAt() },
     seats: { included: owns ? 3 : 1, extra: 0 },
+    unlimited: unlimitedKinds.has(kind),
     team: teamView(kind),
     created_at: daysFromNow(-90),
   };
+}
+
+function redeemPromo(res, kind, body) {
+  const code = typeof body.code === "string" ? body.code.trim().toLowerCase() : "";
+  switch (code) {
+    case "plum/kite+77":
+      unlimitedKinds.add(kind);
+      return sendJson(res, 200, { kind: "unlimited" });
+    case "mocksave":
+      if (body.transaction_id === undefined) return sendJson(res, 200, { kind: "checkout", url: PRO_YEAR_CHECKOUT });
+      if (body.transaction_id === "txn_mock_pro_year") return sendJson(res, 200, { kind: "discount_applied" });
+      return sendError(res, 409, "promo_not_applicable", "This code is for Pro, billed yearly.");
+    case "mockfull":
+      return sendError(res, 409, "promo_used_up", "This code has reached its limit.");
+    case "mockbusy":
+      return sendError(res, 429, "rate_limited", "Too many requests in a short time. Try again in 30 seconds.");
+    default:
+      return sendError(res, 404, "promo_not_found", "That code isn't valid.");
+  }
 }
 
 function recount(owned) {
@@ -132,6 +166,20 @@ async function handleAccount(req, res, path, method) {
   if (path === "/v1/oauth/grants" && method === "GET") {
     if (signedOut) needsAccount();
     else sendJson(res, 200, { grants: [] });
+    return true;
+  }
+  if (path === "/v1/checkout" && method === "POST") {
+    const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString("utf8") || "{}");
+    if (signedOut) needsAccount();
+    else if (body.plan === "founding") sendError(res, 409, "promo_used_up", "All 100 Founding Passes are taken. Pro billed yearly is still available.");
+    else if (body.plan === "pro" && body.interval === "year") sendJson(res, 200, { url: PRO_YEAR_CHECKOUT });
+    else sendJson(res, 200, { url: "/checkout?_ptxn=txn_mock_other" });
+    return true;
+  }
+  if (path === "/v1/promo" && method === "POST") {
+    const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString("utf8") || "{}");
+    if (signedOut) needsAccount();
+    else redeemPromo(res, kind, body);
     return true;
   }
   if (!path.startsWith("/v1/team")) return false;
@@ -540,7 +588,7 @@ async function handleUpload(req, res) {
   const contentType = String(req.headers["content-type"] ?? "");
   if (!/^(video|audio)\//.test(contentType)) {
     await drainUpload(req);
-    return sendError(res, 415, "unsupported_file", "This file type isn't supported. Accepted: MP4, MOV, WebM, M4A, MP3, WAV.");
+    return sendError(res, 415, "unsupported_file", UNSUPPORTED_FILE);
   }
   const rawName = String(req.headers["x-filename"] ?? "");
   if (rawName === "") {
@@ -556,7 +604,7 @@ async function handleUpload(req, res) {
   const extension = fileName.includes(".") ? fileName.split(".").pop().toLowerCase() : "";
   if (!ACCEPTED_EXTENSIONS.has(extension)) {
     await drainUpload(req);
-    return sendError(res, 415, "unsupported_file", "This file type isn't supported. Accepted: MP4, MOV, WebM, M4A, MP3, WAV.");
+    return sendError(res, 415, "unsupported_file", UNSUPPORTED_FILE);
   }
 
   const size = await drainUpload(req);

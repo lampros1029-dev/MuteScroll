@@ -9,7 +9,7 @@ import { CreditQuota } from "../../src/quota/credit-quota.js";
 
 const OCT_15 = Date.UTC(2026, 9, 15, 12);
 const DAY = 86_400_000;
-const ACCOUNT: Caller = { kind: "account", userId: "usr_1", plan: "free", operator: false };
+const ACCOUNT: Caller = { kind: "account", userId: "usr_1", plan: "free", operator: false, unlimited: false };
 
 describe("plans (PRD 20.2)", () => {
   it("maps each plan to its monthly credits and longest video", () => {
@@ -167,6 +167,48 @@ describe("Billing", () => {
     await hold.hold.settle(monthly);
     expect(await ledger.used(ACCOUNT.userId, period)).toBe(monthly + 1);
     expect(bonus).toBe(0);
+  });
+
+  describe("free unlimited runs never use up paid credits", () => {
+    async function withPack(pack: number) {
+      let left = pack;
+      const ledger = new MemoryCreditLedger();
+      const billing = new Billing({
+        quota: new CreditQuota({ allowance: 5, windowMs: DAY, now: () => OCT_15 }),
+        ledger,
+        now: () => OCT_15,
+        bonus: { get: async () => left, consume: async (_userId, credits) => void (left = Math.max(0, left - credits)) },
+      });
+      const run = async (caller: Caller, credits: number): Promise<boolean> => {
+        const outcome = await billing.hold(caller, "job");
+        if (outcome.ok) await outcome.hold.settle(credits);
+        return outcome.ok;
+      };
+      return { billing, run, pack: () => left };
+    }
+
+    it("leaves a team's pool and pack to the members when the owner is unlimited", async () => {
+      const { billing, run, pack } = await withPack(500);
+      const monthly = planDefinition("team").monthlyCredits;
+      const owner: Caller = { kind: "account", userId: "usr_owner", plan: "team", operator: false, unlimited: true };
+      const member: Caller = { kind: "account", userId: "usr_member", plan: "team", operator: false, unlimited: false, billingUserId: "usr_owner" };
+      expect(await run(owner, monthly + 500)).toBe(true);
+      expect(await billing.remaining(member)).toBe(monthly + 500);
+      expect(await run(member, 3)).toBe(true);
+      expect(await billing.remaining(member)).toBe(monthly + 500 - 3);
+      expect(pack()).toBe(500);
+      expect((await billing.accountSnapshot("usr_owner", "team", true)).used).toBe(monthly + 503);
+    });
+
+    it("puts the account back on its own plan and pack when free use is withdrawn mid-month", async () => {
+      const { billing, run } = await withPack(500);
+      const monthly = planDefinition("creator").monthlyCredits;
+      const account = { kind: "account", userId: "usr_1", plan: "creator", operator: false } as const;
+      expect(await run({ ...account, unlimited: false }, 10)).toBe(true);
+      expect(await run({ ...account, unlimited: true }, 1000)).toBe(true);
+      expect(await billing.remaining({ ...account, unlimited: false })).toBe(monthly - 10 + 500);
+      expect(await run({ ...account, unlimited: false }, 1)).toBe(true);
+    });
   });
 
   it("uses the IP quota for anonymous callers and returns the hold when settled with nothing", async () => {

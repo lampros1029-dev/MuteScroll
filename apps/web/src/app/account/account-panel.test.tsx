@@ -120,6 +120,50 @@ describe("AccountPanel billing interval", () => {
   });
 });
 
+describe("AccountPanel unlimited use", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function stubUnlimited(plan: string, interval: "month" | "year" | null) {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/v1/me") return jsonResponse(200, { ...account(plan, interval), unlimited: true });
+        if (url === "/api/v1/api-keys") return jsonResponse(200, { items: [] });
+        if (url === "/api/v1/oauth/grants") return jsonResponse(200, { grants: [] });
+        return jsonResponse(404, {});
+      }),
+    );
+  }
+
+  it("shows Unlimited in place of the credits bar, with nothing to buy", async () => {
+    stubUnlimited("free", null);
+    render(<AccountPanel />);
+    expect(await screen.findByRole("heading", { name: "Unlimited" })).toBeTruthy();
+    expect(screen.queryByRole("meter")).toBeNull();
+    expect(screen.queryByText(/credits remaining|credits used/)).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Credit packs" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Continue to|Add credits|Manage subscription/ })).toBeNull();
+  });
+
+  it("drops the next-plan offer for a paid plan and keeps the way to cancel it", async () => {
+    stubUnlimited("creator", "month");
+    render(<AccountPanel />);
+    expect(await screen.findByRole("heading", { name: "Unlimited" })).toBeTruthy();
+    expect(screen.getByText(/also has the Creator plan/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Manage subscription" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Continue to/ })).toBeNull();
+  });
+
+  it("keeps the credits bar when the API does not send the field", async () => {
+    stubAccount("free", null, []);
+    render(<AccountPanel />);
+    expect(await screen.findByRole("heading", { name: "Free" })).toBeTruthy();
+    expect(screen.getByRole("meter")).toBeTruthy();
+  });
+});
+
 describe("AccountPanel email verification", () => {
   afterEach(() => {
     vi.unstubAllGlobals();

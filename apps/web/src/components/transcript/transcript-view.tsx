@@ -12,6 +12,7 @@ import {
   sortedSpans,
   speakerLabel,
   speakerNumbers,
+  untitledLabel,
 } from "../../lib/transcript/view-model";
 import { FlagMark } from "./flag-mark";
 
@@ -42,12 +43,12 @@ export function TranscriptView({ transcription, variant = "full" }: TranscriptVi
   const numbers = speakerNumbers(transcription.segments);
   const flags = sortedSpans(transcription.uncertain_spans);
   const references = [...transcription.on_screen_references].sort((a, b) => a.at - b.at);
-  const title = transcription.metadata.title?.trim() || "Untitled video";
+  const title = transcription.metadata.title?.trim() || untitledLabel(transcription.metadata);
   const author = transcription.metadata.author?.trim() || null;
   const language = languageName(transcription.language);
 
   const facts = [
-    platformLabel(transcription.metadata.platform),
+    platformLabel(transcription.metadata.platform, transcription.metadata.content_type),
     contentTypeLabel(transcription.metadata.content_type),
     duration > 0 ? formatDuration(duration) : null,
     language,
@@ -93,6 +94,7 @@ export function TranscriptView({ transcription, variant = "full" }: TranscriptVi
           segments={transcription.segments}
           duration={duration}
           source={source}
+          isAudio={transcription.metadata.content_type === "audio"}
         />
       ) : null}
     </article>
@@ -170,9 +172,11 @@ interface ReviewPanelProps {
   readonly segments: readonly TranscriptSegment[];
   readonly duration: number;
   readonly source: string | null;
+  /** An audio source has no picture to go back to. */
+  readonly isAudio: boolean;
 }
 
-function ReviewPanel({ flags, references, segments, duration, source }: ReviewPanelProps) {
+function ReviewPanel({ flags, references, segments, duration, source, isAudio }: ReviewPanelProps) {
   return (
     <section className="review" aria-labelledby="review-title">
       <h3 id="review-title" className="review-title">
@@ -209,8 +213,8 @@ function ReviewPanel({ flags, references, segments, duration, source }: ReviewPa
         <>
           <h3 className="review-title">On screen</h3>
           <p className="review-note">
-            The speaker points at something visible, which the audio alone can&apos;t show. Check the video at these
-            times.
+            The speaker points at something visible, which the audio alone can&apos;t show.{" "}
+            {isAudio ? "The source is audio only, so there is no picture to check." : "Check the video at these times."}
           </p>
           <ul className="review-list">
             {references.map((reference, index) => {

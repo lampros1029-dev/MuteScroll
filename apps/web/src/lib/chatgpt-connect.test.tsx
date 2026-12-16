@@ -87,7 +87,7 @@ describe("Continue with ChatGPT", () => {
   it("shows the plain-language approval when ChatGPT has opened the connector", async () => {
     vi.stubGlobal("fetch", vi.fn(async (url: string) => approvalFetch(url, "ChatGPT")));
     render(<ConnectForm query={QUERY} />);
-    expect(await screen.findByText("Allow ChatGPT to read a public video link as this account.")).toBeTruthy();
+    expect(await screen.findByText("Allow ChatGPT to transcribe a public video link, or an audio or video file you upload, as this account.")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Allow ChatGPT" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Allow ChatGPT" })).toBeTruthy();
     expect(screen.getByText("Signed in as reader@example.test.")).toBeTruthy();
@@ -105,7 +105,7 @@ describe("Continue with ChatGPT", () => {
         }}
       />,
     );
-    expect(await screen.findByText("Allow Claude to read a public video link as this account.")).toBeTruthy();
+    expect(await screen.findByText("Allow Claude to transcribe a public video link, or an audio or video file you upload, as this account.")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Allow Claude" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Allow Claude" })).toBeTruthy();
     expect(document.body.textContent ?? "").not.toMatch(/Allow ChatGPT|Developer Mode|youtube|vimeo|tiktok/i);

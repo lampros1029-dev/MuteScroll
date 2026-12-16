@@ -141,6 +141,15 @@ describe("markdown, text and JSON output", () => {
   });
 
   it("falls back to the transcript text when there are no segments, and names an untitled transcript", () => {
+    const label = (platform: string, kind: string | null): string =>
+      renderExport("md", transcription({ metadata: { platform, content_type: kind, title: "T", author: null, duration_seconds: 9 } })).body.split("\n")[2]?.split(" · ")[0] ?? "";
+    expect(label("public", "video")).toBe("public video");
+    expect(label("public", null)).toBe("public video");
+    expect(label("public", "audio")).toBe("public audio");
+    expect(label("upload", "audio")).toBe("uploaded audio file");
+    expect(label("upload", "video")).toBe("uploaded video file");
+    expect(label("upload", null)).toBe("uploaded file");
+
     const body = renderExport("md", transcription({ segments: [], metadata: { platform: "public", content_type: null, title: null, author: null, duration_seconds: null } })).body;
     expect(body.startsWith("# Transcript\n")).toBe(true);
     expect(body).toContain("[00:00] Hello there\n[00:02] Second line");

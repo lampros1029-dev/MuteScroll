@@ -124,7 +124,8 @@ export function callerOf(requester: Requester): Caller {
 
 /**
  * REST API keys are for the account that holds the Team plan, and for the operator's own account.
- * A team member's own plan is not Team, so members cannot create or use keys.
+ * A team member's own plan is not Team, so members cannot create or use keys. Nor does the unlimited
+ * promo code give them: it leaves `plan` as it was.
  */
 export function mayUseApiKeys(user: UserRecord): boolean {
   return user.plan === "team" || user.isOperator;

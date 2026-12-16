@@ -26,6 +26,10 @@ class RecordingBilling implements BillingProvider {
     return { transactionId: "txn_test", url: "https://checkout.paddle.com/test" };
   }
 
+  async applyFoundingDiscount(): Promise<void> {
+    return undefined;
+  }
+
   async createAddonCheckout(input: AddonCheckoutInput): Promise<CheckoutSession> {
     void input;
     return { transactionId: "txn_addon", url: "https://checkout.paddle.com/addon" };

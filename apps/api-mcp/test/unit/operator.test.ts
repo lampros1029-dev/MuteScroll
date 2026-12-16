@@ -4,12 +4,13 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { hasUnlimitedCredits } from "../../src/accounts/entitlement.js";
 import { MemoryUserStore } from "../../src/accounts/memory-stores.js";
 import type { NewUser, UserRecord } from "../../src/accounts/types.js";
 import { mayUseApiKeys } from "../../src/api/identity.js";
-import { Billing, OPERATOR_ALLOWANCE_CREDITS, type HoldOutcome } from "../../src/billing/billing.js";
+import { Billing, UNLIMITED_ALLOWANCE_CREDITS, type HoldOutcome } from "../../src/billing/billing.js";
 import { MemoryCreditLedger } from "../../src/billing/memory-credit-ledger.js";
-import { nextPeriodStart, periodKey } from "../../src/billing/period.js";
+import { nextPeriodStart, periodKey, unlimitedPeriodKey } from "../../src/billing/period.js";
 import { planDefinition } from "../../src/billing/plans.js";
 import type { Caller } from "../../src/caller.js";
 import { JobRunner } from "../../src/jobs/job-runner.js";
@@ -26,8 +27,8 @@ const OCT_15 = Date.UTC(2026, 9, 15, 12);
 const DAY = 86_400_000;
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "src");
 
-const OPERATOR: Caller = { kind: "account", userId: "usr_op", plan: "free", operator: true };
-const MEMBER: Caller = { kind: "account", userId: "usr_member", plan: "free", operator: false };
+const OPERATOR: Caller = { kind: "account", userId: "usr_op", plan: "free", operator: true, unlimited: true };
+const MEMBER: Caller = { kind: "account", userId: "usr_member", plan: "free", operator: false, unlimited: false };
 
 function newUser(id: string): NewUser {
   return { id, email: `${id}@example.test`, passwordHash: "scrypt$unused", plan: "free", createdAt: OCT_15 };
@@ -69,6 +70,9 @@ describe("operator flag in the memory user store", () => {
   });
 });
 
+/** These read every source file, which can pass the default 5 s on a busy disk. */
+const SCAN_TIMEOUT_MS = 60_000;
+
 describe("operator flag cannot be written by the application", () => {
   async function sourceFiles(dir: string): Promise<string[]> {
     const entries = await readdir(dir, { withFileTypes: true });
@@ -82,7 +86,7 @@ describe("operator flag cannot be written by the application", () => {
     return nested.flat();
   }
 
-  it("names the column only where the Postgres row is read", async () => {
+  it("names the column only where the Postgres row is read", { timeout: SCAN_TIMEOUT_MS }, async () => {
     const mentions: string[] = [];
     for (const file of await sourceFiles(SRC_DIR)) {
       const text = await readFile(file, "utf8");
@@ -95,7 +99,7 @@ describe("operator flag cannot be written by the application", () => {
     expect(mentions.filter((line) => /insert|update|set\s/i.test(line) && !line.includes("* Stands in for"))).toEqual([]);
   });
 
-  it("assigns `isOperator` only from the stored row, from false, or in the store-only test hook", async () => {
+  it("assigns `isOperator` only from the stored row, from false, or in the store-only test hook", { timeout: SCAN_TIMEOUT_MS }, async () => {
     const assignments: string[] = [];
     for (const file of await sourceFiles(SRC_DIR)) {
       const text = await readFile(file, "utf8");
@@ -158,8 +162,10 @@ describe("Billing for an operator", () => {
     for (let i = 0; i < 50; i += 1) outcomes.push(await billing.hold(OPERATOR, `job_${i}`));
     expect(outcomes.every((outcome) => outcome.ok)).toBe(true);
     for (const outcome of outcomes) if (outcome.ok) await outcome.hold.settle(18);
-    // The usage is still written to the ledger, uncapped by the plan.
-    expect(await ledger.used("usr_op", periodKey(OCT_15))).toBe(monthly + 50 * 18);
+    // The usage is still written to the ledger, uncapped, but apart from what paid runs are checked against.
+    expect(await ledger.used("usr_op", unlimitedPeriodKey(OCT_15))).toBe(50 * 18);
+    expect(await ledger.used("usr_op", periodKey(OCT_15))).toBe(monthly);
+    expect((await billing.accountSnapshot("usr_op", "free", true)).used).toBe(monthly + 50 * 18);
   });
 
   it("leaves pack credits untouched however much an operator run costs", async () => {
@@ -174,7 +180,7 @@ describe("Billing for an operator", () => {
 
   it("settles once: a repeated settle neither releases nor charges twice, and a failed run costs nothing", async () => {
     const { billing, ledger } = setup();
-    const period = periodKey(OCT_15);
+    const period = unlimitedPeriodKey(OCT_15);
     const first = await billing.hold(OPERATOR, "job_1");
     if (!first.ok) throw new Error("expected a hold");
     expect(await ledger.used("usr_op", period)).toBe(1);
@@ -192,8 +198,8 @@ describe("Billing for an operator", () => {
   it("reports a finite allowance and remaining figure, with the real usage and pack balance", async () => {
     const { billing, ledger } = setup(7);
     expect(await billing.accountSnapshot("usr_op", "free", true)).toEqual({
-      remaining: OPERATOR_ALLOWANCE_CREDITS + 7,
-      allowance: OPERATOR_ALLOWANCE_CREDITS,
+      remaining: UNLIMITED_ALLOWANCE_CREDITS + 7,
+      allowance: UNLIMITED_ALLOWANCE_CREDITS,
       used: 0,
       bonus: 7,
       resetsAt: nextPeriodStart(OCT_15),
@@ -201,11 +207,11 @@ describe("Billing for an operator", () => {
     const monthly = await spendMonthly(ledger, "usr_op");
     const snapshot = await billing.accountSnapshot("usr_op", "free", true);
     expect(snapshot.used).toBe(monthly);
-    expect(snapshot.remaining).toBe(OPERATOR_ALLOWANCE_CREDITS - monthly + 7);
+    expect(snapshot.remaining).toBe(UNLIMITED_ALLOWANCE_CREDITS - monthly + 7);
     expect(await billing.remaining(OPERATOR)).toBe(snapshot.remaining);
     expect(Number.isSafeInteger(snapshot.remaining) && Number.isSafeInteger(snapshot.allowance)).toBe(true);
     // Usage beyond the reported allowance still never goes negative and still never refuses a run.
-    await ledger.reserve({ userId: "usr_op", jobId: "huge", runKey: "huge", period: periodKey(OCT_15), credits: 2 * OPERATOR_ALLOWANCE_CREDITS, allowance: Number.MAX_SAFE_INTEGER, now: OCT_15 });
+    await ledger.reserve({ userId: "usr_op", jobId: "huge", runKey: "huge", period: periodKey(OCT_15), credits: 2 * UNLIMITED_ALLOWANCE_CREDITS, allowance: Number.MAX_SAFE_INTEGER, now: OCT_15 });
     expect((await billing.accountSnapshot("usr_op", "free", true)).remaining).toBe(7);
     expect((await billing.hold(OPERATOR, "job_after")).ok).toBe(true);
   });
@@ -255,7 +261,7 @@ describe("longest video for an operator", () => {
   }
 
   function callerFor(user: UserRecord): Caller {
-    return { kind: "account", userId: user.id, plan: user.plan, operator: user.isOperator };
+    return { kind: "account", userId: user.id, plan: user.plan, operator: user.isOperator, unlimited: hasUnlimitedCredits(user) };
   }
 
   it("gives a free operator the server cap, and a free member the plan's cap", async () => {
@@ -296,7 +302,7 @@ describe("longest video for an operator", () => {
     const { service, runner, stores } = build(worker);
     await stores.users.create(newUser("usr_op"));
     // The job starts while the account is an ordinary free account, and the flag is set afterwards.
-    const outcome = await service.request({ canonicalUrl: URL_A, platform: "public", language: "auto", caller: { kind: "account", userId: "usr_op", plan: "free", operator: false } });
+    const outcome = await service.request({ canonicalUrl: URL_A, platform: "public", language: "auto", caller: { kind: "account", userId: "usr_op", plan: "free", operator: false, unlimited: false } });
     if (outcome.kind !== "job") throw new Error("expected a job");
     await settleRuns(runner);
     await setOperator(stores, "usr_op");
@@ -323,14 +329,17 @@ describe("REST API key gate", () => {
     emailVerifiedAt: null,
     createdAt: OCT_15,
     isOperator: false,
+    promoUnlimited: false,
   };
 
-  it("allows Team accounts and operator accounts, and nobody else", () => {
+  it("allows Team accounts and operator accounts, and nobody else, a promo code included", () => {
     expect(mayUseApiKeys(base)).toBe(false);
     expect(mayUseApiKeys({ ...base, plan: "creator" })).toBe(false);
     expect(mayUseApiKeys({ ...base, plan: "pro" })).toBe(false);
     expect(mayUseApiKeys({ ...base, plan: "team" })).toBe(true);
     expect(mayUseApiKeys({ ...base, isOperator: true })).toBe(true);
     expect(mayUseApiKeys({ ...base, plan: "pro", isOperator: true })).toBe(true);
+    expect(mayUseApiKeys({ ...base, promoUnlimited: true })).toBe(false);
+    expect(mayUseApiKeys({ ...base, plan: "pro", promoUnlimited: true })).toBe(false);
   });
 });

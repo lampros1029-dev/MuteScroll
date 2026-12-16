@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import type { GoogleAuthClient } from "../../src/accounts/google-oauth.js";
-import { OPERATOR_ALLOWANCE_CREDITS } from "../../src/billing/billing.js";
-import { periodKey } from "../../src/billing/period.js";
+import { UNLIMITED_ALLOWANCE_CREDITS } from "../../src/billing/billing.js";
+import { periodKey, unlimitedPeriodKey } from "../../src/billing/period.js";
 import { planDefinition } from "../../src/billing/plans.js";
 import { FakeWorker } from "../helpers/fake-worker.js";
 import { sampleUrl } from "../helpers/fixtures.js";
@@ -80,8 +80,10 @@ describe.each(STORE_MODES)("operator account on $name stores", (mode) => {
     expect(Object.keys(me.body).sort()).toEqual(Object.keys(before.body).sort());
     expect(Object.keys(me.body.credits).sort()).toEqual(Object.keys(before.body.credits).sort());
     expect(me.text).not.toMatch(/operator/i);
+    expect(before.body.unlimited).toBe(false);
+    expect(me.body.unlimited).toBe(true);
     expect(me.body).toMatchObject({ plan: "free", billing_interval: null, seats: before.body.seats });
-    expect(me.body.credits).toMatchObject({ allowance: OPERATOR_ALLOWANCE_CREDITS, used: 0, bonus: 0, remaining: OPERATOR_ALLOWANCE_CREDITS });
+    expect(me.body.credits).toMatchObject({ allowance: UNLIMITED_ALLOWANCE_CREDITS, used: 0, bonus: 0, remaining: UNLIMITED_ALLOWANCE_CREDITS });
     expect(me.body.credits.resets_at).toBe(before.body.credits.resets_at);
   });
 
@@ -102,7 +104,8 @@ describe.each(STORE_MODES)("operator account on $name stores", (mode) => {
       const made = await api(server, "/v1/transcriptions", { method: "POST", headers: sessionHeaders(account), json: { url: sampleUrl(id) } });
       expect(made.status).toBe(200);
     }
-    expect(await server.ctx.stores.ledger.used(user.id, period)).toBeGreaterThan(monthly);
+    expect(await server.ctx.stores.ledger.used(user.id, unlimitedPeriodKey(server.ctx.now()))).toBeGreaterThan(0);
+    expect(await server.ctx.stores.ledger.used(user.id, period)).toBe(monthly);
 
     // Switching the flag off again puts the account back on its plan's limits.
     await setOperator(server.ctx.stores, user.id, false);

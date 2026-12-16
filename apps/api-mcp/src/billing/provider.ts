@@ -1,6 +1,9 @@
 import type { PlanId } from "./plans.js";
 
-/** Plans a customer can buy. `founding` is the $79/yr Pro pass (PRD 20.3), not a separate entitlement. */
+/**
+ * Plans a customer can buy. `founding` is the $79/yr Pro pass (PRD 20.3), not a separate entitlement.
+ * With a founding discount configured it opens Pro yearly with that discount on it.
+ */
 export const CATALOG_PLANS = ["creator", "pro", "team", "founding"] as const;
 export type CatalogPlan = (typeof CATALOG_PLANS)[number];
 
@@ -106,6 +109,11 @@ export interface PortalSession {
 export interface BillingProvider {
   readonly kind: "fake" | "paddle";
   createCheckout(input: CheckoutInput): Promise<CheckoutSession>;
+  /**
+   * Puts the founding discount on an open checkout this server started for this user. The checkout must
+   * hold Pro yearly and nothing else. Throws `DiscountRefusedError` when it cannot be used.
+   */
+  applyFoundingDiscount(input: { readonly userId: string; readonly transactionId: string }): Promise<void>;
   /** Opens a pack or extra-seat checkout. Does not change the subscription plan by itself. */
   createAddonCheckout(input: AddonCheckoutInput): Promise<CheckoutSession>;
   /** Opens the Paddle customer portal. The fake provider never returns a URL. */
@@ -129,6 +137,20 @@ export class BillingNotConfiguredError extends Error {
   constructor() {
     super("No Paddle price is configured for that plan");
     this.name = "BillingNotConfiguredError";
+  }
+}
+
+/**
+ * Why a discount was not put on a checkout. `not_applicable` also covers a checkout that is unknown or
+ * someone else's, so the answer does not say which. `payment_started` is this account's own checkout once
+ * its payment is running or done: a new checkout in its place could charge the person twice.
+ */
+export type DiscountRefusal = "used_up" | "expired" | "not_found" | "not_applicable" | "payment_started";
+
+export class DiscountRefusedError extends Error {
+  constructor(readonly reason: DiscountRefusal) {
+    super("The discount cannot be used");
+    this.name = "DiscountRefusedError";
   }
 }
 

@@ -68,10 +68,11 @@ export function escapeVtt(text: string): string {
 }
 
 /** Host ids stay in the JSON object. A person reading Markdown sees a general source label. */
-function sourceLabel(platform: string): string {
-  if (platform === "upload") return "uploaded file";
+function sourceLabel({ platform, content_type: kind }: Transcription["metadata"]): string {
+  const audio = kind === "audio";
+  if (platform === "upload") return audio ? "uploaded audio file" : kind === "video" ? "uploaded video file" : "uploaded file";
   if (platform === "unknown") return "unknown source";
-  return "public video";
+  return audio ? "public audio" : "public video";
 }
 
 /** Title heading, a metadata line, then one timestamped paragraph per segment. */
@@ -79,7 +80,7 @@ function markdownOf(transcription: Transcription): string {
   const title = escapeMarkdown(collapseWhitespace(transcription.metadata.title ?? "") || "Transcript");
   const duration = transcription.metadata.duration_seconds ?? lastEnd(transcription.segments);
   const facts = [
-    sourceLabel(transcription.metadata.platform),
+    sourceLabel(transcription.metadata),
     transcription.metadata.author ? `by ${transcription.metadata.author}` : null,
     transcription.language ? `language ${transcription.language}` : null,
     `method ${transcription.method}`,

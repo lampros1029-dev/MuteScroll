@@ -50,7 +50,7 @@ describe("upload fallback text", () => {
     const result = toCallToolResult(output);
     expect(result.content[0]).toEqual({
       type: "text",
-      text: "Reason: an internal fault on MuteScroll's side, not a problem with the link. Please try again in a few minutes. You weren't charged for this.",
+      text: "Reason: an internal fault on MuteScroll's side, not a problem with the link or the file. Please try again in a few minutes. You weren't charged for this.",
     });
   });
 });

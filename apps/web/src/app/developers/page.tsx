@@ -18,7 +18,8 @@ export default function DevelopersPage() {
         <p className="section-lede">
           Pick one client. Any plan connects with OAuth. REST API keys are a Team feature. Continue with ChatGPT opens{" "}
           <Link href="/connect">/connect</Link> and is MuteScroll&apos;s own OAuth connector, not an OpenAI identity provider.
-          MuteScroll returns timestamped text, confidence flags, and exports. It does not return video frames.
+          MuteScroll takes a public video link. An audio or video file goes in through a one-time upload link. It returns
+          timestamped text, confidence flags, and exports. It does not return video frames.
           Summaries, translations, and claim checks stay in the assistant.
         </p>
       </header>

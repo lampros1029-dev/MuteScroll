@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { rateKeyFor } from "../caller.js";
 import { transcribeLimiterFor, type AppContext } from "../context.js";
 import { acceptUpload, fileNameFromHeader, type UploadRejection } from "../upload/accept.js";
+import { ACCEPTED_FORMATS } from "../upload/media-types.js";
 import { headerString } from "../http/headers.js";
 import { sendJson } from "../http/respond.js";
 import { ApiError } from "./errors.js";
@@ -11,7 +12,7 @@ import { restJobClient } from "./job-client.js";
 import { callerOf, identify, requireCsrf } from "./identity.js";
 
 /**
- * POST /v1/uploads: a raw video or audio body with `X-Filename`. Same validation as the upload page
+ * POST /v1/uploads: a raw audio or video body with `X-Filename`. Same validation as the upload page
  * (extension, MIME, magic bytes, size cap). Each upload is a new job, never shared between users.
  */
 export async function createUpload(req: IncomingMessage, res: ServerResponse, ctx: AppContext): Promise<void> {
@@ -21,7 +22,8 @@ export async function createUpload(req: IncomingMessage, res: ServerResponse, ct
 
   const contentType = headerString(req.headers["content-type"]);
   const media = contentType?.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (!media.startsWith("video/") && !media.startsWith("audio/")) {
+  // Ogg audio is often declared as application/ogg, the one media type outside audio/* and video/*.
+  if (!media.startsWith("video/") && !media.startsWith("audio/") && media !== "application/ogg") {
     throw new ApiError(415, "unsupported_media_type", "Send the file with a video/* or audio/* Content-Type.");
   }
   const fileName = fileNameFromHeader(req.headers["x-filename"]);
@@ -50,7 +52,7 @@ export async function createUpload(req: IncomingMessage, res: ServerResponse, ct
 function rejectionError(reason: UploadRejection, maxBytes: number): ApiError {
   switch (reason) {
     case "unsupported_type":
-      return new ApiError(415, "unsupported_file_type", "This file type isn't supported. Accepted: MP4, MOV, WebM, M4A, MP3, WAV.");
+      return new ApiError(415, "unsupported_file_type", `This file type isn't supported. Send an audio or video file. ${ACCEPTED_FORMATS}`);
     case "too_large":
       return new ApiError(413, "too_large", `This file is larger than the ${Math.round(maxBytes / (1024 * 1024))} MB upload limit.`);
     case "interrupted":

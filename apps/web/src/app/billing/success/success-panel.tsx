@@ -52,8 +52,14 @@ export function SuccessPanel() {
         {planLabel(me.plan)}
       </h2>
       <p className="usage-meta">This is the plan already stored for {me.email}.</p>
-      <CreditsMeter allowance={me.credits.allowance} used={me.credits.used} bonus={me.credits.bonus} resetsAt={me.credits.resets_at} />
-      <p className="usage-meta">{me.credits.remaining} credits remaining.</p>
+      {me.unlimited ? (
+        <p className="usage-meta">Free unlimited use is on for this account.</p>
+      ) : (
+        <>
+          <CreditsMeter allowance={me.credits.allowance} used={me.credits.used} bonus={me.credits.bonus} resetsAt={me.credits.resets_at} />
+          <p className="usage-meta">{me.credits.remaining} credits remaining.</p>
+        </>
+      )}
       <p>
         <Link href="/account">Go to your account</Link>
       </p>

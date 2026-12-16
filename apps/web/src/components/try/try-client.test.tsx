@@ -102,6 +102,16 @@ describe("TryClient", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("offers audio formats in the picker and says so", () => {
+    const { container } = render(<TryClient />);
+    expect(screen.getByRole("heading", { level: 2, name: "Or upload an audio or video file" })).toBeTruthy();
+    const accept = container.querySelector('input[type="file"]')?.getAttribute("accept") ?? "";
+    for (const extension of [".ogg", ".opus", ".flac", ".aac", ".amr", ".m4a", ".mp3", ".wav", ".mp4"]) {
+      expect(accept.split(",")).toContain(extension);
+    }
+    expect(screen.getAllByText(/Audio: MP3, M4A, WAV, OGG, OPUS, FLAC, AAC, AMR\. Video: MP4, MOV, WebM\./).length).toBeGreaterThan(0);
+  });
+
   it("rejects unsupported file types locally", () => {
     const { container } = render(<TryClient />);
     const input = container.querySelector('input[type="file"]') as HTMLInputElement;

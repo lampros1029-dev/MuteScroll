@@ -1,3 +1,4 @@
+import { effectivePlan, hasUnlimitedCredits } from "../accounts/entitlement.js";
 import type { UserRecord, UserStore } from "../accounts/types.js";
 import { includedSeats, type PlanId } from "../billing/plans.js";
 import type { Caller } from "../caller.js";
@@ -12,7 +13,7 @@ export interface TeamStores {
 export interface TeamAccess {
   /** Whose monthly allowance and pack credits pay: the team owner for an active member, otherwise the person. */
   readonly billingUserId: string;
-  /** The plan whose limits apply: `team` for an active member, otherwise the person's own plan. */
+  /** The plan whose limits apply: `team` for an active member, otherwise the person's own (see `effectivePlan`). */
   readonly plan: PlanId;
   /** The team whose shared library this person reads and writes. Null outside a team. */
   readonly teamOwnerId: string | null;
@@ -60,9 +61,9 @@ export async function membershipFor(stores: TeamStores, userId: string): Promise
 export async function resolveTeamAccess(stores: TeamStores, user: UserRecord): Promise<TeamAccess> {
   if (user.plan === "team") return { billingUserId: user.id, plan: "team", teamOwnerId: user.id };
   const membership = await membershipFor(stores, user.id);
-  if (membership === undefined || !membership.active) return { billingUserId: user.id, plan: user.plan, teamOwnerId: null };
-  // The operator account is never charged to anyone else.
-  return { billingUserId: user.isOperator ? user.id : membership.owner.id, plan: "team", teamOwnerId: membership.owner.id };
+  if (membership === undefined || !membership.active) return { billingUserId: user.id, plan: effectivePlan(user), teamOwnerId: null };
+  // Unlimited use is the person's own: it is never charged to anyone else.
+  return { billingUserId: hasUnlimitedCredits(user) ? user.id : membership.owner.id, plan: "team", teamOwnerId: membership.owner.id };
 }
 
 export function accountCaller(user: UserRecord, access: TeamAccess): Caller {
@@ -71,6 +72,7 @@ export function accountCaller(user: UserRecord, access: TeamAccess): Caller {
     userId: user.id,
     plan: access.plan,
     operator: user.isOperator,
+    unlimited: hasUnlimitedCredits(user),
     billingUserId: access.billingUserId,
     teamOwnerId: access.teamOwnerId,
   };

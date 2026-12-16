@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { periodKey } from "../../src/billing/period.js";
+import { periodKey, unlimitedPeriodKey } from "../../src/billing/period.js";
 import { runMaintenance } from "../../src/context.js";
 import type { OutboundMail } from "../../src/mail/gmail.js";
 import { MediaWorkerError } from "../../src/worker/errors.js";
@@ -78,7 +78,10 @@ async function userId(server: RunningServer, session: AccountSession): Promise<s
 }
 
 async function usedBy(server: RunningServer, session: AccountSession): Promise<number> {
-  return server.ctx.stores.ledger.used(await userId(server, session), periodKey(server.ctx.now()));
+  const { ledger } = server.ctx.stores;
+  const id = await userId(server, session);
+  const now = server.ctx.now();
+  return (await ledger.used(id, periodKey(now))) + (await ledger.used(id, unlimitedPeriodKey(now)));
 }
 
 async function outcomes(server: RunningServer): Promise<Array<{ outcome: string; count: number }>> {

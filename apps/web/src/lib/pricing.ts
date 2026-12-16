@@ -38,13 +38,13 @@ export const PLANS: readonly Plan[] = [
   {
     id: "free",
     name: "Free",
-    summary: "Try it on your own links.",
+    summary: "Try it on your own links and recordings.",
     monthlyUsd: 0,
     annualUsd: null,
     recommended: false,
     features: {
       credits: "20 per month",
-      maxLength: "10 min per video",
+      maxLength: "10 min",
       surfaces: "ChatGPT, Claude, web",
       frameChecks: "3 per month",
       speakerLabels: "Not included",
@@ -57,13 +57,13 @@ export const PLANS: readonly Plan[] = [
   {
     id: "creator",
     name: "Creator",
-    summary: "For creators who study a few videos a day.",
+    summary: "For creators who work through a few videos or recordings a day.",
     monthlyUsd: 7.99,
     annualUsd: 59,
     recommended: false,
     features: {
       credits: "400 per month",
-      maxLength: "60 min per video",
+      maxLength: "60 min",
       surfaces: "All",
       frameChecks: "100 per month",
       speakerLabels: "Not included",
@@ -82,7 +82,7 @@ export const PLANS: readonly Plan[] = [
     recommended: true,
     features: {
       credits: "1,500 per month",
-      maxLength: "3 h per video",
+      maxLength: "3 h",
       surfaces: "All",
       frameChecks: "1,000 per month",
       speakerLabels: "Included",
@@ -101,7 +101,7 @@ export const PLANS: readonly Plan[] = [
     recommended: false,
     features: {
       credits: "6,000 pooled per month",
-      maxLength: "3 h per video",
+      maxLength: "3 h",
       surfaces: "All, plus REST API keys",
       frameChecks: "5,000 per month",
       speakerLabels: "Included",
@@ -117,6 +117,8 @@ export const FOUNDING_PASS = {
   priceUsd: 79,
   seatLimit: 100,
   termMonths: 12,
+  /** Public code for the same price on a Pro yearly checkout. */
+  promoCode: "MUTESCROLL100",
 } as const;
 
 /** One-time packs. A purchase adds credits and does not change the subscription plan. */

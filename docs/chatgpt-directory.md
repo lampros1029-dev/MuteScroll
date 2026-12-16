@@ -18,6 +18,8 @@ A limit message may include https://mutescroll.xyz/plans. That link is informati
 
 The listing fields, example prompts, and the cases below must not name a video host.
 
+**Audio files (16 December 2026).** The upload page also takes audio files and voice recordings. Audio: MP3, M4A, WAV, OGG, OPUS, FLAC, AAC, AMR. Video: MP4, MOV, WebM. The tool names, titles, descriptions, schemas, annotations, and security schemes are unchanged, and so are the listing copy, the prompts, and the cases below. Nothing here needs a new submission.
+
 ## Listing fields in the package
 
 | Field | Value |

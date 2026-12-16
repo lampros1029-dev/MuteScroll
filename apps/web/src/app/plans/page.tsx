@@ -1,9 +1,11 @@
 import type { Metadata } from "next";
 
+import { ACCEPTED_LABEL } from "../../lib/upload";
+
 export const metadata: Metadata = {
   title: "Limits",
   description:
-    "Anonymous MuteScroll use includes 5 credits per rolling 7 days. One credit covers up to 10 minutes of audio. Paid plans are described on the website.",
+    "Anonymous MuteScroll use includes 5 credits per rolling 7 days. One credit covers up to 10 minutes of audio, from a public video link or from an audio or video file you upload. Paid plans are described on the website.",
   alternates: { canonical: "/plans" },
 };
 
@@ -16,6 +18,12 @@ export default function PlansPage() {
           Anonymous use includes 5 credits per rolling 7 days. One credit covers up to 10 minutes of audio.
         </p>
       </header>
+
+      <section aria-labelledby="files">
+        <h2 id="files">What a credit works on</h2>
+        <p>A public video link, or an audio or video file you upload. Both use credits by length, at the same rate.</p>
+        <p>{ACCEPTED_LABEL}</p>
+      </section>
 
       <section aria-labelledby="paid-plans">
         <h2 id="paid-plans">Paid plans</h2>

@@ -27,16 +27,25 @@ export function speakerLabel(speaker: string | null, numbers: ReadonlyMap<string
 }
 
 /** Label for a person reading a transcript. Host ids stay internal and are not shown. */
-export function platformLabel(platform: string): string {
+export function platformLabel(platform: string, contentType: string | null = null): string {
   if (platform === "upload") return "Uploaded file";
   if (platform === "unknown") return "Unknown source";
+  if (contentType === "audio") return "Public link";
   return "Public video";
 }
 
 export function contentTypeLabel(contentType: string | null): string | null {
   if (contentType === null || contentType === "") return null;
+  if (contentType === "audio") return "Audio";
   if (contentType === "file") return "File";
   return "Video";
+}
+
+/** Heading for a transcript the source gave no title for. An upload can be audio, so it is not called a video. */
+export function untitledLabel(metadata: { readonly platform: string; readonly content_type: string | null }): string {
+  if (metadata.content_type === "audio") return "Untitled audio";
+  if (metadata.platform === "upload" && metadata.content_type !== "video") return "Untitled file";
+  return "Untitled video";
 }
 
 export function methodLabel(method: string): string {

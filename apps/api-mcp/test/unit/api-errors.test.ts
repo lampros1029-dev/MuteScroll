@@ -69,6 +69,12 @@ describe("failureError", () => {
     expect(content.status).toBe(422);
   });
 
+  it("reports a job that waits for a file with the existing invalid_url code, its own message and the upload link", () => {
+    const error = failureError("upload_required", { plansUrl: PLANS, payer: "account", uploadUrl: UPLOAD });
+    expect(error).toMatchObject({ code: "invalid_url", status: 400, uploadUrl: UPLOAD });
+    expect(error.message).toBe(copyFor("upload_required", { plansUrl: PLANS }).message);
+  });
+
   it("uses the shared PRD 13 copy and the plans link for quota errors", () => {
     const error = failureError("quota_exceeded", { plansUrl: PLANS, payer: "account", resetsAt: new Date("2026-11-01T00:00:00Z") });
     expect(error.status).toBe(402);

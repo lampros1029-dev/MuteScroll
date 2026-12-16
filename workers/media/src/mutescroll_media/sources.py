@@ -20,6 +20,7 @@ import httpx
 import yt_dlp
 from yt_dlp.utils import DownloadError
 
+from .audio import MediaKind
 from .captions import parse_json3, pick_track
 from .models import Segment, VideoMetadata
 from .ssrf import Resolver, assert_url_safe, system_resolver
@@ -83,10 +84,10 @@ def _needs_js_runtime(url: str) -> bool:
 
 _USER_MESSAGES = {
     "blocked_bot_check": "The platform blocked automated access from this server.",
-    "private_or_login_required": "This video needs an account or special access.",
-    "unavailable": "This video is unavailable or was removed.",
-    "drm_protected": "This video is DRM-protected.",
-    "retrieval_failed": "Could not retrieve this video.",
+    "private_or_login_required": "This link needs an account or special access.",
+    "unavailable": "This link is unavailable or was removed.",
+    "drm_protected": "This media is DRM-protected.",
+    "retrieval_failed": "Could not retrieve video or audio from this link.",
 }
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -170,6 +171,22 @@ def classify_error(message: str) -> RetrievalError:
     return build("unknown", "retrieval_failed", True)
 
 
+def content_type_of(info: dict[str, Any]) -> MediaKind | None:
+    """What the link is, from yt-dlp's formats. The download cannot tell: for a video it is audio only.
+
+    yt-dlp marks a format without pictures `vcodec: "none"` and leaves `vcodec` out when it does not know.
+    "audio" needs every format marked. None means no format says either way; then the one that is
+    downloaded is the whole media, so the pipeline looks at that file.
+    """
+    formats = info.get("formats") or [info]
+    if any((f.get("vcodec") or "none") != "none" for f in formats):
+        return "video"
+    marked = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") != "none"]  # not storyboards
+    if not marked:
+        return None
+    return "audio" if all(f.get("vcodec") == "none" for f in formats) else "video"
+
+
 class _SilentLogger:
     """yt-dlp writes progress to the console even in quiet mode; failures arrive as exceptions."""
 
@@ -235,13 +252,13 @@ class YtDlpSource:
         except Exception as exc:  # yt-dlp raises many types for extractor bugs
             raise RetrievalError(
                 "retrieval_failed",
-                f"Could not read video info ({exc.__class__.__name__}).",
+                f"Could not read media info ({exc.__class__.__name__}).",
                 reason="extractor_error",
                 transient=True,
             ) from exc
         if not isinstance(info, dict):
             raise RetrievalError(
-                "retrieval_failed", "Could not read video info.", reason="extractor_error", transient=True
+                "retrieval_failed", "Could not read media info.", reason="extractor_error", transient=True
             )
         if info.get("is_live"):
             raise RetrievalError("live_stream", "Live streams are not supported.")
@@ -250,7 +267,7 @@ class YtDlpSource:
             title=info.get("title"),
             author=info.get("uploader") or info.get("channel"),
             duration_seconds=float(info["duration"]) if info.get("duration") else None,
-            content_type="video",
+            content_type=content_type_of(info),
         )
         return SourceInfo(
             metadata=metadata,

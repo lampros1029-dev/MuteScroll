@@ -258,7 +258,8 @@ describe.each(STORE_MODES)("REST accounts on $name stores", (mode) => {
     expect((await api(server, "/v1/auth/login", { method: "POST", json: { email: account.email, password: GOOD_PASSWORD } })).status).toBe(429);
   });
 
-  it("refuses an address after 15 failed log-ins in an hour, from any client address, even with the right password", async () => {
+  // Each attempt hashes a password, so 16 of them can pass the default 5 s on a busy machine.
+  it("refuses an address after 15 failed log-ins in an hour, from any client address, even with the right password", { timeout: 30_000 }, async () => {
     const server = await start({ AUTH_LOGINS_PER_IP_PER_MINUTE: "1000" });
     const account = await signUp(server);
     const other = await signUp(server);

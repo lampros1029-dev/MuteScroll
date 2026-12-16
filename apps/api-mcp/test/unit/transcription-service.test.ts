@@ -57,7 +57,7 @@ async function accountCaller(fixture: Fixture): Promise<AccountCaller> {
     plan: "free",
     createdAt: OCT_15_2026,
   });
-  return { kind: "account", userId: user.id, plan: user.plan, operator: user.isOperator };
+  return { kind: "account", userId: user.id, plan: user.plan, operator: user.isOperator, unlimited: false };
 }
 
 /** Waits until the runner has finished every run, including the credit settlement. */
@@ -296,22 +296,46 @@ describe("TranscriptionService upload continuation", () => {
     expect(await fixture.billing.remaining(caller)).toBe(18);
   });
 
-  it("revokes older upload links when a new one is issued for the same job", async () => {
+  it("keeps one open upload link per job, and gives another while that one is in use or after it was used", async () => {
     const worker = new FakeWorker();
     const fixture = build(worker);
     const first = fixture.service.issueUploadToken("job_1");
     const second = fixture.service.issueUploadToken("job_1");
-    expect(fixture.uploads.acquire(first).ok).toBe(false);
-    expect(fixture.uploads.acquire(second).ok).toBe(true);
+    expect(second).toBe(first);
+    expect(fixture.uploads.acquire(first).ok).toBe(true);
+    const during = fixture.service.issueUploadToken("job_1");
+    expect(during).not.toBe(first);
+    fixture.uploads.complete(first);
+    fixture.uploads.complete(during);
+    const third = fixture.service.issueUploadToken("job_1");
+    expect(third).not.toBe(first);
+    expect(fixture.uploads.acquire(first)).toEqual({ ok: false, reason: "used" });
+    expect(fixture.uploads.acquire(third).ok).toBe(true);
+  });
+
+  it("stores a job that waits for a file without running it or holding credits, then runs the upload", async () => {
+    const worker = new FakeWorker();
+    const fixture = build(worker);
+    const caller = await accountCaller(fixture);
+    const before = await fixture.billing.remaining(caller);
+    const job = await fixture.service.createAwaitingUpload(caller, "el");
+    expect(job).toMatchObject({ status: "failed", failure: "upload_required", platform: "upload", language: "el", ownerUserId: caller.kind === "account" ? caller.userId : null });
+    expect(worker.requests).toHaveLength(0);
+    expect(await fixture.billing.remaining(caller)).toBe(before);
+
+    expect(await fixture.service.continueFailedJob(job.id, { path: "/tmp/a.ogg", cleanup: async () => undefined }, "1.1.1.1")).toBe("accepted");
+    await settleRuns(fixture);
+    expect(worker.requests).toMatchObject([{ target: { kind: "file", path: "/tmp/a.ogg" }, language: "el" }]);
+    expect(await fixture.billing.remaining(caller)).toBe(before - 1);
   });
 });
 
 describe("dedupeKeyFor", () => {
   it("scopes account keys per user and keeps anonymous requests in one shared scope", () => {
     expect(dedupeKeyFor(ANON("1.2.3.4"), URL_A, "auto")).toBe(dedupeKeyFor(ANON("9.9.9.9"), URL_A, "auto"));
-    expect(dedupeKeyFor({ kind: "account", userId: "usr_1", plan: "free", operator: false }, URL_A, "auto")).not.toBe(
-      dedupeKeyFor({ kind: "account", userId: "usr_2", plan: "free", operator: false }, URL_A, "auto"),
+    expect(dedupeKeyFor({ kind: "account", userId: "usr_1", plan: "free", operator: false, unlimited: false }, URL_A, "auto")).not.toBe(
+      dedupeKeyFor({ kind: "account", userId: "usr_2", plan: "free", operator: false, unlimited: false }, URL_A, "auto"),
     );
-    expect(dedupeKeyFor({ kind: "account", userId: "usr_1", plan: "free", operator: false }, URL_A, "auto")).not.toBe(dedupeKeyFor(ANON("x"), URL_A, "auto"));
+    expect(dedupeKeyFor({ kind: "account", userId: "usr_1", plan: "free", operator: false, unlimited: false }, URL_A, "auto")).not.toBe(dedupeKeyFor(ANON("x"), URL_A, "auto"));
   });
 });

@@ -48,7 +48,7 @@ class VideoMetadata:
     title: str | None = None
     author: str | None = None
     duration_seconds: float | None = None
-    content_type: str | None = None
+    content_type: str | None = None  # "video" or "audio"
 
 
 @dataclass(frozen=True)

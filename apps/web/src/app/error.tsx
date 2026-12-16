@@ -14,7 +14,7 @@ export default function ErrorPage({ error, reset }: { readonly error: Error & { 
       <p className="kicker">Something broke</p>
       <h1 className="display-small">This page didn&apos;t load</h1>
       <p className="section-lede">
-        Try again. If you were transcribing a video, a failed job never uses credits.
+        Try again. If you were transcribing a video or an audio file, a failed job never uses credits.
       </p>
       <div className="actions">
         <button type="button" className="btn btn-primary" onClick={() => reset()}>

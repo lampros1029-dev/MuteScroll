@@ -3,13 +3,14 @@ import { randomBytes } from "node:crypto";
 /**
  * One-time upload links (PRD 14). Lifecycle:
  *   open --acquire--> leased --complete--> used
- *                       |--release--> open   (client error: wrong type, too big; the link can be retried)
- * A token is bound to one failed job and is revoked when that job is re-queued.
+ *                       |--release--> open   (wrong type, too big, or a fault on our side; the link can be retried)
+ * A token is bound to one failed job and is revoked when that job is re-queued. Until then the job keeps
+ * the same open link, so asking for its status does not close the page the person is about to upload from.
  */
 
 interface TokenEntry {
   readonly jobId: string;
-  readonly expiresAt: number;
+  expiresAt: number;
   state: "open" | "leased" | "used";
 }
 
@@ -35,6 +36,20 @@ export class UploadTokenStore {
     const token = this.newToken();
     this.tokens.set(token, { jobId, expiresAt: this.options.now() + this.options.ttlMs, state: "open" });
     return token;
+  }
+
+  /**
+   * The job's open link, with a fresh lifetime. Undefined when it has none. A leased link is not handed
+   * out: its upload may have stalled, and only one upload can continue the job, so a second link is safe.
+   */
+  renew(jobId: string): string | undefined {
+    const now = this.options.now();
+    for (const [token, entry] of this.tokens) {
+      if (entry.jobId !== jobId || entry.state !== "open" || entry.expiresAt <= now) continue;
+      entry.expiresAt = now + this.options.ttlMs;
+      return token;
+    }
+    return undefined;
   }
 
   acquire(token: string): AcquireResult {

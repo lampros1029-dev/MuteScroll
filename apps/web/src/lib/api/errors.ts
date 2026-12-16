@@ -1,4 +1,5 @@
 import { PLANS_PATH } from "../site";
+import { ACCEPTED_LABEL } from "../upload";
 
 import type { Failure } from "./types";
 
@@ -119,13 +120,13 @@ function copyFor(code: KnownErrorCode, limitSeconds?: number): Copy {
       return {
         title: "That link isn't valid",
         fallbackMessage: "That doesn't look like a valid video link.",
-        nextStep: "Paste the full link, starting with https://.",
+        nextStep: "Paste the full link, starting with https://. For an audio or video file, use the upload box.",
       };
     case "unsupported_url":
       return {
         title: "This link isn't supported",
         fallbackMessage: "This isn't a supported video link.",
-        nextStep: "Paste a public video link, or upload the file.",
+        nextStep: "Paste a public video link, or upload the file: audio or video.",
       };
     case "unsafe_url":
       return {
@@ -164,7 +165,7 @@ function copyFor(code: KnownErrorCode, limitSeconds?: number): Copy {
         title: "We couldn't fetch a video from this link",
         fallbackMessage:
           "The site returned no video or audio we could read. The link may not open a single video, the site may not be one MuteScroll can read, or the fetch failed. No credits were used.",
-        nextStep: "Check that the link opens the video itself and try again, or upload the file instead.",
+        nextStep: "Check that the link opens the video itself and try again, or upload the audio or video file instead.",
       };
     case "drm_protected":
       return {
@@ -180,16 +181,16 @@ function copyFor(code: KnownErrorCode, limitSeconds?: number): Copy {
       };
     case "too_long":
       return {
-        title: "This video is longer than your limit",
-        fallbackMessage: `This video is longer than the ${limitPhrase(limitSeconds)} for one transcription. No credits were used.`,
+        title: "This recording is longer than your limit",
+        fallbackMessage: `This video or audio file is longer than the ${limitPhrase(limitSeconds)} for one transcription. No credits were used.`,
         nextStep: "Upload a shorter file, or check the limits for each plan.",
         link: PLANS_LINK,
       };
     case "no_speech":
       return {
         title: "No speech found",
-        fallbackMessage: "We read the video but found no meaningful speech in it (music or sound only). No credits were used.",
-        nextStep: "Try a clip with spoken words.",
+        fallbackMessage: "We read the recording but found no meaningful speech in it (music or sound only). No credits were used.",
+        nextStep: "Try a recording with spoken words.",
       };
     case "no_audio_track":
       return {
@@ -201,7 +202,7 @@ function copyFor(code: KnownErrorCode, limitSeconds?: number): Copy {
       return {
         title: "This media couldn't be processed",
         fallbackMessage: "This media could not be decoded. The file may be damaged or in an unsupported format. No credits were used.",
-        nextStep: "Export it again as MP4 or MP3, then upload it.",
+        nextStep: "Export it again as MP3 or MP4, then upload it.",
       };
     case "quota_exceeded":
       return {
@@ -220,12 +221,12 @@ function copyFor(code: KnownErrorCode, limitSeconds?: number): Copy {
       return {
         title: "Transcript not found",
         fallbackMessage: "No transcription was found for that job. It may have expired.",
-        nextStep: "Submit the video again to get a fresh transcript.",
+        nextStep: "Submit the link or the file again to get a fresh transcript.",
       };
     case "asr_error":
       return {
         title: "Speech recognition failed",
-        fallbackMessage: "We read the video, but the speech-recognition step failed. That is a temporary fault on our side, not a problem with your link.",
+        fallbackMessage: "We read the recording, but the speech-recognition step failed. That is a temporary fault on our side, not a problem with your link or file.",
         nextStep: "Failed jobs never use credits. Try again in a few minutes.",
       };
     case "internal":
@@ -257,7 +258,7 @@ function copyFor(code: KnownErrorCode, limitSeconds?: number): Copy {
       return {
         title: "This file type isn't supported",
         fallbackMessage: "This file type isn't supported.",
-        nextStep: "Export the video as MP4, MOV, WebM, M4A, MP3 or WAV.",
+        nextStep: `Export it in one of these formats, then upload it. ${ACCEPTED_LABEL}`,
       };
     case "upstream_error":
       return {
@@ -324,6 +325,26 @@ function formatLimit(limitSeconds: number): string | null {
   return rest === 0 ? hours : `${hours} ${rest}-minute`;
 }
 
+function isHttpUrl(value: string): boolean {
+  return /^https?:\/\//i.test(value);
+}
+
+/**
+ * A chat job that was given a file instead of a link. The API reports it as `invalid_url`, and only such
+ * a job carries an upload link with that code. The file has to go to that link: the upload box on this
+ * page would start a separate transcript and leave this one waiting.
+ */
+function waitingForFile(uploadUrl: string): FailureView {
+  return {
+    title: "This one is waiting for your file",
+    message: "It was started in a chat with a file, and a chat can't pass the file to MuteScroll. Nothing is wrong with the file, and no credits were used.",
+    nextStep: "Send the audio or video file on its upload page, then reload this page.",
+    offerUpload: false,
+    retryable: false,
+    link: { href: uploadUrl, label: "Open the upload page" },
+  };
+}
+
 /**
  * Turns an API failure into user-facing copy. Job failures use our own reason (see
  * OWN_REASON_CODES). For every other code the API's message wins when it is present: the contract
@@ -331,6 +352,7 @@ function formatLimit(limitSeconds: number): string | null {
  */
 export function describeFailure(failure: Failure): FailureView {
   const code: KnownErrorCode = isKnownErrorCode(failure.code) ? failure.code : codeFromStatus(failure.status);
+  if (code === "invalid_url" && failure.uploadUrl !== undefined && isHttpUrl(failure.uploadUrl)) return waitingForFile(failure.uploadUrl);
   const copy = copyFor(code, failure.limitSeconds);
   const serverMessage = OWN_REASON_CODES.has(code) ? "" : cleanMessage(failure.message);
   const offerUpload = UPLOAD_CODES.has(code) || (failure.uploadUrl !== undefined && failure.uploadUrl !== "");
