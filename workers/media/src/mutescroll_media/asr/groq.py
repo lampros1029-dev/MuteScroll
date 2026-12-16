@@ -1,7 +1,8 @@
 """Groq-hosted Whisper (default ASR tier, PRD section 10).
 
 Groq's verbose_json gives segment-level `avg_logprob` and `no_speech_prob` and word timestamps,
-but no per-word probability, so uncertain spans come from segment confidence for this provider.
+but no per-word probability. Segment confidence hides a single misheard name, so uncertain words
+come from a second Whisper model hearing the same audio (see agreement.py).
 """
 
 from __future__ import annotations
@@ -18,11 +19,13 @@ from .base import AsrError
 
 API_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 DEFAULT_MODEL = "whisper-large-v3-turbo"
+SECOND_MODEL = "whisper-large-v3"
+SECOND_TIMEOUT_SECONDS = 45.0
 MAX_FILE_BYTES = 24 * 1024 * 1024  # free tier allows 25 MB; keep headroom
 
 # Groq returns language names; map the ones we expect to ISO 639-1.
 _LANGUAGE_CODES = {
-    "english": "en", "greek": "el", "spanish": "es", "french": "fr", "german": "de",
+    "english": "en", "greek": "el", "modern greek (1453-)": "el", "spanish": "es", "french": "fr", "german": "de",
     "italian": "it", "portuguese": "pt", "dutch": "nl", "turkish": "tr", "russian": "ru",
     "arabic": "ar", "hindi": "hi", "japanese": "ja", "korean": "ko", "chinese": "zh",
     "polish": "pl", "ukrainian": "uk", "romanian": "ro", "swedish": "sv", "hebrew": "he",
@@ -93,6 +96,17 @@ class GroqProvider:
         raise AsrError(f"groq failed after {self._max_attempts} attempts ({last_error})", retryable=True)
 
 
+def second_listener(api_key: str) -> GroqProvider:
+    """The larger Whisper model, asked once and never waited for: it marks words, it does not transcribe."""
+    return GroqProvider(
+        api_key,
+        model=SECOND_MODEL,
+        client=httpx.Client(timeout=httpx.Timeout(SECOND_TIMEOUT_SECONDS, connect=10.0)),
+        max_attempts=1,
+        sleep=lambda _seconds: None,
+    )
+
+
 def _retry_after(response: httpx.Response, attempt: int) -> float:
     header = response.headers.get("retry-after")
     try:
@@ -133,7 +147,7 @@ def _parse_verbose_json(payload: dict[str, Any]) -> AsrOutput:
 
     duration = float(payload.get("duration") or (segments[-1].end if segments else 0.0))
     language = _language_code(payload.get("language"))
-    return AsrOutput(language=language, duration_seconds=duration, segments=tuple(segments))
+    return AsrOutput(language=language, duration_seconds=duration, segments=tuple(segments), words=tuple(words))
 
 
 def _language_code(value: Any) -> str | None:
@@ -142,4 +156,5 @@ def _language_code(value: Any) -> str | None:
     text = str(value).strip().lower()
     if len(text) <= 3:
         return text
-    return _LANGUAGE_CODES.get(text, text)
+    # An unknown name is not a code: sent back as the language of the next chunk, Groq would refuse it.
+    return _LANGUAGE_CODES.get(text)

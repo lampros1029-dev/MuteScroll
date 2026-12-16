@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from .asr import AsrError, GroqProvider
+from .asr import AsrError, GroqProvider, second_listener
 from .audio import MediaError, NoSpeechError
 from .cache import TranscriptCache
 from .config import load_dotenv
@@ -52,15 +52,23 @@ def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     api_key = os.environ.get("GROQ_API_KEY", "")
     asr = GroqProvider(api_key) if api_key else None
+    second_listen = second_listener(api_key) if api_key and os.environ.get("SECOND_LISTEN", "on") != "off" else None
 
     try:
         if Path(args.target).is_file():
-            result = transcribe_file(Path(args.target), asr=asr, language=args.language, max_seconds=args.max_seconds)
+            result = transcribe_file(
+                Path(args.target),
+                asr=asr,
+                second_listen=second_listen,
+                language=args.language,
+                max_seconds=args.max_seconds,
+            )
         else:
             result = transcribe_url(
                 args.target,
                 source=YtDlpSource(),
                 asr=asr,
+                second_listen=second_listen,
                 language=args.language,
                 max_seconds=args.max_seconds,
                 allow_auto_captions=not args.no_auto_captions,
