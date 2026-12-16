@@ -28,7 +28,7 @@ export const HERO_EXAMPLE: Transcription = {
     { start: 17.9, end: 25.4, speaker: null, text: "The Lumix S5 does this in one tap. The older model needs two." },
     { start: 25.4, end: 31, speaker: null, text: "Save the preset, and you're done." },
   ],
-  uncertain_spans: [],
+  uncertain_spans: [{ start: 18.2, end: 19.4, text: "Lumix S5", reason: "low_confidence" }],
   on_screen_references: [{ at: 28.5, phrase: "link in my bio" }],
   credits_charged: 1,
 };
@@ -44,6 +44,8 @@ export const FIDELITY_EXAMPLE = {
   rawRest: "o the kit is $10,\u00a0\u00a0and you need the Lumix S5 firmware before you start.",
   formattedLead: "S",
   formattedRest: "o the kit is $10, and you need the Lumix S5 firmware before you start.",
+  flagged: "Lumix S5",
+  flagReason: "Low confidence. Check the camera name against the audio before you quote it.",
   changed: ["First letter capitalised", "One doubled space removed"],
   kept: ["$10", "Lumix S5", "Every word and the punctuation as recognised"],
 } as const;

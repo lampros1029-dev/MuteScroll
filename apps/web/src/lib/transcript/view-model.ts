@@ -59,8 +59,6 @@ export function reasonExplanation(reason: string): string {
   switch (reason) {
     case "low_confidence":
       return "The speech model was unsure of these words. Check them against the audio before you quote them.";
-    case "models_disagree":
-      return "Two speech models heard these words differently. Check them against the audio before you quote them.";
     case "low_confidence_segment":
       return "The speech model was unsure of this whole sentence. Check it against the audio before you quote it.";
     default:
@@ -72,8 +70,6 @@ export function reasonLabel(reason: string): string {
   switch (reason) {
     case "low_confidence":
       return "Low confidence";
-    case "models_disagree":
-      return "Heard two ways";
     case "low_confidence_segment":
       return "Unsure about this sentence";
     default:

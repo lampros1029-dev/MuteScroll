@@ -15,7 +15,7 @@ from difflib import SequenceMatcher
 
 from .models import Segment, UncertainSpan, Word
 
-REASON = "models_disagree"
+REASON = "low_confidence"
 # A longer stretch that the second model has no words for is that model losing the audio, not doubt.
 MAX_UNMATCHED_WORDS = 5
 
