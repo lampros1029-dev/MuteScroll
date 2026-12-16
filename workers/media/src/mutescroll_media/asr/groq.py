@@ -16,6 +16,7 @@ import httpx
 
 from ..models import AsrOutput, Segment, Word
 from .base import AsrError
+from .missing_lines import restore_missing_lines
 
 API_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 DEFAULT_MODEL = "whisper-large-v3-turbo"
@@ -139,11 +140,14 @@ def _parse_verbose_json(payload: dict[str, Any]) -> AsrOutput:
         avg_logprob = raw.get("avg_logprob")
         no_speech = float(raw.get("no_speech_prob", 0.0))
         # Whisper hallucinates text over silence/music; drop segments it itself flags as non-speech.
-        if not text or (no_speech > 0.85 and (avg_logprob is None or avg_logprob < -0.8)):
+        if no_speech > 0.85 and (avg_logprob is None or avg_logprob < -0.8):
             continue
         confidence = math.exp(float(avg_logprob)) if avg_logprob is not None else None
         in_segment = tuple(w for w in words if w.start >= start - 0.05 and w.end <= end + 0.05)
         segments.append(Segment(start=start, end=end, text=text, confidence=confidence, words=in_segment))
+
+    # An empty line is kept until here: its words may still be in the word list.
+    segments = [segment for segment in restore_missing_lines(segments, words) if segment.text]
 
     duration = float(payload.get("duration") or (segments[-1].end if segments else 0.0))
     language = _language_code(payload.get("language"))

@@ -219,7 +219,7 @@ def test_second_listen_flags_words_and_never_changes_the_transcript(tmp_path: Pa
         make_tone(tmp_path / "a.wav"), asr=SaidAsr("then Buzz Alder spoke"), second_listen=SaidAsr("then Buzz Aldrin spoke")
     )
     assert result.transcript_text == "[00:00] Then Buzz Alder spoke"
-    assert [(s.text, s.reason, s.start) for s in result.uncertain_spans] == [("Alder", "models_disagree", 2)]
+    assert [(s.text, s.reason, s.start) for s in result.uncertain_spans] == [("Alder", "low_confidence", 2)]
 
 
 @pytest.mark.parametrize(

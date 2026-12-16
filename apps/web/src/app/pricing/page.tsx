@@ -38,10 +38,10 @@ export default function PricingPage() {
         <p className="kicker">Pricing</p>
         <h1 className="display-small">Start small. Upgrade when the month runs out.</h1>
         <p className="section-lede">
-          A timestamped transcript of a public video link, or of a file you upload, with exports you can keep. Check
-          names and numbers before you publish. MuteScroll does not return video frames. ChatGPT, Claude, or Cursor
-          does the summary, the translation, and the claim check. Monthly and annual are the same three paid plans.
-          Annual costs less than twelve monthly payments.
+          A timestamped transcript of a public video link, or of a file you upload, with uncertain words flagged and
+          exports you can keep. MuteScroll does not return video frames. ChatGPT, Claude, or Cursor does the summary,
+          the translation, and the claim check. Monthly and annual are the same three paid plans. Annual costs less
+          than twelve monthly payments.
         </p>
       </header>
 

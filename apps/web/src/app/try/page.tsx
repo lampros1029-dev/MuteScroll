@@ -6,7 +6,7 @@ import { normalizeLink } from "../../lib/platform";
 export const metadata: Metadata = {
   title: "Transcribe a video",
   description:
-    "Paste a public video link or upload a file to get a timestamped transcript. Check names and numbers before you publish.",
+    "Paste a public video link or upload a file to get a timestamped transcript with flagged uncertain words.",
   alternates: { canonical: "/try" },
 };
 
@@ -32,8 +32,8 @@ export default async function TryPage({ searchParams }: TryPageProps) {
         <h1 className="display-small">Transcribe a video</h1>
         <p className="section-lede">
           Paste a public video link, or upload a file. MuteScroll reads a public video link when it can reach it. Other
-          links get the one-time upload path. You get a timestamped transcript that you can copy or
-          export. Check names and numbers before you publish.
+          links get the one-time upload path. You get a timestamped transcript, with uncertain words flagged, that you
+          can copy or export.
         </p>
       </header>
       <TryClient initialUrl={initialUrl} initialJobId={initialJobId} />

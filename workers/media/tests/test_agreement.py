@@ -19,7 +19,7 @@ def test_flags_a_misheard_name_in_the_words_of_the_transcript() -> None:
     spans = compare(
         [line("Neil Armstrong, Buzz Alder and I", 83)], [line("Neil Armstrong, Buzz Aldrin, and I", 83)]
     )
-    assert [(s.text, s.reason) for s in spans] == [("Alder", "models_disagree")]
+    assert [(s.text, s.reason) for s in spans] == [("Alder", "low_confidence")]
     assert (spans[0].start, spans[0].end) == (86, 86.9)
 
 

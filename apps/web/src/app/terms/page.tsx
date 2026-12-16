@@ -85,7 +85,7 @@ export default function TermsPage() {
       <section aria-labelledby="accuracy">
         <h2 id="accuracy">5. Accuracy</h2>
         <p>
-          Transcripts are produced by automated speech recognition. They can contain errors.
+          Transcripts are produced by automated speech recognition. They can contain errors. Uncertain words are flagged.
           Check names, numbers, and quotes against the audio before you rely on them or publish them. A transcript is not
           professional, legal, or medical advice.
         </p>
