@@ -50,4 +50,3 @@ CREATE TABLE IF NOT EXISTS chatbot(
   strictness TEXT NOT NULL, starters_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 "#;
-

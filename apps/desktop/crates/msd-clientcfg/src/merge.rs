@@ -148,8 +148,11 @@ mod tests {
         );
         assert!(vscode["servers"]["other"].is_object());
         assert!(cursor_deeplink("C:/bin/mutescroll-desktop-mcp.exe").contains("mutescroll-library"));
-        let toml = merge_codex("[mcp_servers.other]\ncommand = \"x\"\n", "C:/bin/mutescroll-desktop-mcp.exe")
-            .unwrap();
+        let toml = merge_codex(
+            "[mcp_servers.other]\ncommand = \"x\"\n",
+            "C:/bin/mutescroll-desktop-mcp.exe",
+        )
+        .unwrap();
         assert!(toml.contains("[mcp_servers.other]"));
         assert!(toml.contains("mutescroll-library"));
         assert!(toml.contains("startup_timeout_sec"));

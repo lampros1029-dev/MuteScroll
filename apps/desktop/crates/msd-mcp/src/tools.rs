@@ -105,7 +105,11 @@ pub fn assistants_blocked_message() -> &'static str {
 
 const SAMPLE_LINES: &[(&str, &str, &str)] = &[
     ("sample-en", "00:12", "We kept the words as they were said."),
-    ("sample-en", "18:02", "Every answer shows where it was said."),
+    (
+        "sample-en",
+        "18:02",
+        "Every answer shows where it was said.",
+    ),
     ("sample-el", "00:05", "Η οικονομία της Ελλάδας."),
 ];
 
@@ -116,7 +120,12 @@ pub fn search_sample(query: &str) -> Vec<String> {
     }
     SAMPLE_LINES
         .iter()
-        .filter(|(_, _, text)| text.to_lowercase().contains(&needle) || needle.split_whitespace().any(|part| text.to_lowercase().contains(part)))
+        .filter(|(_, _, text)| {
+            text.to_lowercase().contains(&needle)
+                || needle
+                    .split_whitespace()
+                    .any(|part| text.to_lowercase().contains(part))
+        })
         .map(|(id, stamp, text)| format!("[{stamp}] {text} ({id})"))
         .collect()
 }
