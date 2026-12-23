@@ -5,6 +5,10 @@ pub mod canonical;
 pub mod normalizer;
 pub mod versions;
 
+pub use api::{
+    AnswerEvent, Chunk, Citation, ClientState, ComponentState, DiagReport, Library, NotImplemented,
+    SearchHit, SearchQuery, SearchResponse, Segment, Transcript,
+};
 pub use canonical::{
     CanonicalSegment, CanonicalTranscript, IndexedChunk, IngestReport, RetrieveHit, TimeQuality,
     UncertainSpan,

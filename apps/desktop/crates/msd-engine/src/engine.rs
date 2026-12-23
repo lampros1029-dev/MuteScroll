@@ -9,9 +9,8 @@ use msd_index::{
 use msd_ingest::ingest_bytes;
 use msd_retrieve::dense::{dense_search, DenseHit};
 use msd_retrieve::{confidence_for, rrf_fuse, search_bm25, Bm25Doc};
-use msd_types::{
-    CanonicalSegment, IndexedChunk, IngestReport, RetrieveHit, SearchHit, SearchResponse,
-};
+use msd_types::api::{SearchHit, SearchResponse};
+use msd_types::{CanonicalSegment, IndexedChunk, IngestReport, RetrieveHit};
 
 use crate::cite_hit::hit_from_parts;
 
