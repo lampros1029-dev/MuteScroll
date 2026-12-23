@@ -1,0 +1,27 @@
+# Phase 1 ownership. Paths are relative to apps/desktop unless noted.
+[integrator]
+owns = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  "crates/**/Cargo.toml",
+  "crates/**/src/lib.rs",
+  "src-tauri/src/main.rs",
+  "src-tauri/src/setup.rs",
+  "crates/msd-engine/src/engine.rs",
+  "ui/package.json",
+  "ui/package-lock.json",
+  "AGENTS.md",
+  "LICENSE",
+  "lanes/**",
+]
+
+[l1a]
+owns = ["crates/**", "src-tauri/**", "ui/**"]
+
+[l1b]
+owns = ["ui/src/app/**", "ui/src/themes/**", "ui/src/ipc/mock.ts"]
+
+[l1c]
+owns = ["assets/icons/**", "installer/**", "scripts/make-ico.mjs"]

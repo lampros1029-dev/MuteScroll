@@ -1,0 +1,13 @@
+[package]
+name = "msd-ingest"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+msd-types = { path = "../msd-types" }
+msd-normalize = { path = "../msd-normalize" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

@@ -1,0 +1,2 @@
+[l7]
+owns = ["ui/src/screens/**", "ui/src/components/**", "ui/src/i18n/**", "ui/src/copy/**"]

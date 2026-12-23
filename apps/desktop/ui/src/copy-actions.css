@@ -1,0 +1,6 @@
+/* Documented exception: copy and export controls use the logo accent on hover and focus. */
+.ms-copy-action:hover,
+.ms-copy-action:focus-visible {
+  background: #ff8a5c;
+  color: #1d1b16;
+}

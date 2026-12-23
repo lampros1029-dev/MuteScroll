@@ -1,0 +1,12 @@
+/* System faces only. MuteScroll Desktop does not download fonts. */
+@font-face {
+  font-family: "Book Antiqua";
+  src: local("Book Antiqua"), local("Palatino Linotype"), local("Palatino");
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Cascadia Mono";
+  src: local("Cascadia Mono"), local("Consolas");
+  font-display: swap;
+}

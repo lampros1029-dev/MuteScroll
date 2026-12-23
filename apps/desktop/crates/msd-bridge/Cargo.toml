@@ -1,0 +1,17 @@
+[package]
+name = "msd-bridge"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+name = "msd_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "msd-bridge"
+path = "src/main.rs"
+
+[dependencies]
+msd-types = { path = "../msd-types" }

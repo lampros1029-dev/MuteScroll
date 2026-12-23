@@ -1,0 +1,32 @@
+[
+  {
+    "id": "en-kept",
+    "file": "en-interview.txt",
+    "query": "kept the words",
+    "must_contain": "kept the words"
+  },
+  {
+    "id": "en-said",
+    "file": "en-interview.txt",
+    "query": "where it was said",
+    "must_contain": "where it was said"
+  },
+  {
+    "id": "en-weather",
+    "file": "en-interview.txt",
+    "query": "Weather",
+    "must_contain": "Weather"
+  },
+  {
+    "id": "el-economy",
+    "file": "el-talk.txt",
+    "query": "οικονομια",
+    "must_contain": "οικονομ"
+  },
+  {
+    "id": "el-kept",
+    "file": "el-talk.txt",
+    "query": "Κρατήσαμε",
+    "must_contain": "Κρατήσαμε"
+  }
+]

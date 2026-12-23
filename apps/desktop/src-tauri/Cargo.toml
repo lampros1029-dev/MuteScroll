@@ -1,0 +1,34 @@
+[package]
+name = "msd-app"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "MuteScrollDesktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { workspace = true }
+
+[dependencies]
+msd-engine = { path = "../crates/msd-engine" }
+msd-index = { path = "../crates/msd-index" }
+msd-types = { path = "../crates/msd-types" }
+msd-diag = { path = "../crates/msd-diag" }
+msd-hw = { path = "../crates/msd-hw" }
+msd-llm = { path = "../crates/msd-llm" }
+msd-bridge = { path = "../crates/msd-bridge" }
+msd-mcp = { path = "../crates/msd-mcp" }
+msd-components = { path = "../crates/msd-components" }
+msd-clientcfg = { path = "../crates/msd-clientcfg" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tauri = { workspace = true }
+tauri-plugin-dialog = { workspace = true }
+tauri-plugin-notification = { workspace = true }
+tauri-plugin-opener = { workspace = true }
+tauri-plugin-single-instance = { workspace = true }
+tauri-plugin-deep-link = { workspace = true }
+tauri-plugin-updater = { workspace = true }

@@ -1,0 +1,2 @@
+[l2]
+owns = ["crates/msd-ingest/**", "crates/msd-normalize/**", "crates/msd-index/**", "fixtures/**", "eval/**"]

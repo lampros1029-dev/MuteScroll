@@ -1,0 +1,77 @@
+name: Desktop CI
+
+# MuteScroll Desktop only. Path-filtered so web/API changes never run this,
+# and this never builds or deploys web/API services.
+on:
+  push:
+    branches: ["desktop/**"]
+    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml"]
+  pull_request:
+    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/desktop/ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/ui/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: npm run astryx -- doctor
+      - run: npx playwright install --with-deps chromium
+      - run: npm run e2e
+
+  rust:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: apps/desktop
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/ui/package-lock.json
+      - name: Build UI (Tauri embeds ui/dist)
+        run: |
+          npm ci --prefix ui
+          npm run build --prefix ui
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Tauri debug build (no bundle)
+        run: npx --yes @tauri-apps/cli@2.13.1 build --debug --no-bundle
