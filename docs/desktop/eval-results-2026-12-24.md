@@ -66,6 +66,46 @@ D:\msd-tmp\wave3\EN-engine-retrieval\bin\msd-eval.exe run `
 - Dup@5 counts a question when two of its top 5 are the same passage (equal text or SimHash
   Hamming ≤ 3). On the 23 December set it was not measured.
 
+## Private set: 1,079 real talks (24 December, evening)
+
+The first test at real size. Corpus: 1,079 short English talks from the operator's own folder (15.5
+hours, 214,000 words, machine transcripts without timestamps; 298 near-identical reposts removed).
+It and the questions stay in `D:\MuteScroll-eval` and never enter this repo.
+
+Method: five agents wrote 160 questions from sampled talks (125 answerable, 35 not). The top 5 of
+S1-raw, S3-raw and B0-lite were pooled, and eight agents judged 1,592 question-talk pairs without
+knowing which system found what. The judges confirmed the writer's talk for 125 of 125 questions and
+found no answer to any of the 35. Results the new ranking added after pooling were not judged and
+count as wrong, so its figures are on the low side. No person has checked the judgments yet.
+
+| System | Recall@5 | MRR@10 | Refuses unanswerable | Wrongly refuses |
+|---|---|---|---|---|
+| B0-lite (BabylonMax-style) | 0.584 | 0.551 | 0.000 | 0.000 |
+| S3 before today | 0.704 | 0.610 | 1.000 | 0.168 |
+| **S3 now** | **0.752** | **0.666** | **1.000** | **0.096** |
+| S3-raw now (ranking only) | 0.792 | 0.703 | 0.000 | 0.000 |
+
+Recall@5 of S3 now by kind of question: exact quote, keyword and number 1.000, direct question 0.950,
+paraphrase 0.455 (0.345 before; B0-lite 0.164). Paraphrases are the weak spot: the embedding model
+alone reaches 0.60, so a reranker or a stronger embedder is the next step, not more fusion tuning.
+
+What it changed:
+
+- **Import.** 88 of the 1,079 talks (8%) were refused as "too long": one paragraph of 330 to 400
+  estimated tokens stayed one passage and failed the p95 gate. Such paragraphs now split at
+  sentences, and p95 is only logged.
+- **Fusion.** Equal votes let a passage ranked 50th in both lists beat the first place in meaning.
+  A keyword hit now votes with the share of the query's content words it contains, k = 20
+  (`msd_retrieve::fuse::hybrid`). Offline on all 125 questions it fixed 15 and broke 2 (sign test
+  p = 0.002). Tuned on one half, the gain was large there and about zero on the other half, so the
+  simplest rule was taken instead of the best-scoring one.
+- **Refusal.** `FLOOR_V = 2`: less weight on shared words. Every unanswerable question of both sets
+  is still refused, the closest at p 0.147 against 0.20.
+
+Public set after the changes: Recall@5 0.944 and MRR 0.910 (gates 0.934 and 0.907 hold), Greek 1.000.
+100k passages: p95 250 ms keyword and 174 ms hybrid on a busy PC (gate 300 ms).
+
+Limits: English only, no timestamps, one speaker's subjects, agent-written questions.
 ## Index size
 
 `msd-eval bench --chunks 10000` builds the synthetic corpus (16-word segments, Zipf vocabulary,

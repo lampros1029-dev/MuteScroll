@@ -503,7 +503,7 @@ pub fn run_all(
             let s3 = FixtureEngine::build(root, Some(embedder.clone()), floor)?;
             let embedded = s3.engine.embed_pending()?;
             let description =
-                format!("Hybrid: BM25 + dense ({model}, {embedded} chunks) via RRF k=60, {label}");
+                format!("Hybrid: BM25 + dense ({model}, {embedded} chunks) via coverage-weighted RRF k=20, {label}");
             reports.push(report(name, &description, &gold, &mut |q| s3.answer(q)));
         }
         let dup = FixtureEngine::build_with_near_copies(
@@ -543,6 +543,60 @@ pub struct PooledQuestion {
     pub qid: String,
     pub query: String,
     pub files: Vec<String>,
+}
+
+/// One hybrid hit with its rank in each list, for studying the fusion outside the engine.
+#[derive(Debug, Clone, Serialize)]
+pub struct RankedHit {
+    pub file: String,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub bm25: Option<u32>,
+    pub dense: Option<u32>,
+    pub cos: Option<f32>,
+    pub coverage: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RankedQuestion {
+    pub question: Question,
+    pub hits: Vec<RankedHit>,
+}
+
+/// The 50 best hybrid hits per question (floor off) with their keyword and dense ranks.
+pub fn ranks(root: &Path, embedder: Arc<dyn Embedder>) -> Result<Vec<RankedQuestion>, String> {
+    let built = FixtureEngine::build(root, Some(embedder), no_floor())?;
+    built.engine.embed_pending()?;
+    load_gold(root)?
+        .questions
+        .into_iter()
+        .map(|question| {
+            let response = built.engine.search_with(&SearchQuery {
+                query: question.query.clone(),
+                limit: Some(50),
+                max_per_transcript: Some(50),
+                ..Default::default()
+            })?;
+            let hits = response
+                .results
+                .iter()
+                .map(|hit| RankedHit {
+                    file: built
+                        .files
+                        .get(&hit.transcript_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                    start_s: hit.start_ms.unwrap_or(0) as f64 / 1000.0,
+                    end_s: hit.end_ms.or(hit.start_ms).unwrap_or(0) as f64 / 1000.0,
+                    bm25: hit.bm25_rank,
+                    dense: hit.dense_rank,
+                    cos: hit.dense_cosine,
+                    coverage: hit.term_coverage,
+                })
+                .collect();
+            Ok(RankedQuestion { question, hits })
+        })
+        .collect()
 }
 
 /// Top-5 union of S1-raw, S3-raw (with an embedder) and B0-lite, in file-name order.

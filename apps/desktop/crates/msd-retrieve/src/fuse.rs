@@ -15,10 +15,41 @@ pub struct Fused {
     pub ranks: Vec<Option<u32>>,
 }
 
+/// `k` for the engine's keyword + meaning fusion. Lower than the usual 60, so a list's first
+/// places count for more than being somewhere in both lists.
+pub const HYBRID_K: f64 = 20.0;
+
+/// Keyword + meaning fusion. A keyword hit votes with the share of the query's content words it
+/// contains (`coverage`, 0 to 1); a meaning hit votes with 1.
+///
+/// With equal votes a passage ranked 50th in both lists beat one that meaning search ranked first.
+/// A question in other words than the talk shares only filler words with its keyword hits, so on
+/// a private set of 1,079 talks Recall@5 was 0.696 (paraphrases 0.35; the embedding model alone
+/// 0.60). With this rule it is 0.800, and the public set rose from 0.972 to 1.000.
+pub fn hybrid(bm25: &[i64], coverage: &dyn Fn(i64) -> f64, dense: &[i64]) -> Vec<Fused> {
+    if dense.is_empty() {
+        // Keyword-only search keeps its BM25 order.
+        return rrf(&[(bm25, 1.0), (dense, 1.0)], HYBRID_K);
+    }
+    fuse(
+        &[bm25, dense],
+        &|list, id| match list {
+            0 => coverage(id).clamp(0.05, 1.0),
+            _ => 1.0,
+        },
+        HYBRID_K,
+    )
+}
+
 /// Fuse ranked id lists. Ties break by best single rank, then by id, so output is stable.
 pub fn rrf(lists: &[(&[i64], f64)], k: f64) -> Vec<Fused> {
+    let ids: Vec<&[i64]> = lists.iter().map(|(ids, _)| *ids).collect();
+    fuse(&ids, &|list, _| lists[list].1, k)
+}
+
+fn fuse(lists: &[&[i64]], weight: &dyn Fn(usize, i64) -> f64, k: f64) -> Vec<Fused> {
     let mut table: HashMap<i64, Fused> = HashMap::new();
-    for (list_index, (ids, weight)) in lists.iter().enumerate() {
+    for (list_index, ids) in lists.iter().enumerate() {
         for (rank0, id) in ids.iter().enumerate() {
             let rank = rank0 as u32 + 1;
             let entry = table.entry(*id).or_insert_with(|| Fused {
@@ -28,7 +59,7 @@ pub fn rrf(lists: &[(&[i64], f64)], k: f64) -> Vec<Fused> {
             });
             if entry.ranks[list_index].is_none() {
                 entry.ranks[list_index] = Some(rank);
-                entry.score += weight / (k + f64::from(rank));
+                entry.score += weight(list_index, *id) / (k + f64::from(rank));
             }
         }
     }
@@ -79,6 +110,31 @@ pub fn rrf_fuse(bm25: &[RetrieveHit], dense: &[RetrieveHit], k: f64) -> Vec<Retr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_first_place_in_meaning_beats_a_middling_place_in_both_lists() {
+        // Ids 1..=100 fill the keyword list on filler words; 500 is the talk that answers in
+        // other words: first for meaning, absent from the keyword list.
+        let bm25: Vec<i64> = (1..=100).collect();
+        let dense: Vec<i64> = std::iter::once(500).chain((1..=99).rev()).collect();
+        let equal = rrf(&[(&bm25, 1.0), (&dense, 1.0)], RRF_K);
+        assert_ne!(equal[0].id, 500, "equal votes bury it");
+        let fused = hybrid(&bm25, &|_| 0.2, &dense);
+        assert_eq!(fused[0].id, 500);
+        assert_eq!(fused[0].ranks, vec![None, Some(1)]);
+        // A keyword hit that contains the whole question still wins over a meaning-only first.
+        let fused = hybrid(&[7, 8], &|id| if id == 7 { 1.0 } else { 0.1 }, &[500, 7]);
+        assert_eq!(fused[0].id, 7);
+    }
+
+    #[test]
+    fn keyword_only_keeps_the_bm25_order() {
+        let ids: Vec<i64> = hybrid(&[3, 1, 2], &|id| id as f64 / 10.0, &[])
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids, vec![3, 1, 2]);
+    }
 
     #[test]
     fn rrf_matches_the_formula() {

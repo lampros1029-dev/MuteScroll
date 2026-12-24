@@ -12,7 +12,7 @@ Nothing in this file authorizes a purchase, a global install, a merge to `main`,
 |---|---|
 | D1–D36 recorded | Yes, this file |
 | D5 certificate order | Not placed. Free-option research finished 19 Dec 2026: no usable free Authenticode path. Purchase still needs a later YES. See `docs/desktop/signing-options-2026-12.md`. |
-| D10 DELETE OAuth scope fix | Approved to implement as its own mini-track. Merge and deploy still need a separate YES. |
+| D10 DELETE OAuth scope fix | Approved to implement as its own mini-track. Merge and deploy still need a separate YES. 24 December 2026: YES given; merged to `main` as 35bafaf (PR 11). The deploy is blocked: Railway refuses it until the operator selects a plan. |
 | D18 eval corpus export | Approved as recommended. Export itself still needs the plan's D18 YES before transcripts leave the account into `D:\MuteScroll-eval\`. |
 | Product code | Not started in this recording step. |
 
@@ -164,7 +164,8 @@ UI amendment: starter-friendly UI. The main path has no difficult coding and no 
 ### D18. Eval corpus and gold set
 - **Answer:** Recommended eval corpus export.
 - **Recorded:** Operator account transcripts plus new ones at ≤ 30 speech requests a day (captioned first) in `D:\MuteScroll-eval\` (optional private repo). Claude drafts and judges questions (excerpts go to Anthropic). Operator reviews Greek, 30% of English, and a stratified sample of ≈ 300 judgments (≈ 12–16 h in Phase 2). Do not confuse this with the operator's 19 December D18 text, which maps to D8.
-- **Blocks:** P0 export, P2 gold set. The export start still needs the plan's D18 YES in chat.
+- **24 December 2026:** Instead of an account export, the operator gave a local folder of transcripts. It is the private English set in `D:\MuteScroll-eval\social-en` (see `eval-results-2026-12-24.md`). Greek and timestamped talks are still missing.
+- **Blocks:** P2 gold set: Greek, timestamps, and the operator's review of a sample of the judgments.
 
 ### D19. Two-stage models and defaults
 - **Answer:** Recommended two-stage models.

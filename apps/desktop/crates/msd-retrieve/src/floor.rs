@@ -2,14 +2,18 @@
 //!
 //! Raw RRF scores do not compare across queries, so confidence comes from calibrated features:
 //! `p = σ(w·f + b)` with `f = [max_cos, cos_gap, coverage_top1, agree@5, max σ(ce), ln(1+tokens)]`.
-//! `FLOOR_V = 1` weights are fitted by hand to the features `msd-eval run --dump` printed for the
-//! 42 public questions (36 answerable, 6 unanswerable) with EmbeddingGemma-2 Q8_0 on 23 Dec 2026:
-//! cosines overlap (answerable 0.64–0.84, unanswerable 0.60–0.72) while term coverage separates
-//! better, so the dense model is `σ(14·coverage + 25·cos − 24.55)`. They are provisional: the plan's
-//! fit on the private dev split (`eval/tools/fit_floor.py`, per embedder and reranker) replaces them.
+//! `FLOOR_V = 2` weights are chosen on the features `msd-eval run --dump` printed for 202 questions
+//! with EmbeddingGemma-2 Q8_0 on 24 Dec 2026: 42 public ones (Greek and English) and 160 on a
+//! private set of 1,079 English talks (161 answerable, 41 unanswerable in all). Best cosines:
+//! answerable 0.64–0.90, median 0.75; unanswerable 0.56–0.71, median 0.65. `FLOOR_V = 1` leaned on
+//! term coverage (weight 14), which a question in other words than the talk does not have, and
+//! refused 17% of the private set's answerable questions. The dense model is now
+//! `σ(8·coverage + 25·cos − 22.25)`: every unanswerable question is still refused, the closest at
+//! p 0.147 against τ 0.20, and wrong refusals fall to 11% (public set unchanged at 6%). Looser
+//! settings reached 7% with no margin left. Private data is English only.
 //! Another embedder needs its own fit (cosine scales differ).
 
-pub const FLOOR_V: u32 = 1;
+pub const FLOOR_V: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FloorFeatures {
@@ -56,17 +60,17 @@ impl Default for FloorParams {
         Self {
             w_cos: 25.0,
             w_gap: 0.0,
-            w_cov: 14.0,
+            w_cov: 8.0,
             w_agree: 0.0,
             w_ce: 3.0,
             w_len: 0.0,
-            bias: -24.55,
+            bias: -22.25,
             kw_cov: 6.0,
             kw_bias: -3.0,
             lex_cov: 10.0,
             lex_mid: 0.7,
             tau: 0.2,
-            tau_cos: 0.70,
+            tau_cos: 0.64,
             tau_ce: 0.1,
         }
     }

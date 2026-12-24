@@ -27,7 +27,7 @@ use msd_retrieve::diversity::{
 use msd_retrieve::floor::{
     answerability, bucket, keep_hit, Confidence, FloorFeatures, FloorParams,
 };
-use msd_retrieve::fuse::{rrf, RRF_K};
+use msd_retrieve::fuse::hybrid;
 use msd_retrieve::rerank::{pair_text, rerank_order, RERANK_TOP};
 use msd_types::api::{
     AnswerContext, AnswerSource, EngineStats, Passage, SearchQuery, SearchResponse,
@@ -229,6 +229,13 @@ impl Drop for Engine {
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.signal.wake();
     }
+}
+
+/// Share of the query's content stems found in a passage or its transcript's title (0 to 1).
+fn row_coverage(row: &msd_index::ChunkRow, content_stems: &[String]) -> f64 {
+    let mut stems = stems_of(&row.chunk.text, row.language.as_deref());
+    stems.extend(stems_of(&row.title, row.language.as_deref()));
+    term_coverage(content_stems, &stems)
 }
 
 impl Engine {
@@ -794,21 +801,38 @@ impl Engine {
         // Fusion.
         let bm25_ids: Vec<i64> = bm25.iter().map(|hit| hit.chunk_id).collect();
         let dense_ids: Vec<i64> = dense.iter().map(|(id, _)| *id).collect();
-        let fused = rrf(&[(&bm25_ids, 1.0), (&dense_ids, 1.0)], RRF_K);
         let dense_cos: HashMap<i64, f32> = dense.iter().copied().collect();
+        // The keyword hits' rows come first: their vote is the share of the query they contain.
+        let mut rows = self.store()?.chunks_by_rowids(&bm25_ids)?;
+        let mut coverages: HashMap<i64, f64> = rows
+            .iter()
+            .map(|(id, row)| (*id, row_coverage(row, &terms.content_stems)))
+            .collect();
+        let vote = |id: i64| {
+            if terms.content_stems.is_empty() {
+                return 1.0;
+            }
+            coverages.get(&id).copied().unwrap_or(0.0)
+        };
+        let fused = hybrid(&bm25_ids, &vote, &dense_ids);
 
-        // Materialize candidates (one statement for the whole list, fused order kept).
+        // Materialize candidates (one statement for the meaning-only rest, fused order kept).
         let mut candidates: Vec<Candidate> = Vec::new();
         {
-            let wanted: Vec<i64> = fused.iter().take(LIST_DEPTH).map(|item| item.id).collect();
-            let mut rows = self.store()?.chunks_by_rowids(&wanted)?;
+            let wanted: Vec<i64> = fused
+                .iter()
+                .take(LIST_DEPTH)
+                .map(|item| item.id)
+                .filter(|id| !rows.contains_key(id))
+                .collect();
+            rows.extend(self.store()?.chunks_by_rowids(&wanted)?);
             for item in fused.iter().take(LIST_DEPTH) {
                 let Some(row) = rows.remove(&item.id) else {
                     continue;
                 };
-                let mut stems = stems_of(&row.chunk.text, row.language.as_deref());
-                stems.extend(stems_of(&row.title, row.language.as_deref()));
-                let coverage = term_coverage(&terms.content_stems, &stems);
+                let coverage = coverages
+                    .remove(&item.id)
+                    .unwrap_or_else(|| row_coverage(&row, &terms.content_stems));
                 let cos = dense_cos.get(&item.id).copied().or_else(|| {
                     let vector = query_vec.as_ref()?;
                     self.shared
