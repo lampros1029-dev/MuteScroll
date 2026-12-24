@@ -40,10 +40,12 @@ try {
     Check "silent downgrade exits 0" ($code -eq 0) "exit $code"
     Check "the uninstall entry now says N-1" ($state.DisplayVersion -eq $olderVersion) "$($state.DisplayVersion)"
     Check "HKCU Version now says N-1" ($state.Version -eq $olderVersion) "$($state.Version)"
-    Check "the N-1 binaries are installed" ($state.AppHash -ne $newState.AppHash) "app $($state.AppHash.Substring(0,12)) (was $($newState.AppHash.Substring(0,12)))"
+    # CI builds both versions from one commit: the app is the same file and only the bridge differs
+    # (built at another opt-level), so the bridge shows whether N-1's files replaced N's.
+    Check "the N-1 binaries are installed" ($state.AppHash -and $state.BridgeHash -and $state.BridgeHash -ne $newState.BridgeHash) "bridge $($state.BridgeHash.Substring(0,12)) (was $($newState.BridgeHash.Substring(0,12))), app $($state.AppHash.Substring(0,12))"
   } else {
     Check "silent downgrade is refused" ($code -ne 0) "exit $code"
-    Check "N stays installed" ($state.DisplayVersion -eq $newerVersion -and $state.AppHash -eq $newState.AppHash)
+    Check "N stays installed" ($state.DisplayVersion -eq $newerVersion -and $state.AppHash -eq $newState.AppHash -and $state.BridgeHash -eq $newState.BridgeHash)
   }
   Check "the data folder and its transcripts are kept" ((Test-Path (Join-Path $ctx.DataRoot $script:Marker)) -and @(Get-ChildItem (Join-Path $ctx.DataRoot "sources") -Filter *.json -ErrorAction SilentlyContinue).Count -eq $sourcesBefore)
 

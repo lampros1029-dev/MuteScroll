@@ -121,12 +121,14 @@ jobs:
           & ./tests/installer/build-versions.ps1 -UseMsvc `
             -OlderRelease $older -OlderArtifacts @("$env:MSD_STAGE\cargo-app.jsonl", "$env:MSD_STAGE\older-bridge.jsonl") `
             -NewerRelease "$env:CARGO_TARGET_DIR\release" -NewerArtifacts @("$env:MSD_STAGE\cargo-app.jsonl", "$env:MSD_STAGE\cargo-bridge.jsonl") `
+            -RuntimeZip $env:MSD_RUNTIME_ZIP -VcRedistDir $env:MSD_VC_REDIST `
             -TargetRoot "$env:RUNNER_TEMP\msd-versions" -Out $env:MSD_INSTALLERS
           foreach ($v in "0.1.0", "0.1.1") {
             if (-not (Test-Path "$env:MSD_INSTALLERS\MuteScroll-Desktop-$v-setup.exe")) { throw "test installer $v was not written" }
           }
 
       - name: Installer suite (silent, keep data, downgrade)
+        id: suite
         run: |
           $n1 = "$env:MSD_INSTALLERS\MuteScroll-Desktop-0.1.0-setup.exe"
           $n = "$env:MSD_INSTALLERS\MuteScroll-Desktop-0.1.1-setup.exe"
@@ -137,6 +139,8 @@ jobs:
           if ($failed) { throw "failed: $($failed -join ', ')" }
 
       - name: Upgrade while an assistant holds the bridge (four runs, R3-N2)
+        # Also after a failed suite: one run then reports every installer test (the job still fails).
+        if: ${{ success() || (failure() && steps.suite.conclusion == 'failure') }}
         run: |
           $n1 = "$env:MSD_INSTALLERS\MuteScroll-Desktop-0.1.0-setup.exe"
           $n = "$env:MSD_INSTALLERS\MuteScroll-Desktop-0.1.1-setup.exe"

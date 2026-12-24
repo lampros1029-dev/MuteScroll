@@ -8,8 +8,11 @@
 #   pwsh -NoProfile -File tests/installer/build-versions.ps1 `
 #     -OlderRelease <folder with MuteScrollDesktop.exe and mutescroll-desktop-mcp.exe> -OlderArtifacts <cargo-app.jsonl>,<cargo-bridge.jsonl> `
 #     -NewerRelease <folder> -NewerArtifacts <...> [-OlderVersion 0.1.0] [-NewerVersion 0.1.1] `
-#     [-TargetRoot D:\msd-targets\ci] [-Out D:\msd-tmp\installer-tests\installers] [-UseMsvc]
+#     [-TargetRoot D:\msd-targets\ci] [-Out D:\msd-tmp\installer-tests\installers] [-UseMsvc] `
+#     [-RuntimeZip <llama.cpp zip>] [-VcRedistDir <VS redist folder>]
 #
+# Without -RuntimeZip, prepare-bundle looks for the runtime in the dev data folder; a CI runner has
+# none, and then the installers carry no llama-server.exe (silent.ps1 checks for it).
 # Use two different builds (for example an earlier release build and the current one), so the
 # bridge differs and the upgrade really swaps it. The installers are copied to -Out as
 # MuteScroll-Desktop-<version>-setup.exe.
@@ -23,7 +26,10 @@ param(
   [string]$TargetRoot = "D:\msd-targets\ci",
   [string]$Out = "D:\msd-tmp\installer-tests\installers",
   # Visual Studio's toolchain (CI) instead of the dev PC's LLVM + xwin (build-installer.ps1).
-  [switch]$UseMsvc
+  [switch]$UseMsvc,
+  # Passed on to build-installer.ps1: the runtime both installers carry, and its VC++ DLLs.
+  [string]$RuntimeZip = "",
+  [string]$VcRedistDir = ""
 )
 $ErrorActionPreference = "Stop"
 $desktop = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -52,7 +58,7 @@ foreach ($build in @(
   Write-Host "==> installer $($build.Version) from $($build.Release)"
   # In this process (not `pwsh -File`), so the artifact list binds as an array.
   & (Join-Path $desktop "scripts\release\build-installer.ps1") -BundleOnly -TargetDir $target -Stage $stage `
-    -CargoArtifacts $build.Artifacts -Version $build.Version -UseMsvc:$UseMsvc
+    -CargoArtifacts $build.Artifacts -Version $build.Version -UseMsvc:$UseMsvc -RuntimeZip $RuntimeZip -VcRedistDir $VcRedistDir
   Set-Location $desktop
   $setup = Get-ChildItem (Join-Path $target "release\bundle\nsis") -Filter "*_$($build.Version)_x64-setup.exe" | Select-Object -First 1
   if (-not $setup) { throw "no $($build.Version) installer in $target" }
