@@ -69,6 +69,10 @@ class TranscriptResult:
     transcript_text: str
     uncertain_spans: list[UncertainSpan] = field(default_factory=list)
     on_screen_references: list[OnScreenReference] = field(default_factory=list)
+    # How far from the start a partial transcript goes. None: the whole recording.
+    transcribed_seconds: float | None = None
+    # The measured audio behind a speech-recognition result. For the cache only, not in the output.
+    heard_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-ready dict matching the `transcribe_video` completed response (PRD 8.1)."""
@@ -83,6 +87,7 @@ class TranscriptResult:
             },
             "language": self.language,
             "method": self.method,
+            "transcribed_seconds": self.transcribed_seconds,
             "transcript_text": self.transcript_text,
             "segments": [
                 {

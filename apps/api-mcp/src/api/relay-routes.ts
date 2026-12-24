@@ -16,7 +16,8 @@ const REASON = /^[a-z0-9_]{1,32}$/;
 const METADATA_MAX_CHARS = 300;
 /** Longest encoded metadata header read. Anything longer is ignored. */
 const METADATA_HEADER_MAX = 2000;
-const MAX_DURATION_SECONDS = 24 * 3600;
+/** Any length the header can carry (eleven days). It is never billed past the run's limit. */
+const MAX_DURATION_SECONDS = 999_999;
 
 /** 404 while the relay is off, so the routes do not exist for anyone; 401 without the right token. */
 export function requireRelayToken(req: IncomingMessage, ctx: AppContext): void {

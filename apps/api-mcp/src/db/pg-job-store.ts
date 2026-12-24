@@ -53,6 +53,7 @@ export class PgJobStore implements JobStore {
     const now = this.options.now();
     for (let attempt = 1; attempt <= CREATE_ATTEMPTS; attempt += 1) {
       const outcome = await withTransaction(this.options.pool, async (client) => {
+        await restorePartials(client, now, this.options.ttl, "dedupe_key", input.key);
         // An expired row must not block a fresh job for the same key.
         await client.query("DELETE FROM jobs WHERE dedupe_key = $1 AND expires_at <= $2", [input.key, at(now)]);
         const clientInfo = jobClientFrom(input.client);
@@ -92,15 +93,13 @@ export class PgJobStore implements JobStore {
   }
 
   async get(id: string): Promise<Job | undefined> {
-    const result = await this.options.pool.query<JobRow>("SELECT * FROM jobs WHERE id = $1 AND expires_at > $2", [id, at(this.options.now())]);
-    const row = result.rows[0];
-    return row === undefined ? undefined : toJob(row);
+    return selectLive(this.options.pool, this.options.now(), this.options.ttl, "id", id);
   }
 
   async update(id: string, patch: JobPatch): Promise<Job | undefined> {
     const now = this.options.now();
     return withTransaction(this.options.pool, async (client) => {
-      const current = await lockLive(client, id, now);
+      const current = await lockLive(client, id, now, this.options.ttl);
       return current === undefined ? undefined : writeJob(client, current, patch, now, this.options.ttl);
     });
   }
@@ -108,7 +107,7 @@ export class PgJobStore implements JobStore {
   async requeueFailed(id: string): Promise<Job | undefined> {
     const now = this.options.now();
     return withTransaction(this.options.pool, async (client) => {
-      const current = await lockLive(client, id, now);
+      const current = await lockLive(client, id, now, this.options.ttl);
       if (current === undefined || current.status !== "failed") return undefined;
       try {
         return await writeJob(client, current, { status: "queued", failure: null }, now, this.options.ttl);
@@ -119,23 +118,33 @@ export class PgJobStore implements JobStore {
     });
   }
 
+  async requeuePartial(id: string, seenSeconds?: number): Promise<Job | undefined> {
+    const now = this.options.now();
+    return withTransaction(this.options.pool, async (client) => {
+      // The row lock makes a second caller wait, then see the job already queued.
+      const current = await lockLive(client, id, now, this.options.ttl);
+      const transcribed = current?.result?.transcribed_seconds;
+      if (current === undefined || current.status !== "succeeded" || typeof transcribed !== "number") return undefined;
+      if (seenSeconds !== undefined && seenSeconds !== transcribed) return undefined;
+      return writeJob(client, current, { status: "queued", failure: null }, now, this.options.ttl);
+    });
+  }
+
   async findReusable(key: string): Promise<Job | undefined> {
-    const result = await this.options.pool.query<JobRow>(
-      "SELECT * FROM jobs WHERE dedupe_key = $1 AND status <> 'failed' AND expires_at > $2 ORDER BY created_at DESC LIMIT 1",
-      [key, at(this.options.now())],
-    );
-    const row = result.rows[0];
-    return row === undefined ? undefined : toJob(row);
+    return selectLive(this.options.pool, this.options.now(), this.options.ttl, "dedupe_key", key, "AND status <> 'failed' ORDER BY created_at DESC LIMIT 1");
   }
 
   async listForUser(userId: string, page: PageRequest, teamOwnerId: string | null = null): Promise<JobSummary[]> {
+    const now = this.options.now();
+    await restorePartials(this.options.pool, now, this.options.ttl, "owner_user_id", userId);
+    if (teamOwnerId !== null) await restorePartials(this.options.pool, now, this.options.ttl, "team_owner_id", teamOwnerId);
     const result = await this.options.pool.query<SummaryRow>(
       `SELECT id, status, platform, created_at, result -> 'source' ->> 'title' AS title
          FROM jobs
         WHERE (owner_user_id = $1 OR ($5::text IS NOT NULL AND team_owner_id = $5)) AND expires_at > $2
         ORDER BY created_at DESC, id DESC
         LIMIT $3 OFFSET $4`,
-      [userId, at(this.options.now()), page.limit, page.offset, teamOwnerId],
+      [userId, at(now), page.limit, page.offset, teamOwnerId],
     );
     return result.rows.map((row) => ({
       id: row.id,
@@ -177,8 +186,16 @@ export class PgJobStore implements JobStore {
     }));
   }
 
-  async pruneExpired(): Promise<number> {
-    const result = await this.options.pool.query("DELETE FROM jobs WHERE expires_at <= $1", [at(this.options.now())]);
+  async pruneExpired(owned: readonly string[] = []): Promise<number> {
+    const now = this.options.now();
+    if (owned.length > 0) {
+      await this.options.pool.query("UPDATE jobs SET expires_at = $2 WHERE id = ANY($1::text[]) AND status IN ('queued', 'running')", [
+        owned,
+        at(now + this.options.ttl.activeMs),
+      ]);
+    }
+    await restorePartials(this.options.pool, now, this.options.ttl);
+    const result = await this.options.pool.query("DELETE FROM jobs WHERE expires_at <= $1", [at(now)]);
     return result.rowCount ?? 0;
   }
 }
@@ -187,10 +204,41 @@ function at(epochMs: number): Date {
   return new Date(epochMs);
 }
 
-async function lockLive(client: PoolClient, id: string, now: number): Promise<Job | undefined> {
-  const result = await client.query<JobRow>("SELECT * FROM jobs WHERE id = $1 AND expires_at > $2 FOR UPDATE", [id, at(now)]);
-  const row = result.rows[0];
+/** Puts expired partial transcripts whose continued run never ended back to succeeded: the matching ones, or all. */
+async function restorePartials(
+  db: Pool | PoolClient,
+  now: number,
+  ttl: JobTtls,
+  column?: "id" | "dedupe_key" | "owner_user_id" | "team_owner_id",
+  value?: string,
+): Promise<void> {
+  // Only accounts continue a partial, so these rows always have an owner.
+  await db.query(
+    `UPDATE jobs
+        SET status = 'succeeded', failure = NULL, updated_at = $1, expires_at = $2
+      WHERE expires_at <= $1
+        AND status IN ('queued', 'running')
+        AND owner_user_id IS NOT NULL
+        AND jsonb_typeof(result -> 'transcribed_seconds') = 'number'
+        ${column === undefined ? "" : `AND ${column} = $3`}`,
+    [at(now), at(now + ttl.accountSucceededMs), ...(column === undefined ? [] : [value])],
+  );
+}
+
+/** Reads one live job. The second read finds a row that this call, or another at the same time, has just restored. */
+async function selectLive(db: Pool | PoolClient, now: number, ttl: JobTtls, column: "id" | "dedupe_key", value: string, rest = ""): Promise<Job | undefined> {
+  const select = async (): Promise<JobRow | undefined> =>
+    (await db.query<JobRow>(`SELECT * FROM jobs WHERE ${column} = $1 AND expires_at > $2 ${rest}`, [value, at(now)])).rows[0];
+  let row = await select();
+  if (row === undefined) {
+    await restorePartials(db, now, ttl, column, value);
+    row = await select();
+  }
   return row === undefined ? undefined : toJob(row);
+}
+
+function lockLive(client: PoolClient, id: string, now: number, ttl: JobTtls): Promise<Job | undefined> {
+  return selectLive(client, now, ttl, "id", id, "FOR UPDATE");
 }
 
 async function writeJob(client: PoolClient, current: Job, patch: JobPatch, now: number, ttl: JobTtls): Promise<Job> {

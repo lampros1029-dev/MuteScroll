@@ -25,6 +25,15 @@ export default function PlansPage() {
         <p>{ACCEPTED_LABEL}</p>
       </section>
 
+      <section aria-labelledby="longer">
+        <h2 id="longer">Recordings longer than the limit</h2>
+        <p>
+          A longer recording is not refused. The transcript starts at the beginning and goes as far as the length limit
+          or the remaining credits, whichever comes first. It says how much of the recording it covers, and only that
+          part uses credits. Without an account, one transcript covers up to 10 minutes.
+        </p>
+      </section>
+
       <section aria-labelledby="paid-plans">
         <h2 id="paid-plans">Paid plans</h2>
         <p>Paid plans are described on the website.</p>

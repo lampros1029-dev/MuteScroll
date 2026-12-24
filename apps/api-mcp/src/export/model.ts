@@ -26,6 +26,17 @@ export interface OnScreenReference {
   readonly phrase: string;
 }
 
+/** What ended a partial transcript: the longest recording allowed in one run, or the credits that were left. */
+export type PartialLimit = "length" | "credits";
+
+/** A transcript that stops before the recording does. It always starts at the beginning. */
+export interface PartialCoverage {
+  readonly transcribed_seconds: number;
+  /** Full length of the recording. Null when it is not known. */
+  readonly total_seconds: number | null;
+  readonly limited_by: PartialLimit;
+}
+
 export interface Transcription {
   readonly metadata: TranscriptionMetadata;
   readonly language: string | null;
@@ -35,4 +46,6 @@ export interface Transcription {
   readonly uncertain_spans: readonly UncertainSpan[];
   readonly on_screen_references: readonly OnScreenReference[];
   readonly credits_charged: number;
+  /** Null when the transcript covers the whole recording. */
+  readonly partial: PartialCoverage | null;
 }

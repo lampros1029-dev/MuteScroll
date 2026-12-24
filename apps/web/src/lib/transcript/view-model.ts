@@ -1,10 +1,29 @@
-import type { Transcription, TranscriptSegment, UncertainSpan } from "../api/types";
+import type { PartialCoverage, Transcription, TranscriptSegment, UncertainSpan } from "../api/types";
+import { formatDuration } from "../format";
 
 export function durationSeconds(transcription: Transcription): number {
   const declared = transcription.metadata.duration_seconds;
   if (declared !== null && declared > 0) return declared;
   const lastSegment = transcription.segments.at(-1);
   return lastSegment === undefined ? 0 : lastSegment.end;
+}
+
+/**
+ * Length of the recording itself, to state as a fact. Null when it is not known: the end of a partial
+ * transcript is not the end of the recording.
+ */
+export function recordingSeconds(transcription: Transcription): number | null {
+  const partial = transcription.partial ?? null;
+  const declared = transcription.metadata.duration_seconds;
+  if (partial !== null) return partial.total_seconds ?? (declared !== null && declared > partial.transcribed_seconds ? declared : null);
+  const seconds = durationSeconds(transcription);
+  return seconds > 0 ? seconds : null;
+}
+
+/** "first 10:00 of 2:14:03", or "first 10:00" when the full length is not known. */
+export function coverageLabel(partial: PartialCoverage, total: number | null): string {
+  const covered = `first ${formatDuration(partial.transcribed_seconds)}`;
+  return total === null ? covered : `${covered} of ${formatDuration(total)}`;
 }
 
 /**

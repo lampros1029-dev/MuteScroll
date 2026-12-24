@@ -22,8 +22,13 @@ export const UNLIMITED_ALLOWANCE_CREDITS = 1_000_000;
 const NO_LIMIT = Number.MAX_SAFE_INTEGER;
 
 export interface Hold {
-  /** Ends the hold: releases it and charges `creditsCharged` (0 for a failed or unused run). Idempotent. */
-  readonly settle: (creditsCharged: number) => Promise<void>;
+  /** Credits this run may use, its own hold included. Null when credits do not limit it. */
+  readonly availableCredits: number | null;
+  /**
+   * Ends the hold: releases it and charges `creditsCharged` (0 for a failed or unused run). Idempotent.
+   * Returns what was really charged, which is less when overlapping runs have spent the credits.
+   */
+  readonly settle: (creditsCharged: number) => Promise<number>;
 }
 
 export type HoldOutcome = { readonly ok: true; readonly hold: Hold } | { readonly ok: false; readonly resetAt: number };
@@ -57,6 +62,12 @@ export class Billing {
     return (await this.accountSnapshot(payerIdOf(caller), caller.plan, caller.unlimited)).remaining;
   }
 
+  /** Credits a run started now could use. Null when credits do not limit this caller. */
+  async available(caller: Caller): Promise<number | null> {
+    if (caller.kind === "account" && caller.unlimited) return null;
+    return this.remaining(caller);
+  }
+
   /**
    * Monthly allowance, period usage, and pack credits for a signed-in account. An unlimited account
    * reports `UNLIMITED_ALLOWANCE_CREDITS` in place of the plan's allowance; its usage counts
@@ -84,7 +95,13 @@ export class Billing {
 
   private holdAnonymous(clientKey: string): HoldOutcome {
     if (!this.deps.quota.tryReserve(clientKey)) return { ok: false, resetAt: this.deps.quota.resetAt(clientKey) };
-    const hold: Hold = { settle: async (creditsCharged) => this.deps.quota.settle(clientKey, creditsCharged) };
+    const hold: Hold = {
+      availableCredits: this.deps.quota.remaining(clientKey) + RUN_HOLD_CREDITS,
+      settle: async (creditsCharged) => {
+        this.deps.quota.settle(clientKey, creditsCharged);
+        return creditsCharged;
+      },
+    };
     return { ok: true, hold };
   }
 
@@ -104,21 +121,25 @@ export class Billing {
       now,
     });
     if (!reserved.ok) return { ok: false, resetAt: nextPeriodStart(now) };
-    const hold: Hold = {
-      settle: async (creditsCharged) => {
-        await this.deps.ledger.settle({
-          userId,
-          jobId,
-          runKey,
-          period,
-          reserved: RUN_HOLD_CREDITS,
-          charged: creditsCharged,
-          allowance,
-          now: this.deps.now(),
-        });
-      },
-    };
-    return { ok: true, hold };
+    const settle = (creditsCharged: number): Promise<number> =>
+      this.deps.ledger.settle({
+        userId,
+        jobId,
+        runKey,
+        period,
+        reserved: RUN_HOLD_CREDITS,
+        charged: creditsCharged,
+        allowance,
+        now: this.deps.now(),
+      });
+    try {
+      // Read after the reservation, so credits held by runs that are still open are not promised twice.
+      const left = creditsLeft(allowance, await this.deps.ledger.balance(userId, period));
+      return { ok: true, hold: { availableCredits: left + RUN_HOLD_CREDITS, settle } };
+    } catch (error) {
+      await settle(0).catch(() => undefined);
+      throw error;
+    }
   }
 
   /**
@@ -130,8 +151,9 @@ export class Billing {
     const period = unlimitedPeriodKey(now);
     await this.deps.ledger.reserve({ userId, jobId, runKey, period, credits: RUN_HOLD_CREDITS, allowance: NO_LIMIT, now });
     const hold: Hold = {
-      settle: async (creditsCharged) => {
-        await this.deps.ledger.settle({
+      availableCredits: null,
+      settle: (creditsCharged) =>
+        this.deps.ledger.settle({
           userId,
           jobId,
           runKey,
@@ -139,8 +161,7 @@ export class Billing {
           reserved: RUN_HOLD_CREDITS,
           charged: Math.max(0, creditsCharged),
           now: this.deps.now(),
-        });
-      },
+        }),
     };
     return { ok: true, hold };
   }

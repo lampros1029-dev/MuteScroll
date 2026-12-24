@@ -33,6 +33,21 @@ export interface OnScreenReference {
   phrase: string;
 }
 
+/** What ended a partial transcript: the longest one recording may be on the plan, or the credits left. */
+export type PartialLimit = "length" | "credits";
+
+/** A transcript that starts at the beginning and stops before the recording does. */
+export interface PartialCoverage {
+  transcribed_seconds: number;
+  /** Full length of the recording, or null when it is not known. */
+  total_seconds: number | null;
+  limited_by: PartialLimit;
+  /** True when sending the same link again would get more of it. Never true for an upload. */
+  can_continue: boolean;
+  /** The language the job was started with, when the API says. The same link in another language is another job. */
+  language?: string;
+}
+
 export interface Transcription {
   metadata: TranscriptMetadata;
   language: string | null;
@@ -42,6 +57,8 @@ export interface Transcription {
   uncertain_spans: UncertainSpan[];
   on_screen_references: OnScreenReference[];
   credits_charged: number;
+  /** Null for a whole recording. Absent from an API that has no partial transcripts, and from the samples. */
+  partial?: PartialCoverage | null;
 }
 
 /** An error the API (or the network) reported. `status` is 0 when no HTTP response arrived. */
