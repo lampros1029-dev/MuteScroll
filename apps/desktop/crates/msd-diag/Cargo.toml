@@ -9,3 +9,11 @@ publish.workspace = true
 msd-types = { path = "../msd-types" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+regex = "=1.13.2"
+tracing = { workspace = true }
+tracing-appender = "=0.2.6"
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["fmt", "std", "registry"] }
+zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Wdk_System_SystemServices", "Win32_UI_Input_KeyboardAndMouse"] }

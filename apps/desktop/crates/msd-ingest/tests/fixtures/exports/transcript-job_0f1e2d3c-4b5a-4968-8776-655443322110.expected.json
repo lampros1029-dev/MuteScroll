@@ -1,0 +1,34 @@
+{
+  "job_id": "job_0f1e2d3c-4b5a-4968-8776-655443322110",
+  "title": "Pricing interview",
+  "language": "en",
+  "duration_s": 125,
+  "source_url": "https://www.youtube.com/watch?v=Abc123XyZ_0",
+  "segments": [
+    {
+      "start_ms": 0,
+      "text": "Welcome back to the show.",
+      "speaker": null
+    },
+    {
+      "start_ms": 4200,
+      "text": "Today we talk about pricing and the 3.5% fee.",
+      "speaker": null
+    },
+    {
+      "start_ms": 12000,
+      "text": "We kept the words as they were said, and every answer shows where it was said in the recording, with a timestamp you can open.",
+      "speaker": null
+    },
+    {
+      "start_ms": 21500,
+      "text": "Costs went from 1,000 to 1,250 dollars & taxes <included>.",
+      "speaker": null
+    },
+    {
+      "start_ms": 95250,
+      "text": "Thanks for listening.",
+      "speaker": null
+    }
+  ]
+}

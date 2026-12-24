@@ -1,6 +1,9 @@
 /**
- * Phase 1 IPC contract. tauri-specta will overwrite this file at the freeze.
- * Command names match `src-tauri/src/main.rs`.
+ * IPC contract between the UI and the Rust core.
+ * Command names match `src-tauri/src/main.rs`. Field names match
+ * `crates/msd-types/src/api.rs` (snake_case). Optional fields are the ones the
+ * Rust lanes add as they fill command bodies; `adapters.ts` reads every result
+ * defensively so the UI keeps working while those bodies change.
  */
 
 export type NotImplemented = { command: string };
@@ -9,12 +12,40 @@ export type Library = {
   id: string;
   name: string;
   shared: boolean;
+  transcript_count?: number;
+  total_ms?: number | null;
+  languages?: string[];
+  updated_at?: string | null;
+  transcript_ids?: string[];
+  is_sample?: boolean;
+  /** "All transcripts": every transcript is in it and it cannot be deleted (lane L1). */
+  is_default?: boolean;
 };
+
+export type TranscriptStatus = "ready" | "embedding" | "needs_title" | "failed";
 
 export type Transcript = {
   id: string;
   title: string;
   language: string | null;
+  creator?: string | null;
+  duration_ms?: number | null;
+  source_url?: string | null;
+  method?: string | null;
+  job_id?: string | null;
+  added_at?: string | null;
+  libraries?: string[];
+  passages?: number;
+  status?: TranscriptStatus;
+  status_progress?: number | null;
+  timed?: boolean;
+  injection_flag?: boolean;
+  is_sample?: boolean;
+};
+
+export type UncertainSpan = {
+  text: string;
+  reason?: string;
 };
 
 export type Segment = {
@@ -23,11 +54,33 @@ export type Segment = {
   end_ms: number | null;
   speaker: string | null;
   text: string;
+  uncertain?: UncertainSpan[];
+};
+
+export type ImportOutcome = "added" | "updated" | "duplicate" | "rejected";
+
+export type ImportItem = {
+  file: string;
+  outcome: ImportOutcome;
+  transcript: Transcript | null;
+  reason: string | null;
+  passages: number | null;
+};
+
+export type ImportReport = {
+  items: ImportItem[];
+};
+
+export type DownloadsScan = {
+  files: string[];
 };
 
 export type SearchQuery = {
   query: string;
   library: string | null;
+  language?: string | null;
+  transcript_id?: string | null;
+  limit?: number;
 };
 
 export type SearchHit = {
@@ -35,23 +88,109 @@ export type SearchHit = {
   transcript_id: string;
   timestamp: string;
   text: string;
+  title?: string;
+  start_ms?: number | null;
+  end_ms?: number | null;
+  speaker?: string | null;
+  source_url?: string | null;
+  deep_link?: string | null;
+  score?: number | null;
+  bm25_rank?: number | null;
+  dense_rank?: number | null;
+  rerank_score?: number | null;
+  library_ids?: string[];
+  language?: string | null;
 };
+
+export type Confidence = "high" | "medium" | "low" | "none";
 
 export type SearchResponse = {
   results: SearchHit[];
   confidence: string;
   search_mode: string;
+  note?: string | null;
 };
 
 export type Citation = {
   transcript_id: string;
   timestamp: string;
   text: string;
+  n?: number;
+  title?: string;
+  start_ms?: number | null;
+  end_ms?: number | null;
+  source_url?: string | null;
+  deep_link?: string | null;
 };
 
 export type AnswerEvent = {
   kind: string;
   text: string | null;
+};
+
+/** Arguments the UI sends to `chat_ask`. Extra keys are ignored by Tauri. */
+export type ChatAskArgs = {
+  question: string;
+  chatbot: string | null;
+  library: string | null;
+  transcript_id: string | null;
+  request_id: string;
+  summary: boolean;
+};
+
+/** Payload of the `chat://delta` event. */
+export type ChatDelta = {
+  request_id?: string;
+  text: string;
+};
+
+export type AnswerBadge = {
+  /** `missing_source`, `number_not_found`, `number_other_source`, `unsupported`,
+   * `language_mismatch`, `low_confidence`, `stopped`, `timeout`. */
+  kind: string;
+  detail: string;
+  value: string | null;
+};
+
+/** Payload of the `chat://done` event, and the `chat_ask` result (lane L3 `ChatDone`). */
+export type ChatDone = {
+  request_id?: string;
+  answer?: string;
+  citations: Citation[];
+  label?: string | null;
+  confidence?: string | null;
+  refused?: boolean;
+  stopped?: boolean;
+  summary?: boolean;
+  flags?: string[];
+  badges?: AnswerBadge[];
+  error?: string | null;
+  /** `answered`, `refused`, `stopped`, `timeout`, `no_model`, `pick_transcript`, `empty`, `failed`. */
+  status?: string;
+  conversation_id?: string | null;
+  /** Refusals: up to 3 closest passages (low confidence). */
+  closest?: Citation[];
+  /** `pick_transcript`: the transcripts a summary request could mean. */
+  candidates?: Transcript[];
+  low_confidence?: boolean;
+};
+
+/** Payload of the `chat://progress` event (whole-transcript summaries). */
+export type ChatProgress = {
+  request_id?: string;
+  done: number;
+  total: number;
+};
+
+export type ChatTurn = {
+  id?: string;
+  conversation_id?: string | null;
+  label?: string | null;
+  question: string;
+  answer: string;
+  chatbot?: string | null;
+  citations?: Citation[];
+  created_at?: string | null;
 };
 
 export type ComponentState = {
@@ -62,16 +201,22 @@ export type ComponentState = {
   total?: number;
 };
 
+export type ChatbotVoice = "neutral" | "coach" | "teacher" | "researcher";
+
 export type ChatbotProfile = {
   id: string;
   name: string;
   description: string;
-  voice: "neutral" | "coach" | "teacher" | "researcher";
+  voice: ChatbotVoice;
   instructions: string;
   language: "auto" | "en" | "el";
   length: "short" | "normal" | "detailed";
   strictness: "strict" | "balanced";
   starters: string[];
+  libraries?: string[];
+  is_default?: boolean;
+  /** Core's note when the instructions are long for this PC's model. */
+  warning?: string | null;
 };
 
 export type ClientState = {
@@ -79,9 +224,58 @@ export type ClientState = {
   connected: boolean;
 };
 
+export type ConnectionLogEntry = {
+  client: string;
+  tool: string | null;
+  at: string | null;
+  allowed: boolean | null;
+  query_len: number | null;
+};
+
 export type DetectedClient = {
   id: string;
   found: boolean;
+  connected?: boolean;
+};
+
+export type ConnectPreview = {
+  summary: string;
+  snippet: string | null;
+  path: string | null;
+  method: string | null;
+  /** Lane L4: install link the assistant opens (`cursor://…`, `vscode:mcp/install?…`). */
+  url?: string | null;
+  /** Lane L4: the command Connect runs (Claude Code, Codex). */
+  command?: string | null;
+  /** Lane L4: the whole settings file before and after a file merge, when it could be read. */
+  before?: string | null;
+  after?: string | null;
+  /** Lane L4: names of the libraries the assistant will see. */
+  libraries?: string[];
+};
+
+export type ConnectResult = {
+  ok: boolean;
+  message: string | null;
+  snippet: string | null;
+  needs_restart: boolean;
+  /** An entry named `mutescroll-library` exists that this app did not write (lane L4). */
+  needs_confirm?: boolean;
+  path?: string | null;
+  /** Link or file the app opened for the assistant's own install flow. */
+  opened?: string | null;
+};
+
+/** `assistants_decide_client` result (lane L4): the switch, waiting client names, answers. */
+export type AssistantsState = {
+  allowed: boolean;
+  pending: string[];
+  clients: Record<string, boolean>;
+};
+
+export type SelfTestResult = {
+  ok: boolean;
+  notes: string[];
 };
 
 export type DiagReport = {
@@ -152,3 +346,130 @@ export const COMMANDS = [
 ] as const;
 
 export type CommandName = (typeof COMMANDS)[number];
+
+/**
+ * Lane L3: `chat_status` result. The Rust side also registers `chat_status`, `copy_answer`
+ * (answer + citation lines + AI footer) and `copy_cited_passages` (verbatim timestamped lines);
+ * add them to COMMANDS together with their mock cases (the mock switch is exhaustive).
+ */
+export type ChatModelStatus = {
+  ready: boolean;
+  model: string | null;
+  label: string | null;
+  context_tokens: number | null;
+  tier: string | null;
+  running: string | null;
+  queued: number;
+};
+
+/**
+ * Commands the UI may call that are not in the Phase 1 frozen list. Lanes add
+ * them by appending a path to `generate_handler!`. The UI calls them through
+ * `invokeOptional`, which falls back when the command is not registered yet.
+ */
+export const OPTIONAL_COMMANDS = [
+  "transcript_list",
+  "library_add_transcripts",
+  "import_sample",
+  "import_choose",
+  "chat_status",
+  "copy_answer",
+  "copy_cited_passages",
+  "runtime_status",
+] as const;
+
+export type OptionalCommandName = (typeof OPTIONAL_COMMANDS)[number];
+
+/** Tauri events the UI listens to. */
+export const EVENTS = {
+  chatDelta: "chat://delta",
+  chatDone: "chat://done",
+  chatProgress: "chat://progress",
+  chatSources: "chat://sources",
+  chatStatus: "chat://status",
+  appNavigate: "app://navigate",
+  importProgress: "import://progress",
+  componentsProgress: "components://progress",
+} as const;
+
+export type EventName = (typeof EVENTS)[keyof typeof EVENTS];
+
+/**
+ * Lane L2 (runtime). `components_*` rows carry these optional fields (Rust `ComponentState`),
+ * the `components://progress` event carries `ComponentProgress`, `system_probe` returns
+ * `SystemProbe`, and the optional `runtime_status` command returns `RuntimeStatus`.
+ * Extra command arguments: `components_move { id, dir }` moves every component to `dir`;
+ * `components_import_file { id, path }` accepts a file only if its SHA-256 matches;
+ * `components_start` without `id` queues every component; `repair_restore_backup { file? }`.
+ */
+export type ComponentRow = ComponentState & {
+  name?: string | null;
+  purpose?: string | null;
+  role?: "runtime" | "embed" | "chat" | "rerank" | "search" | null;
+  version?: string | null;
+  model_name?: string | null;
+  license?: string | null;
+  source_host?: string | null;
+  speed_bps?: number | null;
+  /** Present only after 5 s of measured throughput. */
+  eta_secs?: number | null;
+  error?: string | null;
+  folder?: string | null;
+};
+
+export type ComponentProgress = {
+  id: string;
+  /** queued, downloading, verifying, ready, paused, waiting, failed */
+  status: string;
+  received: number;
+  total: number;
+  progress?: number | null;
+  speed_bps?: number | null;
+  eta_secs?: number | null;
+  error?: string | null;
+};
+
+export type GpuInfo = {
+  name: string;
+  vendor_id: number;
+  device_id: number;
+  dedicated_vram_mb: number;
+  budget_mb?: number | null;
+  usage_mb?: number | null;
+  discrete: boolean;
+  software: boolean;
+};
+
+export type SystemProbe = {
+  memory_gb: number;
+  search_ready: boolean;
+  ram_total_mb: number;
+  ram_available_mb: number;
+  cpu_name: string;
+  physical_cores: number;
+  logical_cpus: number;
+  avx: boolean;
+  avx2: boolean;
+  avx512: boolean;
+  gpus: GpuInfo[];
+  /** t0 search only, t1 lite, t2 standard, t3 GPU */
+  tier: "t0" | "t1" | "t2" | "t3";
+  tier_reason: string;
+  /** Where answers run: "gpu" or "cpu". */
+  chat_device: string;
+  free_disk_bytes?: number | null;
+  emulated: boolean;
+  runtime_ready: boolean;
+  embed_ready: boolean;
+  answers_ready: boolean;
+};
+
+export type RuntimeStatus = {
+  /** stopped, waiting, starting, ready, failed, search-only */
+  embed: string;
+  chat: string;
+  chat_device: string;
+  chat_model?: string | null;
+  embed_model?: string | null;
+  message?: string | null;
+};

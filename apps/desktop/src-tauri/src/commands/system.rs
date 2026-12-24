@@ -1,23 +1,63 @@
-//! Portable probe until the Windows DXGI path can link.
+//! Hardware card and runtime status: RAM (GlobalMemoryStatusEx), CPU and features, graphics
+//! adapters with dedicated VRAM from DXGI, the tier (T0–T3) and where answers run.
 
-use msd_hw::probe;
-use serde::Serialize;
+use msd_components::{EMBED_ID, RUNTIME_ID, STARTER_ID};
+use msd_hw::tier::{self, Tier};
+use msd_types::api::{RuntimeStatus, SystemProbe};
 
-#[derive(Debug, Serialize)]
-pub struct ProbeResult {
-    pub memory_gb: u32,
-    pub search_ready: bool,
-    pub avx2: bool,
-    pub logical_cpus: usize,
+use crate::commands::components::manager;
+use crate::setup::data_root;
+
+pub fn probe_now() -> SystemProbe {
+    let hw = msd_hw::probe();
+    let root = data_root();
+    // The runtime's own choice (with hysteresis) wins once it has started.
+    let choice = msd_runtime::tier_choice().unwrap_or_else(|| {
+        let history = tier::load_history(root);
+        tier::choose_tier(&hw, &history, false).0
+    });
+    let runtime = msd_runtime::status();
+    let chat_device = match runtime.chat_device.as_str() {
+        "gpu" | "cpu" if runtime.chat != "waiting" => runtime.chat_device.clone(),
+        _ => match msd_hw::bench::load(root) {
+            Some(bench) if choice.tier == Tier::T3 && !bench.chosen.is_empty() => bench.chosen,
+            _ if choice.tier == Tier::T3 => "gpu".to_string(),
+            _ => "cpu".to_string(),
+        },
+    };
+    let components = manager();
+    let folder = components.layout().root;
+    SystemProbe {
+        memory_gb: hw.ram_total_gb(),
+        search_ready: true,
+        ram_total_mb: hw.ram_total_mb,
+        ram_available_mb: hw.ram_available_mb,
+        cpu_name: hw.cpu_name.clone(),
+        physical_cores: hw.physical_cores,
+        logical_cpus: hw.logical_cpus,
+        avx: hw.avx,
+        avx2: hw.avx2,
+        avx512: hw.avx512,
+        gpus: hw.gpus.clone(),
+        tier: choice.tier.key().to_string(),
+        tier_reason: choice.reason,
+        chat_device,
+        free_disk_bytes: msd_hw::free_disk_bytes(&folder),
+        emulated: hw.emulated,
+        runtime_ready: components.is_ready(RUNTIME_ID),
+        embed_ready: components.is_ready(EMBED_ID),
+        answers_ready: components.is_ready(STARTER_ID),
+    }
 }
 
+/// `system_probe`: about 0.1 s (DXGI and CPUID); no admin rights.
+#[tauri::command(async)]
+pub fn system_probe() -> Result<SystemProbe, String> {
+    Ok(probe_now())
+}
+
+/// `runtime_status`: what the embed and chat servers are doing.
 #[tauri::command]
-pub fn system_probe() -> Result<ProbeResult, String> {
-    let hw = probe();
-    Ok(ProbeResult {
-        memory_gb: 0,
-        search_ready: true,
-        avx2: hw.avx2,
-        logical_cpus: hw.logical_cpus,
-    })
+pub fn runtime_status() -> Result<RuntimeStatus, String> {
+    Ok(msd_runtime::status())
 }

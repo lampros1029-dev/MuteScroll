@@ -79,6 +79,16 @@ impl CatalogStore {
         let conn = Connection::open(&path).map_err(|err| err.to_string())?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|err| err.to_string())?;
+        Self::init(conn, path)
+    }
+
+    /// A private in-memory catalog (tests and `Engine::new`); nothing touches the disk.
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory().map_err(|err| err.to_string())?;
+        Self::init(conn, PathBuf::from(":memory:"))
+    }
+
+    fn init(conn: Connection, path: PathBuf) -> Result<Self, String> {
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|err| err.to_string())?;
         conn.execute_batch(CATALOG_SCHEMA)
@@ -205,7 +215,7 @@ impl CatalogStore {
         title: &str,
     ) -> Result<ConversationRecord, String> {
         let now = now_ms();
-        let id = format!("cv_{now}");
+        let id = format!("cv_{now}_{}", next_seq());
         let title = if title.trim().is_empty() {
             "Ask my transcripts".to_string()
         } else {
@@ -398,7 +408,7 @@ impl CatalogStore {
         confidence: &str,
     ) -> Result<MessageRecord, String> {
         let message = MessageRecord {
-            id: format!("msg-{}-{}", now_ms(), role),
+            id: format!("msg-{}-{}-{}", now_ms(), role, next_seq()),
             conversation_id: conversation_id.to_string(),
             role: role.to_string(),
             text: text.to_string(),
@@ -452,6 +462,13 @@ fn chatbot_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatbotRecord> 
             .unwrap_or_else(|| "balanced".into()),
         starters: serde_json::from_str(&starters_raw).unwrap_or_default(),
     })
+}
+
+/// Process-wide counter so ids created in the same millisecond never collide.
+fn next_seq() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 fn now_ms() -> i64 {

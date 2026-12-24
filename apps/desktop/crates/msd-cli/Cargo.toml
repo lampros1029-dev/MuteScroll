@@ -12,3 +12,5 @@ path = "src/main.rs"
 [dependencies]
 msd-types = { path = "../msd-types" }
 msd-engine = { path = "../msd-engine" }
+msd-mcp = { path = "../msd-mcp" }
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "io-std"] }

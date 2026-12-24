@@ -1,61 +1,81 @@
-//! Transcript metadata and segment reads from the in-memory engine.
+//! Transcripts: list, details, read (whole or a range), retitle and delete. Text is verbatim.
 
-use msd_types::api::{Segment, Transcript};
+use msd_types::api::{ReadRange, Segment, Transcript, TranscriptText};
 
 use crate::setup::engine;
 
-#[tauri::command]
+fn busy() -> String {
+    "The library is busy. Try again.".to_string()
+}
+
+fn required(id: Option<String>) -> Result<String, String> {
+    id.map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "Choose a transcript first.".to_string())
+}
+
+/// Transcripts of one library (id or name), or all of them, ordered by title.
+#[tauri::command(async)]
+pub fn transcript_list(library: Option<String>) -> Result<Vec<Transcript>, String> {
+    engine()
+        .lock()
+        .map_err(|_| busy())?
+        .transcripts(library.as_deref())
+}
+
+#[tauri::command(async)]
 pub fn transcript_get(id: Option<String>) -> Result<Transcript, String> {
-    let guard = engine()
+    let id = required(id)?;
+    engine()
         .lock()
-        .map_err(|_| "Library is busy. Try again.".to_string())?;
-    let list = guard.list_transcripts();
-    let wanted = id.unwrap_or_default();
-    let found = list
-        .iter()
-        .find(|item| item.0 == wanted)
-        .or_else(|| list.first())
-        .ok_or_else(|| "No transcript is loaded.".to_string())?;
-    Ok(Transcript {
-        id: found.0.clone(),
-        title: found.1.clone(),
-        language: found.2.clone(),
-    })
+        .map_err(|_| busy())?
+        .transcript(&id)?
+        .ok_or_else(|| "This transcript is no longer in your library.".to_string())
 }
 
-#[tauri::command]
-pub fn transcript_update_meta(id: Option<String>) -> Result<Transcript, String> {
-    transcript_get(id)
-}
-
-#[tauri::command]
-pub fn transcript_read(id: Option<String>) -> Result<Vec<Segment>, String> {
-    let guard = engine()
+/// Set the title (an empty title restores the one from the file).
+#[tauri::command(async)]
+pub fn transcript_update_meta(
+    id: Option<String>,
+    title: Option<String>,
+) -> Result<Transcript, String> {
+    let id = required(id)?;
+    let title = title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    engine()
         .lock()
-        .map_err(|_| "Library is busy. Try again.".to_string())?;
-    let transcript_id = id.unwrap_or_default();
-    let segments = guard
-        .read_transcript(&transcript_id)
-        .or_else(|| {
-            guard
-                .list_transcripts()
-                .first()
-                .and_then(|item| guard.read_transcript(&item.0))
-        })
-        .unwrap_or_default();
-    Ok(segments
-        .into_iter()
-        .map(|segment| Segment {
-            idx: segment.idx,
-            start_ms: segment.start_ms,
-            end_ms: segment.end_ms,
-            speaker: segment.speaker,
-            text: segment.text,
-        })
-        .collect())
+        .map_err(|_| busy())?
+        .set_transcript_title(&id, title.as_deref())
 }
 
-#[tauri::command]
-pub fn transcript_delete() -> Result<bool, String> {
-    Ok(true)
+/// Segments for the reader. Optional range: `from_ms`/`to_ms` or `from_idx`/`to_idx`.
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn transcript_read(
+    id: Option<String>,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    from_idx: Option<u32>,
+    to_idx: Option<u32>,
+) -> Result<Vec<Segment>, String> {
+    let id = required(id)?;
+    let range = ReadRange {
+        from_ms,
+        to_ms,
+        from_idx,
+        to_idx,
+        max_chars: None,
+    };
+    let text: TranscriptText = engine()
+        .lock()
+        .map_err(|_| busy())?
+        .read_transcript_range(&id, &range)?;
+    Ok(text.segments)
+}
+
+/// Delete from every index, the vectors and the source copy. Returns false for unknown ids.
+#[tauri::command(async)]
+pub fn transcript_delete(id: Option<String>) -> Result<bool, String> {
+    let id = required(id)?;
+    engine().lock().map_err(|_| busy())?.delete_transcript(&id)
 }

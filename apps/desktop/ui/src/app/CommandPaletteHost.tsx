@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { CommandPalette } from "@astryxdesign/core/CommandPalette";
 import { createStaticSource } from "@astryxdesign/core/Typeahead";
-import { copy } from "../copy/en";
+import { useCopy, type Copy } from "../copy";
 
 export type PaletteAction = {
   id: string;
@@ -14,7 +14,8 @@ type CommandPaletteHostProps = {
   onChoose: (id: string) => void;
 };
 
-const ACTIONS: PaletteAction[] = [
+export function paletteActions(copy: Copy): PaletteAction[] {
+  return [
   { id: "home", label: copy.navHome },
   { id: "add", label: copy.navAdd },
   { id: "search", label: copy.navSearch },
@@ -26,10 +27,12 @@ const ACTIONS: PaletteAction[] = [
   { id: "help", label: copy.navHelp },
   { id: "settings", label: copy.navSettings },
   { id: "repair", label: copy.repairTitle },
-];
+  ];
+}
 
 export function CommandPaletteHost({ isOpen, onOpenChange, onChoose }: CommandPaletteHostProps) {
-  const searchSource = useMemo(() => createStaticSource(ACTIONS), []);
+  const copy = useCopy();
+  const searchSource = useMemo(() => createStaticSource(paletteActions(copy)), [copy]);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {

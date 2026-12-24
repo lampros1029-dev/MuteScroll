@@ -1,4 +1,5 @@
-//! Frozen after Phase 1. Command bodies live in `commands/<area>.rs`.
+//! MuteScroll Desktop entry point. Command bodies live in `commands/<area>.rs`; lanes only
+//! append their command paths to `generate_handler!`. Startup lives in `setup.rs` (lane L5).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge_update;
@@ -11,7 +12,19 @@ mod tray;
 mod update;
 
 fn main() {
-    tauri::Builder::default()
+    let args: Vec<String> = std::env::args().collect();
+    let launch = setup::Launch::from_args(&args);
+    setup::boot(&launch);
+    let app = tauri::Builder::default()
+        // Single instance first: a second launch hands its arguments over and exits.
+        .plugin(tauri_plugin_single_instance::init(
+            setup::on_second_instance,
+        ))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .setup(move |app| setup::on_setup(app, launch))
+        .on_window_event(setup::on_window_event)
         .invoke_handler(tauri::generate_handler![
             commands::library::library_list,
             commands::library::library_create,
@@ -67,7 +80,16 @@ fn main() {
             commands::repair::repair_reset_settings,
             commands::repair::repair_safe_mode,
             commands::open_external::open_external,
+            commands::chat::chat_status,
+            commands::copy::copy_answer,
+            commands::copy::copy_cited_passages,
+            commands::transcript::transcript_list,
+            commands::library::library_add_transcripts,
+            commands::import::import_sample,
+            commands::import::import_choose,
+            commands::system::runtime_status,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running MuteScroll Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while starting MuteScroll Desktop");
+    app.run(setup::on_run_event);
 }

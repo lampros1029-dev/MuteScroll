@@ -77,7 +77,7 @@ fn parse_cues(text: &str) -> Vec<Cue> {
 fn split_timing(line: &str) -> Option<(u64, u64)> {
     let (left, right) = line.split_once("-->")?;
     let start = parse_timestamp_ms(left.trim())?;
-    let end_raw = right.trim().split_whitespace().next()?;
+    let end_raw = right.split_whitespace().next()?;
     let end = parse_timestamp_ms(end_raw)?;
     Some((start, end))
 }

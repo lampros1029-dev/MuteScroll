@@ -9,9 +9,34 @@ publish.workspace = true
 name = "msd_bridge"
 path = "src/lib.rs"
 
+# What assistants run: `mutescroll-desktop-mcp.exe stdio --managed-by=mutescroll-desktop`.
 [[bin]]
-name = "msd-bridge"
+name = "mutescroll-desktop-mcp"
 path = "src/main.rs"
+
+[features]
+# Development and unsigned builds: a pipe server whose image path does not match the installed
+# app is accepted with a warning on stderr. Never enabled in release builds.
+dev-unsigned = []
 
 [dependencies]
 msd-types = { path = "../msd-types" }
+msd-clientcfg = { path = "../msd-clientcfg" }
+serde_json = { workspace = true }
+tokio = { version = "=1.54.2", features = ["rt", "net", "io-util", "io-std", "time", "macros", "sync"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Threading",
+  "Win32_System_Pipes",
+  "Win32_System_Console",
+  "Win32_System_Registry",
+  "Win32_Storage_FileSystem",
+] }
+
+[dev-dependencies]
+msd-mcp = { path = "../msd-mcp", default-features = false }
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "process"] }

@@ -1,0 +1,463 @@
+/**
+ * Download-panel model. Mirrors `ComponentState` and `ComponentProgress` in
+ * `crates/msd-types/src/api.rs` (lane L2) and reads every field defensively,
+ * so the panel works with today's mock rows and with the real manager.
+ */
+import { formatBytes, formatDuration, formatSpeed, percentOf } from "./format";
+import { fill, type ShellStrings } from "./strings";
+import type { UiLanguage } from "../theme";
+
+export type ComponentStatus =
+  | "queued"
+  | "downloading"
+  | "verifying"
+  | "ready"
+  | "paused"
+  | "waiting"
+  | "failed";
+
+export type ComponentRole = "runtime" | "embed" | "chat" | "rerank" | "other";
+
+export type ComponentRow = {
+  id: string;
+  status: ComponentStatus;
+  progress: number;
+  received: number;
+  total: number;
+  name: string | null;
+  purpose: string | null;
+  role: ComponentRole;
+  version: string | null;
+  modelName: string | null;
+  license: string | null;
+  sourceHost: string | null;
+  speedBps: number | null;
+  etaSecs: number | null;
+  error: string | null;
+  folder: string | null;
+};
+
+/** Payload of the `components://progress` event. */
+export type ComponentProgressEvent = {
+  id: string;
+  status: string;
+  received: number;
+  total: number;
+  progress?: number | null;
+  speed_bps?: number | null;
+  eta_secs?: number | null;
+  error?: string | null;
+};
+
+const STATUSES: readonly ComponentStatus[] = [
+  "queued",
+  "downloading",
+  "verifying",
+  "ready",
+  "paused",
+  "waiting",
+  "failed",
+];
+
+function record(raw: unknown): Record<string, unknown> | null {
+  return raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : null;
+}
+
+function str(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+function num(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+export function toStatus(value: unknown): ComponentStatus {
+  if (value === "waiting_for_internet") {
+    return "waiting";
+  }
+  return STATUSES.includes(value as ComponentStatus) ? (value as ComponentStatus) : "queued";
+}
+
+/** Role from the row, else from the ids the early mocks used. */
+export function toRole(role: unknown, id: string): ComponentRole {
+  if (role === "runtime" || role === "embed" || role === "chat" || role === "rerank") {
+    return role;
+  }
+  const lower = id.toLowerCase();
+  if (lower === "embed" || lower.includes("embed")) {
+    return "embed";
+  }
+  if (lower === "answers" || lower.includes("chat") || lower.includes("qwen") || lower.includes("gemma")) {
+    return "chat";
+  }
+  if (lower.includes("llama") || lower.includes("runtime")) {
+    return "runtime";
+  }
+  if (lower.includes("rerank")) {
+    return "rerank";
+  }
+  return "other";
+}
+
+/**
+ * One row. Returns null for the legacy "search" pseudo-row (search is built
+ * in and never downloads) and for anything without an id.
+ */
+export function toComponentRow(raw: unknown): ComponentRow | null {
+  const item = record(raw);
+  const id = item ? str(item.id) : null;
+  if (!item || !id || id === "search" || item.role === "search") {
+    return null;
+  }
+  const received = num(item.received) ?? 0;
+  const total = num(item.total) ?? 0;
+  const status = toStatus(item.status);
+  const progress =
+    status === "ready" ? 100 : (num(item.progress) ?? (total > 0 ? percentOf(received, total) : 0));
+  return {
+    id,
+    status,
+    progress: Math.min(100, Math.round(progress)),
+    received: status === "ready" && total > 0 ? total : received,
+    total,
+    name: str(item.name),
+    purpose: str(item.purpose),
+    role: toRole(item.role, id),
+    version: str(item.version),
+    modelName: str(item.model_name),
+    license: str(item.license),
+    sourceHost: str(item.source_host),
+    speedBps: num(item.speed_bps),
+    etaSecs: num(item.eta_secs),
+    error: str(item.error),
+    folder: str(item.folder),
+  };
+}
+
+export function toComponentRows(raw: unknown): ComponentRow[] {
+  if (!Array.isArray(raw)) {
+    const single = toComponentRow(raw);
+    return single ? [single] : [];
+  }
+  return raw.map(toComponentRow).filter((row): row is ComponentRow => row !== null);
+}
+
+export function toProgressEvent(raw: unknown): ComponentProgressEvent | null {
+  const item = record(raw);
+  const id = item ? str(item.id) : null;
+  if (!item || !id) {
+    return null;
+  }
+  return {
+    id,
+    status: typeof item.status === "string" ? item.status : "downloading",
+    received: num(item.received) ?? 0,
+    total: num(item.total) ?? 0,
+    progress: num(item.progress),
+    speed_bps: num(item.speed_bps),
+    eta_secs: num(item.eta_secs),
+    error: str(item.error),
+  };
+}
+
+/** Merges one progress event into the rows. Unknown ids are ignored. */
+export function applyProgress(rows: ComponentRow[], event: ComponentProgressEvent): ComponentRow[] {
+  return rows.map((row) => {
+    if (row.id !== event.id) {
+      return row;
+    }
+    const status = toStatus(event.status);
+    const total = event.total > 0 ? event.total : row.total;
+    const received = status === "ready" && total > 0 ? total : event.received;
+    const progress =
+      status === "ready" ? 100 : (event.progress ?? (total > 0 ? percentOf(received, total) : row.progress));
+    const moving = status === "downloading";
+    return {
+      ...row,
+      status,
+      total,
+      received,
+      progress: Math.min(100, Math.round(progress)),
+      speedBps: moving ? (event.speed_bps ?? row.speedBps) : null,
+      etaSecs: moving ? (event.eta_secs ?? null) : null,
+      error: status === "failed" ? (event.error ?? row.error) : null,
+    };
+  });
+}
+
+type Sample = { start: number; received: number; last: number; lastReceived: number };
+
+/**
+ * Measures throughput when the backend does not send `speed_bps` (the browser
+ * mock). A time left appears only after 5 s of measured throughput (6.7).
+ */
+export class ThroughputMeter {
+  private samples = new Map<string, Sample>();
+
+  observe(rows: ComponentRow[], now: number): ComponentRow[] {
+    return rows.map((row) => {
+      if (row.status !== "downloading") {
+        this.samples.delete(row.id);
+        return row;
+      }
+      let sample = this.samples.get(row.id);
+      if (!sample || row.received < sample.lastReceived) {
+        sample = { start: now, received: row.received, last: now, lastReceived: row.received };
+        this.samples.set(row.id, sample);
+      } else {
+        sample.last = now;
+        sample.lastReceived = row.received;
+      }
+      if (row.speedBps !== null) {
+        return row;
+      }
+      const elapsed = (sample.last - sample.start) / 1000;
+      if (elapsed < 1) {
+        return row;
+      }
+      const speed = (sample.lastReceived - sample.received) / elapsed;
+      if (!(speed > 0)) {
+        return row;
+      }
+      const eta = elapsed >= 5 && row.total > row.received ? (row.total - row.received) / speed : null;
+      return { ...row, speedBps: Math.round(speed), etaSecs: eta === null ? null : Math.round(eta) };
+    });
+  }
+}
+
+export type PanelSummary = {
+  total: number;
+  received: number;
+  percent: number;
+  remaining: number;
+  etaSecs: number | null;
+  active: ComponentRow | null;
+  busy: boolean;
+  allReady: boolean;
+  anyFailed: boolean;
+  anyPaused: boolean;
+  anyWaiting: boolean;
+  chatReady: boolean;
+  embedReady: boolean;
+  chatPercent: number | null;
+  chatStatus: ComponentStatus | null;
+};
+
+export function isBusy(status: ComponentStatus): boolean {
+  return status === "downloading" || status === "verifying" || status === "waiting";
+}
+
+/**
+ * A setup is under way when something moves, waits, is paused or failed, or
+ * holds part of a file. Rows that are only ready or untouched mean it is not.
+ */
+export function setupStarted(rows: ComponentRow[]): boolean {
+  return rows.some(
+    (row) =>
+      isBusy(row.status) ||
+      row.status === "paused" ||
+      row.status === "failed" ||
+      (row.status === "queued" && row.received > 0),
+  );
+}
+
+/** Header numbers for the download panel and the status footer. */
+export function summarize(rows: ComponentRow[]): PanelSummary {
+  const total = rows.reduce((sum, row) => sum + row.total, 0);
+  const received = rows.reduce((sum, row) => sum + Math.min(row.received, row.total || row.received), 0);
+  const remaining = rows
+    .filter((row) => row.status !== "ready")
+    .reduce((sum, row) => sum + Math.max(0, row.total - row.received), 0);
+  const active = rows.find((row) => row.status === "downloading") ?? null;
+  const speed = active?.speedBps ?? null;
+  // The queue runs one file at a time, so the time left is what is still to
+  // fetch at the measured speed — shown only once the active row has a time.
+  const etaSecs =
+    active && active.etaSecs !== null && speed && speed > 0 ? Math.round(remaining / speed) : null;
+  const chat = rows.filter((row) => row.role === "chat");
+  const chatRow = chat.find((row) => row.status === "ready") ?? chat[0] ?? null;
+  const embed = rows.filter((row) => row.role === "embed");
+  const runtime = rows.filter((row) => row.role === "runtime");
+  const runtimeReady = runtime.length === 0 || runtime.some((row) => row.status === "ready");
+  return {
+    total,
+    received,
+    percent: percentOf(received, total),
+    remaining,
+    etaSecs,
+    active,
+    busy: rows.some((row) => isBusy(row.status)),
+    allReady: rows.length > 0 && rows.every((row) => row.status === "ready"),
+    anyFailed: rows.some((row) => row.status === "failed"),
+    anyPaused: rows.some((row) => row.status === "paused"),
+    anyWaiting: rows.some((row) => row.status === "waiting"),
+    chatReady: runtimeReady && chat.some((row) => row.status === "ready"),
+    embedReady: runtimeReady && embed.some((row) => row.status === "ready"),
+    chatPercent: chatRow ? chatRow.progress : null,
+    chatStatus: chatRow ? chatRow.status : null,
+  };
+}
+
+/** Plain name for a row, in the UI language (D11 model names go in details). */
+export function rowName(row: ComponentRow, s: ShellStrings, language: UiLanguage): string {
+  if (language === "en" && row.name) {
+    return row.name;
+  }
+  switch (row.role) {
+    case "runtime":
+      return s.roleRuntime;
+    case "embed":
+      return s.roleEmbed;
+    case "chat":
+      return row.name && /larger|tier|4b|e4b/i.test(`${row.name} ${row.id}`) ? s.roleChatLarger : s.roleChat;
+    case "rerank":
+      return s.roleRerank;
+    default:
+      return row.name ?? s.roleOther;
+  }
+}
+
+export function rowPurpose(row: ComponentRow, s: ShellStrings, language: UiLanguage): string | null {
+  if (language === "en" && row.purpose) {
+    return row.purpose;
+  }
+  switch (row.role) {
+    case "runtime":
+      return s.purposeRuntime;
+    case "embed":
+      return s.purposeEmbed;
+    case "chat":
+      return s.purposeChat;
+    case "rerank":
+      return s.purposeRerank;
+    default:
+      return row.purpose;
+  }
+}
+
+/** "Qwen3.5-2B · Apache-2.0 · 1.3 GB · From huggingface.co" */
+export function rowDetails(row: ComponentRow, s: ShellStrings, language: UiLanguage): string {
+  const parts: string[] = [];
+  if (row.modelName) {
+    parts.push(row.modelName);
+  } else if (row.version) {
+    parts.push(row.version);
+  }
+  if (row.license) {
+    parts.push(row.license);
+  }
+  if (row.total > 0) {
+    parts.push(formatBytes(row.total, language));
+  }
+  if (row.sourceHost) {
+    parts.push(fill(s.compSource, { host: row.sourceHost }));
+  }
+  return parts.join(" · ");
+}
+
+/** "Downloading 43% · 12.4 MB/s · 1 min 10 s left", "Paused", "Failed: reason". */
+export function statusText(row: ComponentRow, s: ShellStrings, language: UiLanguage): string {
+  switch (row.status) {
+    case "queued":
+      return row.received > 0 ? s.stQueued : s.stNotDownloaded;
+    case "downloading": {
+      const parts = [fill(s.stDownloading, { pct: row.progress })];
+      if (row.speedBps) {
+        parts.push(formatSpeed(row.speedBps, language));
+      }
+      if (row.etaSecs !== null) {
+        parts.push(fill(s.stLeft, { time: formatDuration(row.etaSecs, language) }));
+      }
+      return parts.join(" · ");
+    }
+    case "verifying":
+      return s.stVerifying;
+    case "ready":
+      return s.stReady;
+    case "paused":
+      return row.progress > 0 ? `${s.stPaused} · ${row.progress}%` : s.stPaused;
+    case "waiting":
+      return s.stWaiting;
+    case "failed":
+      return row.error ? fill(s.stFailedReason, { reason: row.error }) : s.stFailed;
+  }
+}
+
+export type StatusTone = "success" | "warning" | "error" | "accent" | "neutral";
+
+export function statusTone(status: ComponentStatus): StatusTone {
+  switch (status) {
+    case "ready":
+      return "success";
+    case "failed":
+      return "error";
+    case "paused":
+    case "waiting":
+      return "warning";
+    case "downloading":
+    case "verifying":
+      return "accent";
+    default:
+      return "neutral";
+  }
+}
+
+export type RowAction = "start" | "pause" | "resume" | "cancel" | "retry";
+
+/** Buttons shown on a row; the menu (verify, remove, folder, source) is separate. */
+export function rowActions(row: ComponentRow): RowAction[] {
+  switch (row.status) {
+    case "queued":
+      return row.received > 0 ? ["resume", "cancel"] : ["start"];
+    case "downloading":
+      return ["pause", "cancel"];
+    case "paused":
+      return ["resume", "cancel"];
+    case "waiting":
+      return ["cancel"];
+    case "failed":
+      return ["retry"];
+    default:
+      return [];
+  }
+}
+
+export function canRemove(row: ComponentRow): boolean {
+  return row.status === "ready" || (row.status !== "downloading" && row.status !== "verifying" && row.received > 0);
+}
+
+export type AnswersStatus = { variant: "success" | "warning" | "error" | "neutral"; label: string };
+
+/** The answers line of the status footer. Null before the components list has loaded. */
+export function answersStatus(rows: ComponentRow[], summary: PanelSummary, s: ShellStrings): AnswersStatus | null {
+  if (rows.length === 0) {
+    return null;
+  }
+  if (summary.anyFailed) {
+    return { variant: "error", label: s.statusFailed };
+  }
+  if (summary.chatReady) {
+    return { variant: "success", label: s.statusAnswersReady };
+  }
+  if (summary.anyPaused && !summary.busy) {
+    return { variant: "warning", label: s.statusPaused };
+  }
+  if (summary.anyWaiting) {
+    return { variant: "warning", label: s.statusWaiting };
+  }
+  return { variant: "neutral", label: s.statusAnswersLater };
+}
+
+/** The download mini-meter ("Setting up · 43%"), shown while a setup is under way. */
+export function downloadMeter(rows: ComponentRow[], summary: PanelSummary, s: ShellStrings): string | null {
+  if (!setupStarted(rows) || summary.allReady) {
+    return null;
+  }
+  // Everything is fetched and only the fingerprint checks remain: say so instead of "100%".
+  if (summary.remaining === 0 && rows.some((row) => row.status === "verifying")) {
+    return s.statusVerifying;
+  }
+  return fill(s.statusSettingUp, { pct: summary.percent });
+}

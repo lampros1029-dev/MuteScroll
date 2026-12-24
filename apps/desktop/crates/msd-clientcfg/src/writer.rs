@@ -1,27 +1,41 @@
-//! Client config writer stubs. Plans describe what Connect would change.
-//! Tests write only under a caller-supplied directory, never the operator's real configs.
+//! Per-assistant connect, undo and uninstall cleanup.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::cli::{claude_code_add, codex_add};
-use crate::merge::{merge_claude_desktop, merge_cursor, merge_vscode};
+use crate::cli::{
+    claude_add_args, claude_add_display, claude_get_args, claude_remove_args, find_claude,
+    CommandRunner, SystemRunner,
+};
+use crate::detect::{claude_desktop_running, config_path};
+use crate::fileio::{backup, encode, read_config, replace_atomically, sha256_hex, Retry};
+use crate::journal::{clients_dir, Journal, JournalEntry};
+use crate::{jsonedit, tomledit, CfgError, UserDirs, MARKER_ARG, SERVER_KEY};
 
-pub const SERVER_KEY: &str = "mutescroll-library";
-pub const MANAGED_BY: &str = "mutescroll-desktop";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ClientId {
     ClaudeCode,
     Codex,
     Cursor,
+    #[serde(rename = "vscode")]
     VsCode,
     ClaudeDesktop,
 }
 
 impl ClientId {
+    pub const ALL: [ClientId; 5] = [
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::Cursor,
+        Self::VsCode,
+        Self::ClaudeDesktop,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
@@ -31,156 +45,153 @@ impl ClientId {
             Self::ClaudeDesktop => "claude-desktop",
         }
     }
+
+    /// Accepts the ids above, plus `claude` (the UI's Claude card is Claude Code).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "claude-code" | "claude" | "claudecode" => Some(Self::ClaudeCode),
+            "codex" => Some(Self::Codex),
+            "cursor" => Some(Self::Cursor),
+            "vscode" | "vs-code" | "code" => Some(Self::VsCode),
+            "claude-desktop" | "claudedesktop" => Some(Self::ClaudeDesktop),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Cursor => "Cursor",
+            Self::VsCode => "VS Code",
+            Self::ClaudeDesktop => "Claude Desktop",
+        }
+    }
+
+    /// `clientInfo.name` values this assistant sends, approved when the user connects it in
+    /// the app (other names still get the "Allow «X»?" question).
+    pub fn client_info_names(self) -> &'static [&'static str] {
+        match self {
+            Self::ClaudeCode => &["claude-code"],
+            Self::Codex => &["codex-mcp-client", "codex"],
+            Self::Cursor => &["cursor-vscode", "cursor"],
+            Self::VsCode => &["visual studio code", "vscode"],
+            Self::ClaudeDesktop => &["claude-ai", "claude desktop"],
+        }
+    }
+
+    fn json_parents(self) -> &'static [&'static str] {
+        match self {
+            Self::VsCode => &["servers"],
+            _ => &["mcpServers"],
+        }
+    }
+
+    /// VS Code's `mcp.json` is JSONC; the others are strict JSON.
+    fn allows_comments(self) -> bool {
+        matches!(self, Self::VsCode)
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WriteKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    /// The vendor CLI adds the entry (Claude Code).
     Cli,
+    /// We merge our entry into the config file (Codex).
+    FileMerge,
+    /// The vendor's install link shows its own consent (Cursor, VS Code).
     Deeplink,
-    JsonMerge,
+    /// The vendor opens our `.mcpb` bundle (Claude Desktop).
     Bundle,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WritePlan {
-    pub client: ClientId,
-    pub kind: WriteKind,
-    pub preview: String,
-    pub relative_config: Option<&'static str>,
+/// What Connect would do, for "Show what will change".
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Plan {
+    pub client: String,
+    pub label: String,
+    pub method: Method,
+    /// Exact entry, block or command line that will be added.
+    pub entry: String,
+    /// Config file edited (or the fallback file for deeplinks and bundles).
+    pub target: Option<String>,
+    /// Install link (Cursor, VS Code).
+    pub url: Option<String>,
+    /// Command line (Claude Code).
+    pub command: Option<String>,
 }
 
-pub fn stdio_entry(bridge_path: &str) -> Value {
-    json!({
-        "type": "stdio",
-        "command": bridge_path,
-        "args": ["stdio", format!("--managed-by={MANAGED_BY}")]
-    })
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Applied {
+    pub client: String,
+    pub path: Option<String>,
+    pub backup: Option<String>,
+    /// False when the entry was already exactly right.
+    pub changed: bool,
 }
 
-pub fn plan(client: ClientId, bridge_path: &str) -> WritePlan {
-    match client {
-        ClientId::ClaudeCode => WritePlan {
-            client,
-            kind: WriteKind::Cli,
-            preview: claude_code_add(bridge_path),
-            relative_config: None,
-        },
-        ClientId::Codex => WritePlan {
-            client,
-            kind: WriteKind::Cli,
-            preview: format!(
-                "{}\n# startup_timeout_sec = 20\n# tool_timeout_sec = 60\n",
-                codex_add(bridge_path)
-            ),
-            relative_config: Some(".codex/config.toml"),
-        },
-        ClientId::Cursor => WritePlan {
-            client,
-            kind: WriteKind::Deeplink,
-            preview: cursor_deeplink(bridge_path),
-            relative_config: Some(".cursor/mcp.json"),
-        },
-        ClientId::VsCode => WritePlan {
-            client,
-            kind: WriteKind::Deeplink,
-            preview: vscode_deeplink(bridge_path),
-            relative_config: Some("Code/User/mcp.json"),
-        },
-        ClientId::ClaudeDesktop => WritePlan {
-            client,
-            kind: WriteKind::Bundle,
-            preview: "mutescroll-desktop.mcpb".to_string(),
-            relative_config: Some("Claude/claude_desktop_config.json"),
-        },
-    }
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UndoOutcome {
+    pub client: String,
+    pub restored_backup: bool,
+    pub removed_entry: bool,
+    pub deleted_file: bool,
 }
 
-pub fn merge_for(client: ClientId, existing: &Value, bridge_path: &str) -> Value {
-    match client {
-        ClientId::Cursor => merge_cursor(existing, bridge_path),
-        ClientId::VsCode => merge_vscode(existing, bridge_path),
-        ClientId::ClaudeDesktop => merge_claude_desktop(existing, bridge_path),
-        ClientId::ClaudeCode | ClientId::Codex => existing.clone(),
-    }
+pub struct ApplyOptions {
+    /// Replace an entry named `mutescroll-library` that lacks our marker (after the user agreed).
+    pub replace_foreign: bool,
+    pub retry: Retry,
+    /// Claude Desktop must be fully closed before its file is edited.
+    pub claude_running: fn() -> bool,
 }
 
-pub fn merge_named_server(existing: &Value, bridge_path: &str) -> Value {
-    merge_cursor(existing, bridge_path)
-}
-
-pub fn cursor_deeplink(bridge_path: &str) -> String {
-    let config = json!({
-        "type": "stdio",
-        "command": bridge_path,
-        "args": ["stdio", format!("--managed-by={MANAGED_BY}")]
-    });
-    let encoded = urlencoding_base64(&config.to_string());
-    format!("cursor://anysphere.cursor-deeplink/mcp/install?name={SERVER_KEY}&config={encoded}")
-}
-
-pub fn vscode_deeplink(bridge_path: &str) -> String {
-    let payload = json!({
-        "name": SERVER_KEY,
-        "type": "stdio",
-        "command": bridge_path,
-        "args": ["stdio", format!("--managed-by={MANAGED_BY}")]
-    });
-    format!("vscode:mcp/install?{}", urlencoding(&payload.to_string()))
-}
-
-/// Writes a plan into `root`. `root` must be a test or staging directory.
-/// This function never resolves `%USERPROFILE%` or `%APPDATA%`.
-pub fn write_plan_to_dir(
-    root: &Path,
-    plan: &WritePlan,
-    bridge_path: &str,
-) -> Result<PathBuf, String> {
-    fs::create_dir_all(root).map_err(|err| err.to_string())?;
-    match plan.kind {
-        WriteKind::Cli | WriteKind::Deeplink | WriteKind::Bundle => {
-            let path = root.join(format!("{}.txt", plan.client.as_str()));
-            fs::write(&path, &plan.preview).map_err(|err| err.to_string())?;
-            Ok(path)
-        }
-        WriteKind::JsonMerge => {
-            let relative = plan.relative_config.unwrap_or("mcp.json");
-            let path = root.join(relative);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-            }
-            let existing = if path.exists() {
-                let raw = fs::read_to_string(&path).map_err(|err| err.to_string())?;
-                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-            } else {
-                json!({})
-            };
-            let merged = merge_for(plan.client, &existing, bridge_path);
-            fs::write(
-                &path,
-                serde_json::to_vec_pretty(&merged).map_err(|err| err.to_string())?,
-            )
-            .map_err(|err| err.to_string())?;
-            Ok(path)
+impl Default for ApplyOptions {
+    fn default() -> Self {
+        Self {
+            replace_foreign: false,
+            retry: Retry::default(),
+            claude_running: claude_desktop_running,
         }
     }
 }
 
-pub fn stage_json_merge(
-    root: &Path,
-    client: ClientId,
-    bridge_path: &str,
-) -> Result<PathBuf, String> {
-    let mut plan = plan(client, bridge_path);
-    plan.kind = WriteKind::JsonMerge;
-    write_plan_to_dir(root, &plan, bridge_path)
+const ORDER: &[&str] = &["type", "command", "args"];
+
+pub fn stdio_entry(client: ClientId, bridge: &str) -> Value {
+    let args = json!(["stdio", MARKER_ARG]);
+    match client {
+        ClientId::ClaudeDesktop => json!({"command": bridge, "args": args}),
+        _ => json!({"type": "stdio", "command": bridge, "args": args}),
+    }
 }
 
-fn urlencoding(input: &str) -> String {
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn pretty_entry(client: ClientId, bridge: &str) -> String {
+    jsonedit::set_member(
+        "{}",
+        false,
+        client.json_parents(),
+        SERVER_KEY,
+        &stdio_entry(client, bridge),
+        ORDER,
+    )
+    .unwrap_or_default()
+}
+
+fn encode_component(value: &str) -> String {
     let mut out = String::new();
-    for byte in input.as_bytes() {
-        match *byte {
+    for byte in value.bytes() {
+        match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char);
+                out.push(byte as char)
             }
             _ => out.push_str(&format!("%{byte:02X}")),
         }
@@ -188,98 +199,510 @@ fn urlencoding(input: &str) -> String {
     out
 }
 
-fn urlencoding_base64(input: &str) -> String {
-    urlencoding(&base64_encode(input.as_bytes()))
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        let b0 = bytes[index];
-        let b1 = if index + 1 < bytes.len() {
-            bytes[index + 1]
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char
         } else {
-            0
-        };
-        let b2 = if index + 2 < bytes.len() {
-            bytes[index + 2]
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b[2] & 0x3f) as usize] as char
         } else {
-            0
-        };
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if index + 1 < bytes.len() {
-            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if index + 2 < bytes.len() {
-            out.push(TABLE[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        index += 3;
+            '='
+        });
     }
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// `cursor://anysphere.cursor-deeplink/mcp/install?name=…&config=<base64 JSON>`.
+pub fn cursor_deeplink(bridge: &str) -> String {
+    let config = format!(
+        "{{\"type\":\"stdio\",\"command\":{},\"args\":[\"stdio\",\"{MARKER_ARG}\"]}}",
+        Value::String(bridge.to_string())
+    );
+    format!(
+        "cursor://anysphere.cursor-deeplink/mcp/install?name={SERVER_KEY}&config={}",
+        encode_component(&base64(config.as_bytes()))
+    )
+}
 
-    fn temp_root() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "msd-clientcfg-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+/// `vscode:mcp/install?<url-encoded JSON>` opens VS Code's own review page.
+pub fn vscode_install_url(bridge: &str) -> String {
+    let config = format!(
+        "{{\"name\":\"{SERVER_KEY}\",\"type\":\"stdio\",\"command\":{},\"args\":[\"stdio\",\"{MARKER_ARG}\"]}}",
+        Value::String(bridge.to_string())
+    );
+    format!("vscode:mcp/install?{}", encode_component(&config))
+}
 
-    #[test]
-    fn plans_cover_five_assistants() {
-        let bridge = r"C:\bin\mutescroll-desktop-mcp.exe";
-        let clients = [
-            ClientId::ClaudeCode,
-            ClientId::Codex,
-            ClientId::Cursor,
-            ClientId::VsCode,
-            ClientId::ClaudeDesktop,
-        ];
-        for client in clients {
-            let planned = plan(client, bridge);
-            assert_eq!(planned.client, client);
-            assert!(!planned.preview.is_empty());
-            assert!(planned.preview.contains(SERVER_KEY) || planned.preview.contains("mcpb"));
+pub fn plan(client: ClientId, bridge: &str, dirs: &UserDirs) -> Plan {
+    let target = config_path(client, dirs).map(|p| p.display().to_string());
+    let base = Plan {
+        client: client.as_str().to_string(),
+        label: client.label().to_string(),
+        method: Method::FileMerge,
+        entry: String::new(),
+        target,
+        url: None,
+        command: None,
+    };
+    match client {
+        ClientId::ClaudeCode => {
+            let command = claude_add_display(bridge);
+            Plan {
+                method: Method::Cli,
+                entry: command.clone(),
+                command: Some(command),
+                ..base
+            }
         }
-        assert!(plan(ClientId::ClaudeCode, bridge)
-            .preview
-            .contains("claude mcp add"));
-        assert!(!plan(ClientId::ClaudeCode, bridge)
-            .preview
-            .contains(".claude.json"));
+        ClientId::Codex => Plan {
+            entry: tomledit::entry_preview(bridge),
+            ..base
+        },
+        ClientId::Cursor => Plan {
+            method: Method::Deeplink,
+            entry: pretty_entry(client, bridge),
+            url: Some(cursor_deeplink(bridge)),
+            ..base
+        },
+        ClientId::VsCode => Plan {
+            method: Method::Deeplink,
+            entry: pretty_entry(client, bridge),
+            url: Some(vscode_install_url(bridge)),
+            ..base
+        },
+        ClientId::ClaudeDesktop => Plan {
+            method: Method::Bundle,
+            entry: pretty_entry(client, bridge),
+            ..base
+        },
     }
+}
 
-    #[test]
-    fn writes_only_under_the_supplied_directory() {
-        let root = temp_root();
-        let bridge = r"C:\bin\mutescroll-desktop-mcp.exe";
-        let cursor = stage_json_merge(&root, ClientId::Cursor, bridge).unwrap();
-        assert!(cursor.starts_with(&root));
-        let raw = fs::read_to_string(&cursor).unwrap();
-        assert!(raw.contains(SERVER_KEY));
-        assert!(raw.contains(bridge));
-        let vscode = stage_json_merge(&root, ClientId::VsCode, bridge).unwrap();
-        assert!(vscode.starts_with(&root));
-        let desktop = stage_json_merge(&root, ClientId::ClaudeDesktop, bridge).unwrap();
-        assert!(desktop.starts_with(&root));
-        let cli = write_plan_to_dir(&root, &plan(ClientId::ClaudeCode, bridge), bridge).unwrap();
-        assert!(cli.starts_with(&root));
-        let _ = fs::remove_dir_all(root);
+fn has_marker(entry: &Value) -> bool {
+    entry
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|args| args.iter().any(|a| a.as_str() == Some(MARKER_ARG)))
+        .unwrap_or(false)
+}
+
+/// The file text with our entry set. Errors when the file cannot be edited safely.
+pub fn merged_text(
+    client: ClientId,
+    text: &str,
+    bridge: &str,
+    replace_foreign: bool,
+) -> Result<String, CfgError> {
+    match client {
+        ClientId::ClaudeCode => Err(CfgError::Unsupported(
+            "Claude Code is connected with its own command.".into(),
+        )),
+        ClientId::Codex => tomledit::set_entry(text, bridge, replace_foreign),
+        _ => {
+            let comments = client.allows_comments();
+            let parsed = jsonedit::parse(text, comments).map_err(|e| CfgError::Parse(e.0))?;
+            if let Some(existing) = jsonedit::get_member(&parsed, client.json_parents(), SERVER_KEY)
+            {
+                if !has_marker(existing) && !replace_foreign {
+                    return Err(CfgError::ForeignEntry(client.label().to_string()));
+                }
+            }
+            jsonedit::set_member(
+                text,
+                comments,
+                client.json_parents(),
+                SERVER_KEY,
+                &stdio_entry(client, bridge),
+                ORDER,
+            )
+            .map_err(|e| CfgError::Parse(e.0))
+        }
+    }
+}
+
+/// The file text without our entry, or `None` when our entry (with our marker) is not there.
+pub fn removed_text(client: ClientId, text: &str) -> Result<Option<String>, CfgError> {
+    match client {
+        ClientId::ClaudeCode => Ok(None),
+        ClientId::Codex => match tomledit::current_entry(text)? {
+            Some((_, true)) => tomledit::remove_entry(text),
+            _ => Ok(None),
+        },
+        _ => {
+            let comments = client.allows_comments();
+            let parsed = jsonedit::parse(text, comments).map_err(|e| CfgError::Parse(e.0))?;
+            match jsonedit::get_member(&parsed, client.json_parents(), SERVER_KEY) {
+                Some(entry) if has_marker(entry) => {
+                    jsonedit::remove_member(text, comments, client.json_parents(), SERVER_KEY)
+                        .map_err(|e| CfgError::Parse(e.0))
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+}
+
+/// What the file looks like before and after Connect, without writing.
+pub fn preview_change(
+    client: ClientId,
+    bridge: &str,
+    dirs: &UserDirs,
+) -> Result<(String, String), CfgError> {
+    let path = config_path(client, dirs)
+        .ok_or_else(|| CfgError::Unsupported("This assistant has no config file.".into()))?;
+    let decoded = read_config(&path)?;
+    let after = merged_text(client, &decoded.text, bridge, true)?;
+    Ok((decoded.text, after))
+}
+
+/// Merges our entry into the assistant's config file (Codex; the fallback for Cursor, VS Code
+/// and Claude Desktop). Backs up, journals, writes atomically, and re-reads the result.
+pub fn apply_merge(
+    client: ClientId,
+    bridge: &str,
+    dirs: &UserDirs,
+    data_root: &Path,
+    options: &ApplyOptions,
+) -> Result<Applied, CfgError> {
+    let path = config_path(client, dirs).ok_or_else(|| {
+        CfgError::Unsupported("Claude Code is connected with its own command.".into())
+    })?;
+    if client == ClientId::ClaudeDesktop && (options.claude_running)() {
+        return Err(CfgError::ClientRunning("Claude".into()));
+    }
+    let mut attempt = 0;
+    let (written, backup_path, created, changed) = loop {
+        attempt += 1;
+        let decoded = read_config(&path)?;
+        if decoded.existed && entry_is_current(client, &decoded.text, bridge)? {
+            break (decoded.original.clone(), None, false, false);
+        }
+        let next = merged_text(client, &decoded.text, bridge, options.replace_foreign)?;
+        let backup_path = if decoded.existed {
+            Some(backup(
+                &clients_dir(data_root).join(client.as_str()),
+                &decoded.original,
+            )?)
+        } else {
+            None
+        };
+        let bytes = encode(&next, decoded.bom);
+        let expected = decoded.existed.then(|| sha256_hex(&decoded.original));
+        match replace_atomically(&path, &bytes, expected.as_deref(), options.retry) {
+            Ok(()) => break (bytes, backup_path, !decoded.existed, true),
+            Err(CfgError::Changed) if attempt < 3 => {
+                if let Some(path) = backup_path {
+                    let _ = fs::remove_file(path);
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    // Re-read: the file must parse and carry our entry.
+    let check = read_config(&path)?;
+    if !entry_is_current(client, &check.text, bridge)? {
+        return Err(CfgError::Io(
+            "The written file did not keep the entry.".into(),
+        ));
+    }
+    let mut journal = Journal::load(data_root);
+    let previous = journal
+        .for_client(client.as_str())
+        .into_iter()
+        .find(|e| e.path == path.display().to_string());
+    journal.record(JournalEntry {
+        client: client.as_str().to_string(),
+        method: "file".into(),
+        path: path.display().to_string(),
+        written_sha256: Some(sha256_hex(&written)),
+        // Keep the first backup and "created" flag of a repeated connect: Undo returns to the
+        // state before MuteScroll Desktop first touched the file.
+        backup: previous
+            .as_ref()
+            .and_then(|p| p.backup.clone())
+            .or_else(|| backup_path.as_ref().map(|p| p.display().to_string())),
+        created: previous.as_ref().map(|p| p.created).unwrap_or(created),
+        bridge: bridge.to_string(),
+        at_ms: now_ms(),
+    });
+    journal.save(data_root)?;
+    Ok(Applied {
+        client: client.as_str().to_string(),
+        path: Some(path.display().to_string()),
+        backup: backup_path.map(|p| p.display().to_string()),
+        changed,
+    })
+}
+
+/// Connects Claude Code with `claude mcp add --scope user …`.
+pub fn apply_claude_code(
+    bridge: &str,
+    claude: &Path,
+    data_root: &Path,
+    runner: &dyn CommandRunner,
+    replace_foreign: bool,
+) -> Result<Applied, CfgError> {
+    let existing = runner
+        .run(claude, &claude_get_args())
+        .map_err(CfgError::Cli)?;
+    if existing.success {
+        let ours = existing.stdout.contains(MARKER_ARG);
+        if !ours && !replace_foreign {
+            return Err(CfgError::ForeignEntry("Claude Code".into()));
+        }
+        let removed = runner
+            .run(claude, &claude_remove_args())
+            .map_err(CfgError::Cli)?;
+        if !removed.success {
+            return Err(CfgError::Cli(first_line(&removed.stderr, &removed.stdout)));
+        }
+    }
+    let added = runner
+        .run(claude, &claude_add_args(bridge))
+        .map_err(CfgError::Cli)?;
+    if !added.success {
+        return Err(CfgError::Cli(first_line(&added.stderr, &added.stdout)));
+    }
+    let mut journal = Journal::load(data_root);
+    journal.record(JournalEntry {
+        client: ClientId::ClaudeCode.as_str().to_string(),
+        method: "cli".into(),
+        path: claude.display().to_string(),
+        written_sha256: None,
+        backup: None,
+        created: !existing.success,
+        bridge: bridge.to_string(),
+        at_ms: now_ms(),
+    });
+    journal.save(data_root)?;
+    Ok(Applied {
+        client: ClientId::ClaudeCode.as_str().to_string(),
+        path: None,
+        backup: None,
+        changed: true,
+    })
+}
+
+fn first_line(stderr: &str, stdout: &str) -> String {
+    let text = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    text.lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("no output")
+        .trim()
+        .chars()
+        .take(300)
+        .collect()
+}
+
+fn remove_key_in_file(client: ClientId, path: &Path, data_root: &Path) -> Result<bool, CfgError> {
+    let decoded = read_config(path)?;
+    if !decoded.existed {
+        return Ok(false);
+    }
+    let Some(next) = removed_text(client, &decoded.text)? else {
+        return Ok(false);
+    };
+    backup(
+        &clients_dir(data_root).join(client.as_str()),
+        &decoded.original,
+    )?;
+    replace_atomically(
+        path,
+        &encode(&next, decoded.bom),
+        Some(&sha256_hex(&decoded.original)),
+        Retry::default(),
+    )?;
+    Ok(true)
+}
+
+/// Undoes Connect for one assistant. A file is restored from its backup only if it still
+/// hashes to what we wrote; otherwise only our key is removed.
+pub fn undo(
+    client: ClientId,
+    dirs: &UserDirs,
+    data_root: &Path,
+    runner: &dyn CommandRunner,
+) -> Result<UndoOutcome, CfgError> {
+    let mut outcome = UndoOutcome {
+        client: client.as_str().to_string(),
+        restored_backup: false,
+        removed_entry: false,
+        deleted_file: false,
+    };
+    let mut journal = Journal::load(data_root);
+    let entries = journal.for_client(client.as_str());
+    for entry in &entries {
+        let path = PathBuf::from(&entry.path);
+        if entry.method == "link" {
+            // The assistant's own install flow wrote the entry: remove it from the config file
+            // when it is there and carries our marker.
+            if let Some(config) = config_path(client, dirs) {
+                if config.exists() {
+                    outcome.removed_entry |= remove_key_in_file(client, &config, data_root)?;
+                }
+            }
+        } else if entry.method == "cli" {
+            let claude = if path.is_file() {
+                path.clone()
+            } else {
+                find_claude(dirs).unwrap_or_else(|| path.clone())
+            };
+            let result = runner
+                .run(&claude, &claude_remove_args())
+                .map_err(|_| CfgError::NotFound("Claude Code".into()))?;
+            outcome.removed_entry |= result.success;
+        } else if path.exists() {
+            let current = fs::read(&path).map_err(|e| CfgError::Io(e.to_string()))?;
+            let untouched = entry.written_sha256.as_deref() == Some(sha256_hex(&current).as_str());
+            let backup_bytes = entry.backup.as_ref().and_then(|b| fs::read(b).ok());
+            if untouched && entry.created {
+                fs::remove_file(&path).map_err(|e| CfgError::Io(e.to_string()))?;
+                outcome.deleted_file = true;
+            } else if let (true, Some(bytes)) = (untouched, backup_bytes) {
+                replace_atomically(&path, &bytes, Some(&sha256_hex(&current)), Retry::default())?;
+                outcome.restored_backup = true;
+            } else {
+                outcome.removed_entry |= remove_key_in_file(client, &path, data_root)?;
+            }
+        }
+        journal.remove(&entry.client, &entry.path);
+    }
+    if entries.is_empty() {
+        // Not journaled (older version, or the vendor flow wrote it): remove only an entry
+        // that carries our marker.
+        if let Some(path) = config_path(client, dirs) {
+            if path.exists() {
+                outcome.removed_entry |= remove_key_in_file(client, &path, data_root)?;
+            }
+        }
+    }
+    journal.save(data_root)?;
+    Ok(outcome)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct UnregisterReport {
+    pub removed: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
+impl UnregisterReport {
+    pub fn render(&self) -> String {
+        let mut lines: Vec<String> = self
+            .removed
+            .iter()
+            .map(|c| format!("removed {c}"))
+            .collect();
+        lines.extend(self.failed.iter().map(|(c, e)| format!("failed {c}: {e}")));
+        if lines.is_empty() {
+            lines.push("no MuteScroll Desktop entries found".into());
+        }
+        lines.join("\n")
+    }
+}
+
+/// `--unregister-assistants` (the uninstaller): removes our entries from every assistant.
+pub fn unregister_all(data_root: &Path, dirs: &UserDirs) -> UnregisterReport {
+    unregister_all_with(data_root, dirs, &SystemRunner)
+}
+
+pub fn unregister_all_with(
+    data_root: &Path,
+    dirs: &UserDirs,
+    runner: &dyn CommandRunner,
+) -> UnregisterReport {
+    let mut report = UnregisterReport::default();
+    let journaled: Vec<String> = Journal::load(data_root)
+        .entries
+        .iter()
+        .map(|e| e.client.clone())
+        .collect();
+    for client in ClientId::ALL {
+        if client == ClientId::ClaudeCode && !journaled.iter().any(|c| c == client.as_str()) {
+            continue;
+        }
+        match undo(client, dirs, data_root, runner) {
+            Ok(outcome)
+                if outcome.removed_entry || outcome.restored_backup || outcome.deleted_file =>
+            {
+                report.removed.push(client.as_str().to_string())
+            }
+            Ok(_) => {}
+            Err(error) => report
+                .failed
+                .push((client.as_str().to_string(), error.message())),
+        }
+    }
+    report
+}
+
+/// Records a connect that went through the assistant's own install flow (Cursor and VS Code
+/// links, the Claude Desktop bundle), so the app shows it as connected and Undo and the
+/// uninstaller clean up after it.
+pub fn record_vendor_flow(
+    client: ClientId,
+    opened: &str,
+    bridge: &str,
+    data_root: &Path,
+) -> Result<(), CfgError> {
+    let mut journal = Journal::load(data_root);
+    journal.record(JournalEntry {
+        client: client.as_str().to_string(),
+        method: "link".into(),
+        path: opened.to_string(),
+        written_sha256: None,
+        backup: None,
+        created: false,
+        bridge: bridge.to_string(),
+        at_ms: now_ms(),
+    });
+    journal.save(data_root)
+}
+
+/// Journal entries whose bridge path no longer exists ("Needs repair" at startup).
+pub fn needs_repair(data_root: &Path) -> Vec<JournalEntry> {
+    Journal::load(data_root)
+        .entries
+        .into_iter()
+        .filter(|e| !e.bridge.is_empty() && !Path::new(&e.bridge).is_file())
+        .collect()
+}
+
+/// True when the file already has our entry, with our marker, pointing at `bridge`.
+pub fn entry_is_current(client: ClientId, text: &str, bridge: &str) -> Result<bool, CfgError> {
+    match client {
+        ClientId::ClaudeCode => Ok(false),
+        ClientId::Codex => {
+            Ok(matches!(tomledit::current_entry(text)?, Some((command, true)) if command == bridge))
+        }
+        _ => {
+            let parsed = jsonedit::parse(text, client.allows_comments())
+                .map_err(|e| CfgError::Parse(e.0))?;
+            Ok(
+                jsonedit::get_member(&parsed, client.json_parents(), SERVER_KEY)
+                    .map(|entry| {
+                        has_marker(entry)
+                            && entry.get("command").and_then(Value::as_str) == Some(bridge)
+                    })
+                    .unwrap_or(false),
+            )
+        }
     }
 }

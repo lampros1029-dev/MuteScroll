@@ -153,12 +153,9 @@ pub const STOPWORDS_EL: &[&str] = &[
 
 pub fn is_stopword(token: &str, language: Option<&str>) -> bool {
     match language {
-        Some("el") => STOPWORDS_EL.iter().any(|word| *word == token),
-        Some("en") => STOPWORDS_EN.iter().any(|word| *word == token),
-        _ => {
-            STOPWORDS_EN.iter().any(|word| *word == token)
-                || STOPWORDS_EL.iter().any(|word| *word == token)
-        }
+        Some("el") => STOPWORDS_EL.contains(&token),
+        Some("en") => STOPWORDS_EN.contains(&token),
+        _ => STOPWORDS_EN.contains(&token) || STOPWORDS_EL.contains(&token),
     }
 }
 

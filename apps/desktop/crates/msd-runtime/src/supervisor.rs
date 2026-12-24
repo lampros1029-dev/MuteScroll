@@ -1,5 +1,17 @@
-//! Restart policy for the chat runtime. Search stays available if chat fails.
-//! Process spawn lands with the Tauri build; this module decides the next mode.
+//! Restart policy (plan 4.3) and the managed server that applies it.
+//!
+//! Crash or hang → restart with backoff 1, 2, 4 s. Two GPU crashes within 10 min → CPU,
+//! remembered. A lost device → CPU immediately. Three CPU crashes → search only. Search never
+//! depends on the chat server.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::http;
+use crate::launch::{free_port, random_key, Device, LaunchPlan, ServerRole};
+use crate::memory::{self, Guard};
+use crate::server::{ServerProcess, SpawnSpec, StartError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatBackend {
@@ -23,6 +35,7 @@ pub struct Supervisor {
     pub cpu_crashes: u32,
     pub attempt: u32,
     pub backend: ChatBackend,
+    gpu_crash_times: Vec<Instant>,
 }
 
 impl Default for Supervisor {
@@ -32,22 +45,32 @@ impl Default for Supervisor {
             cpu_crashes: 0,
             attempt: 0,
             backend: ChatBackend::Gpu,
+            gpu_crash_times: Vec::new(),
         }
     }
 }
 
 impl Supervisor {
+    pub fn starting_on(backend: ChatBackend) -> Self {
+        Self {
+            backend,
+            ..Self::default()
+        }
+    }
+
     pub fn on_crash(&mut self) -> SupervisorAction {
+        self.on_crash_at(Instant::now())
+    }
+
+    pub fn on_crash_at(&mut self, now: Instant) -> SupervisorAction {
         match self.backend {
             ChatBackend::Gpu => {
-                self.gpu_crashes_in_10_min = self.gpu_crashes_in_10_min.saturating_add(1);
+                self.gpu_crash_times
+                    .retain(|t| now.duration_since(*t) < Duration::from_secs(600));
+                self.gpu_crash_times.push(now);
+                self.gpu_crashes_in_10_min = self.gpu_crash_times.len() as u32;
                 if force_cpu_after_gpu_crashes(self.gpu_crashes_in_10_min) {
-                    self.backend = ChatBackend::Cpu;
-                    self.attempt = 0;
-                    SupervisorAction::Restart {
-                        after_secs: restart_backoff_secs(0),
-                        backend: ChatBackend::Cpu,
-                    }
+                    self.switch_to_cpu()
                 } else {
                     let wait = restart_backoff_secs(self.attempt);
                     self.attempt = self.attempt.saturating_add(1);
@@ -75,6 +98,28 @@ impl Supervisor {
         }
     }
 
+    /// A lost GPU device (VK_ERROR_DEVICE_LOST, driver reset): CPU right away.
+    pub fn on_device_lost(&mut self) -> SupervisorAction {
+        if self.backend == ChatBackend::SearchOnly {
+            return SupervisorAction::SearchOnly;
+        }
+        self.switch_to_cpu()
+    }
+
+    fn switch_to_cpu(&mut self) -> SupervisorAction {
+        self.backend = ChatBackend::Cpu;
+        self.attempt = 0;
+        SupervisorAction::Restart {
+            after_secs: restart_backoff_secs(0),
+            backend: ChatBackend::Cpu,
+        }
+    }
+
+    /// A healthy start resets the backoff (not the crash counters).
+    pub fn on_healthy(&mut self) {
+        self.attempt = 0;
+    }
+
     pub fn search_available(&self) -> bool {
         true
     }
@@ -94,6 +139,384 @@ pub fn force_cpu_after_gpu_crashes(crashes_in_10_min: u32) -> bool {
 
 pub fn search_only_after_cpu_crashes(crashes: u32) -> bool {
     crashes >= 3
+}
+
+// ---------------------------------------------------------------------------------------------
+// Managed server.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub role: ServerRole,
+    pub exe: PathBuf,
+    pub model: PathBuf,
+    pub logs_dir: PathBuf,
+    pub ctx: u32,
+    pub threads: u32,
+    /// GPU device id (for example `Vulkan0`) or CPU.
+    pub preferred: Device,
+    /// DXGI adapter name for the GPU memory guard.
+    pub gpu_name: Option<String>,
+    pub pooling: Option<String>,
+    pub model_mb: u64,
+    pub health_timeout: Duration,
+    pub background: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerStatus {
+    Stopped,
+    Starting,
+    Ready,
+    Failed,
+    SearchOnly,
+}
+
+impl ServerStatus {
+    pub fn key(self) -> &'static str {
+        match self {
+            ServerStatus::Stopped => "stopped",
+            ServerStatus::Starting => "starting",
+            ServerStatus::Ready => "ready",
+            ServerStatus::Failed => "failed",
+            ServerStatus::SearchOnly => "search-only",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Endpoint {
+    pub port: u16,
+    pub api_key: String,
+    pub generation: u64,
+    pub device: Device,
+}
+
+struct State {
+    proc: Option<ServerProcess>,
+    policy: Supervisor,
+    device: Device,
+    generation: u64,
+    last_used: Instant,
+    status: ServerStatus,
+    message: Option<String>,
+    /// Set when two GPU crashes or a lost device moved this server to the CPU.
+    forced_cpu: bool,
+    pending_backoff: u64,
+    /// DXGI adapter name for the GPU memory guard (follows `device`).
+    gpu_name: Option<String>,
+}
+
+pub struct ManagedServer {
+    pub cfg: ServerConfig,
+    state: Mutex<State>,
+    start_lock: Mutex<()>,
+}
+
+impl ManagedServer {
+    pub fn new(cfg: ServerConfig) -> Arc<Self> {
+        let backend = if cfg.preferred.is_gpu() {
+            ChatBackend::Gpu
+        } else {
+            ChatBackend::Cpu
+        };
+        let device = cfg.preferred.clone();
+        let gpu_name = cfg.gpu_name.clone();
+        Arc::new(Self {
+            cfg,
+            state: Mutex::new(State {
+                proc: None,
+                policy: Supervisor::starting_on(backend),
+                device,
+                generation: 0,
+                last_used: Instant::now(),
+                status: ServerStatus::Stopped,
+                message: None,
+                forced_cpu: false,
+                pending_backoff: 0,
+                gpu_name,
+            }),
+            start_lock: Mutex::new(()),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The running server's endpoint, starting (or restarting) it first if needed. Blocks while
+    /// the model loads.
+    pub fn ensure_running(&self) -> Result<Endpoint, String> {
+        let _one_start = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut backoff = 0;
+        {
+            let mut guard = self.lock();
+            let st = &mut *guard;
+            if let Some(proc) = st.proc.as_mut() {
+                if proc.is_alive() {
+                    let ep = Endpoint {
+                        port: proc.port,
+                        api_key: proc.api_key.clone(),
+                        generation: st.generation,
+                        device: proc.device.clone(),
+                    };
+                    st.last_used = Instant::now();
+                    return Ok(ep);
+                }
+                // It died since the last use.
+                let lost = proc.tail.device_lost();
+                st.proc = None;
+                backoff = self.apply_crash(st, lost)?;
+            }
+            if st.status == ServerStatus::SearchOnly {
+                return Err(st.message.clone().unwrap_or_else(|| {
+                    "Answers are off after repeated crashes. Search keeps working.".into()
+                }));
+            }
+            backoff = backoff.max(std::mem::take(&mut st.pending_backoff));
+            st.status = ServerStatus::Starting;
+        }
+        if backoff > 0 {
+            std::thread::sleep(Duration::from_secs(backoff));
+        }
+        let mut last_error = String::new();
+        for _ in 0..4 {
+            let device = self.lock().device.clone();
+            let device = match self.guard(&device) {
+                Ok(d) => d,
+                Err(message) => {
+                    let mut st = self.lock();
+                    st.status = ServerStatus::Failed;
+                    st.message = Some(message.clone());
+                    return Err(message);
+                }
+            };
+            match self.spawn_on(&device) {
+                Ok(proc) => {
+                    let mut st = self.lock();
+                    st.policy.on_healthy();
+                    st.generation += 1;
+                    st.device = device.clone();
+                    st.status = ServerStatus::Ready;
+                    st.message = None;
+                    st.last_used = Instant::now();
+                    let ep = Endpoint {
+                        port: proc.port,
+                        api_key: proc.api_key.clone(),
+                        generation: st.generation,
+                        device,
+                    };
+                    st.proc = Some(proc);
+                    return Ok(ep);
+                }
+                Err(StartError::Exited {
+                    port_in_use: true, ..
+                }) => continue,
+                Err(
+                    e @ (StartError::Blocked(_)
+                    | StartError::MissingDll(_)
+                    | StartError::NotInstalled),
+                ) => {
+                    let message = e.user_message();
+                    let mut st = self.lock();
+                    st.status = ServerStatus::Failed;
+                    st.message = Some(message.clone());
+                    return Err(message);
+                }
+                Err(e) => {
+                    last_error = e.user_message();
+                    let mut st = self.lock();
+                    let wait = self.apply_crash(&mut st, e.gpu_lost())?;
+                    drop(st);
+                    std::thread::sleep(Duration::from_secs(wait));
+                }
+            }
+        }
+        let mut st = self.lock();
+        st.status = ServerStatus::Failed;
+        st.message = Some(last_error.clone());
+        Err(last_error)
+    }
+
+    /// Record a crash; returns the backoff or an error once the policy gives up.
+    fn apply_crash(&self, st: &mut State, device_lost: bool) -> Result<u64, String> {
+        let was_gpu = st.device.is_gpu();
+        let action = if device_lost && was_gpu {
+            st.policy.on_device_lost()
+        } else {
+            st.policy.on_crash()
+        };
+        match action {
+            SupervisorAction::Restart {
+                after_secs,
+                backend,
+            } => {
+                if backend == ChatBackend::Cpu && was_gpu {
+                    st.device = Device::Cpu;
+                    st.forced_cpu = true;
+                }
+                Ok(after_secs)
+            }
+            SupervisorAction::SearchOnly => {
+                let message = "Answers stopped after repeated crashes. Search and assistants keep working; see Help → Repair.".to_string();
+                st.status = ServerStatus::SearchOnly;
+                st.message = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Memory guard: may move a GPU load to the CPU, or refuse.
+    fn guard(&self, device: &Device) -> Result<Device, String> {
+        if self.cfg.role != ServerRole::Chat {
+            return Ok(device.clone());
+        }
+        let available = msd_hw::available_ram_mb();
+        let gpu_name = self.lock().gpu_name.clone();
+        let gpu = match (device, &gpu_name) {
+            (Device::Gpu(_), Some(name)) => {
+                msd_hw::probe::gpus().into_iter().find(|g| &g.name == name)
+            }
+            _ => None,
+        };
+        let on_gpu = device.is_gpu();
+        match memory::check(
+            self.cfg.model_mb,
+            self.cfg.ctx,
+            gpu.as_ref().filter(|_| on_gpu),
+            available,
+        ) {
+            Guard::Ok => Ok(device.clone()),
+            Guard::GpuFull => match memory::check(self.cfg.model_mb, self.cfg.ctx, None, available)
+            {
+                Guard::Ok => Ok(Device::Cpu),
+                _ => Err(low_memory_message()),
+            },
+            Guard::RamLow { .. } => Err(low_memory_message()),
+        }
+    }
+
+    fn spawn_on(&self, device: &Device) -> Result<ServerProcess, StartError> {
+        let port = free_port().map_err(|e| StartError::Io(e.to_string()))?;
+        let plan = LaunchPlan {
+            role: self.cfg.role,
+            model_file: String::new(),
+            ctx: self.cfg.ctx,
+            threads: self.cfg.threads,
+            device: device.clone(),
+            port,
+            api_key: random_key(),
+            pooling: self.cfg.pooling.clone(),
+            ubatch: None,
+        };
+        let mut proc = ServerProcess::spawn(SpawnSpec {
+            exe: &self.cfg.exe,
+            model: &self.cfg.model,
+            logs_dir: &self.cfg.logs_dir,
+            plan,
+            background: self.cfg.background,
+        })?;
+        proc.wait_healthy(self.cfg.health_timeout)?;
+        Ok(proc)
+    }
+
+    /// Use `device` from the next start on (for example after the benchmark). A running
+    /// process on another device is stopped, so the next question starts on the new device.
+    /// A forced CPU switch (GPU crashes, lost device) is never undone here.
+    pub fn set_preferred(&self, device: Device, gpu_name: Option<String>) {
+        let mut st = self.lock();
+        if (st.forced_cpu && device.is_gpu()) || st.device == device {
+            return;
+        }
+        st.policy.backend = if device.is_gpu() {
+            ChatBackend::Gpu
+        } else {
+            ChatBackend::Cpu
+        };
+        st.device = device;
+        st.gpu_name = gpu_name;
+        if let Some(mut proc) = st.proc.take() {
+            proc.kill();
+            st.status = ServerStatus::Stopped;
+        }
+    }
+
+    /// A request on `generation` failed. A dead process is restarted on the next use; a live
+    /// but stuck one is killed so the next use starts fresh.
+    pub fn report_failure(&self, generation: u64) {
+        let mut st = self.lock();
+        if st.generation != generation {
+            return;
+        }
+        if let Some(proc) = st.proc.as_mut() {
+            if !proc.is_alive() {
+                return;
+            }
+            let probe = http::Request::get("/health")
+                .key(&proc.api_key)
+                .timeout(Duration::from_secs(2));
+            let healthy = http::send(proc.port, &probe).is_ok_and(|r| r.status == 200);
+            if !healthy {
+                proc.kill();
+            }
+        }
+    }
+
+    /// Kill the process (for example a slot still busy 2 s after Stop). The next use restarts
+    /// it without counting a crash.
+    pub fn restart(&self) {
+        let mut st = self.lock();
+        if let Some(mut proc) = st.proc.take() {
+            proc.kill();
+        }
+        st.status = ServerStatus::Stopped;
+    }
+
+    /// Stop and forget (idle unload, shutdown).
+    pub fn stop(&self) {
+        self.restart();
+    }
+
+    pub fn touch(&self) {
+        self.lock().last_used = Instant::now();
+    }
+
+    pub fn idle_for(&self) -> Duration {
+        self.lock().last_used.elapsed()
+    }
+
+    pub fn is_running(&self) -> bool {
+        let mut st = self.lock();
+        st.proc.as_mut().is_some_and(|p| p.is_alive())
+    }
+
+    pub fn status(&self) -> (ServerStatus, Device, Option<String>) {
+        let mut st = self.lock();
+        let alive = st.proc.as_mut().is_some_and(|p| p.is_alive());
+        let status = match st.status {
+            ServerStatus::Ready if !alive => ServerStatus::Stopped,
+            other => other,
+        };
+        (status, st.device.clone(), st.message.clone())
+    }
+
+    pub fn forced_cpu(&self) -> bool {
+        self.lock().forced_cpu
+    }
+
+    /// Load counter: it grows by one each time a process becomes healthy.
+    pub fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// Process id of the running child (tests and diagnostics).
+    pub fn pid(&self) -> Option<u32> {
+        self.lock().proc.as_ref().map(|p| p.pid())
+    }
+}
+
+fn low_memory_message() -> String {
+    "Not enough free memory to load the answer model right now. Close some apps and try again; search keeps working.".into()
 }
 
 #[cfg(test)]
@@ -117,9 +540,67 @@ mod tests {
                 backend: ChatBackend::Cpu
             }
         );
-        supervisor.backend = ChatBackend::Cpu;
+        assert_eq!(supervisor.backend, ChatBackend::Cpu);
         supervisor.cpu_crashes = 2;
         assert_eq!(supervisor.on_crash(), SupervisorAction::SearchOnly);
         assert!(supervisor.search_available());
+    }
+
+    #[test]
+    fn gpu_crashes_far_apart_stay_on_gpu() {
+        let mut s = Supervisor::default();
+        let t0 = Instant::now();
+        s.on_crash_at(t0);
+        let later = t0 + Duration::from_secs(11 * 60);
+        assert_eq!(
+            s.on_crash_at(later),
+            SupervisorAction::Restart {
+                after_secs: 2,
+                backend: ChatBackend::Gpu
+            }
+        );
+        assert_eq!(s.gpu_crashes_in_10_min, 1);
+    }
+
+    #[test]
+    fn device_lost_moves_to_cpu_at_once() {
+        let mut s = Supervisor::default();
+        assert_eq!(
+            s.on_device_lost(),
+            SupervisorAction::Restart {
+                after_secs: 1,
+                backend: ChatBackend::Cpu
+            }
+        );
+        assert_eq!(s.backend, ChatBackend::Cpu);
+    }
+
+    #[test]
+    fn backoff_is_1_2_4() {
+        assert_eq!(restart_backoff_secs(0), 1);
+        assert_eq!(restart_backoff_secs(1), 2);
+        assert_eq!(restart_backoff_secs(7), 4);
+    }
+
+    #[test]
+    fn missing_runtime_fails_cleanly() {
+        let dir = msd_components::scratch_dir().join(format!("sup-missing-{}", std::process::id()));
+        let server = ManagedServer::new(ServerConfig {
+            role: ServerRole::Embed,
+            exe: dir.join("no-such-llama-server.exe"),
+            model: dir.join("model.gguf"),
+            logs_dir: dir.join("logs"),
+            ctx: 2048,
+            threads: 2,
+            preferred: Device::Cpu,
+            gpu_name: None,
+            pooling: Some("mean".into()),
+            model_mb: 300,
+            health_timeout: Duration::from_secs(5),
+            background: true,
+        });
+        let err = server.ensure_running().unwrap_err();
+        assert!(err.contains("not installed"), "{err}");
+        assert!(!server.is_running());
     }
 }

@@ -43,16 +43,34 @@ pub fn canonical_url(raw: &str) -> Option<String> {
         .split_once('?')
         .map(|(left, right)| (left, Some(right)))
         .unwrap_or((without_scheme, None));
-    let host_and_path = host_and_path.trim_end_matches('/');
-    let mut host = host_and_path.to_ascii_lowercase();
+    let host_and_path = host_and_path
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    // Only the host is case-insensitive; paths and ids keep their case.
+    let (host, path) = host_and_path
+        .split_once('/')
+        .map(|(host, path)| (host, Some(path)))
+        .unwrap_or((host_and_path, None));
+    let mut host = host.to_ascii_lowercase();
     if let Some(stripped) = host.strip_prefix("www.") {
         host = stripped.to_string();
     }
-    let kept_query = query.map(keep_identity_params).unwrap_or_default();
+    if host.is_empty() {
+        return None;
+    }
+    let base = match path {
+        Some(path) if !path.is_empty() => format!("{host}/{path}"),
+        _ => host,
+    };
+    let kept_query = query
+        .map(|q| keep_identity_params(q.split('#').next().unwrap_or("")))
+        .unwrap_or_default();
     if kept_query.is_empty() {
-        Some(host)
+        Some(base)
     } else {
-        Some(format!("{host}?{kept_query}"))
+        Some(format!("{base}?{kept_query}"))
     }
 }
 
@@ -98,5 +116,18 @@ mod tests {
             canonical_url("https://www.Example.test/watch?v=1&utm_source=x&si=abc").as_deref(),
             Some("example.test/watch?v=1")
         );
+    }
+
+    #[test]
+    fn keeps_path_case_and_drops_fragments() {
+        assert_eq!(
+            canonical_url("https://WWW.Example.test/Watch/AbC#t=10").as_deref(),
+            Some("example.test/Watch/AbC")
+        );
+        assert_eq!(
+            identity_key(None, Some("https://example.test/v?id=Q1"), "sha"),
+            "url:example.test/v?id=Q1"
+        );
+        assert_eq!(identity_key(None, Some("   "), "sha"), "hash:sha");
     }
 }

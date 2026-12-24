@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { Button } from "@astryxdesign/core/Button";
+import { CheckboxList, CheckboxListItem } from "@astryxdesign/core/CheckboxList";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Selector } from "@astryxdesign/core/Selector";
 import { List, ListItem } from "@astryxdesign/core/List";
@@ -7,82 +9,120 @@ import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { copy } from "../../copy/en";
+import { fill, useCopy } from "../../copy";
+import { copy as englishCopy } from "../../copy/en";
 import type { ChatbotProfile } from "../../ipc/bindings";
-import { invokeCommand } from "../../ipc/client";
+import { toChatbot, toChatbots } from "../../ipc/adapters";
+import { errorText, invokeCommand } from "../../ipc/client";
+import { useLibrary } from "../library";
 
-const VOICE_OPTIONS = [
-  { value: "neutral", label: copy.chatbotVoiceNeutral },
-  { value: "coach", label: copy.chatbotVoiceCoach },
-  { value: "teacher", label: copy.chatbotVoiceTeacher },
-  { value: "researcher", label: copy.chatbotVoiceResearcher },
-];
-
-const LANGUAGE_OPTIONS = [
-  { value: "auto", label: copy.chatbotLanguageAuto },
-  { value: "en", label: copy.onboardingEnglish },
-  { value: "el", label: copy.onboardingGreek },
-];
-
-const LENGTH_OPTIONS = [
-  { value: "short", label: copy.chatbotLengthShort },
-  { value: "normal", label: copy.chatbotLengthNormal },
-  { value: "detailed", label: copy.chatbotLengthDetailed },
-];
-
-const STRICT_OPTIONS = [
-  { value: "strict", label: copy.chatbotStrict },
-  { value: "balanced", label: copy.chatbotBalanced },
-];
-
-const STARTER_LABELS = [
-  copy.chatbotStarter1,
-  copy.chatbotStarter2,
-  copy.chatbotStarter3,
-  copy.chatbotStarter4,
-] as const;
+export const DEFAULT_CHATBOT_ID = "ask-my-transcripts";
+export const MAX_INSTRUCTIONS = 600;
+export const MAX_STARTERS = 4;
+/** Above this length the instructions start to crowd out quoted lines on small models. */
+export const LONG_INSTRUCTIONS = 400;
 
 export const DEFAULT_CHATBOT: ChatbotProfile = {
-  id: "ask-my-transcripts",
-  name: copy.chatbotDefaultName,
-  description: copy.chatbotDefaultDescription,
+  id: DEFAULT_CHATBOT_ID,
+  name: englishCopy.chatbotDefaultName,
+  description: englishCopy.chatbotDefaultDescription,
   voice: "neutral",
   instructions: "",
   language: "auto",
   length: "normal",
   strictness: "balanced",
   starters: ["Where was it said?", "What did they say about pricing?"],
+  libraries: [],
 };
 
 function padStarters(starters: string[]): string[] {
-  const next = starters.slice(0, 4);
-  while (next.length < 4) {
+  const next = starters.slice(0, MAX_STARTERS);
+  while (next.length < MAX_STARTERS) {
     next.push("");
   }
   return next;
 }
 
+/** The profile as the core expects it: trimmed starters, instructions capped at 600 characters. */
+export function profileForSave(profile: ChatbotProfile, starters: string[]): ChatbotProfile {
+  return {
+    ...profile,
+    name: profile.name.trim() || englishCopy.chatbotNewName,
+    instructions: profile.instructions.slice(0, MAX_INSTRUCTIONS),
+    starters: starters
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .slice(0, MAX_STARTERS),
+    libraries: profile.libraries ?? [],
+  };
+}
+
+export function newChatbotId(existing: ChatbotProfile[]): string {
+  let index = existing.length + 1;
+  while (existing.some((item) => item.id === `chatbot-${index}`)) {
+    index += 1;
+  }
+  return `chatbot-${index}`;
+}
+
 export function Chatbot() {
+  const copy = useCopy();
+  const { libraries: allLibraries } = useLibrary();
+  const libraries = allLibraries.filter((item) => !item.is_default);
   const [profiles, setProfiles] = useState<ChatbotProfile[]>([DEFAULT_CHATBOT]);
   const [profile, setProfile] = useState<ChatbotProfile>(DEFAULT_CHATBOT);
   const [starters, setStarters] = useState<string[]>(padStarters(DEFAULT_CHATBOT.starters));
   const [saved, setSaved] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const touched = useRef(false);
+
+  const voiceOptions = [
+    { value: "neutral", label: copy.chatbotVoiceNeutral },
+    { value: "coach", label: copy.chatbotVoiceCoach },
+    { value: "teacher", label: copy.chatbotVoiceTeacher },
+    { value: "researcher", label: copy.chatbotVoiceResearcher },
+  ];
+  const languageOptions = [
+    { value: "auto", label: copy.chatbotLanguageAuto },
+    { value: "en", label: copy.onboardingEnglish },
+    { value: "el", label: copy.onboardingGreek },
+  ];
+  const lengthOptions = [
+    { value: "short", label: copy.chatbotLengthShort },
+    { value: "normal", label: copy.chatbotLengthNormal },
+    { value: "detailed", label: copy.chatbotLengthDetailed },
+  ];
+  const strictOptions = [
+    { value: "strict", label: copy.chatbotStrict },
+    { value: "balanced", label: copy.chatbotBalanced },
+  ];
+  const starterLabels = [copy.chatbotStarter1, copy.chatbotStarter2, copy.chatbotStarter3, copy.chatbotStarter4];
 
   function applyProfile(next: ChatbotProfile) {
     setProfile(next);
     setStarters(padStarters(next.starters ?? []));
     setSaved(false);
+    setFailed(null);
+  }
+
+  function reload(selectId?: string) {
+    return invokeCommand<unknown>("chatbot_list").then((raw) => {
+      const list = toChatbots(raw, DEFAULT_CHATBOT);
+      const next = list.length > 0 ? list : [DEFAULT_CHATBOT];
+      setProfiles(next);
+      return next.find((item) => item.id === selectId) ?? next[0] ?? DEFAULT_CHATBOT;
+    });
   }
 
   useEffect(() => {
-    void invokeCommand<ChatbotProfile[]>("chatbot_list").then((items) => {
-      const list = items.length > 0 ? items.map((item) => ({ ...DEFAULT_CHATBOT, ...item })) : [DEFAULT_CHATBOT];
-      setProfiles(list);
+    void reload().then((first) => {
       if (!touched.current) {
-        applyProfile(list[0] ?? DEFAULT_CHATBOT);
+        applyProfile(first);
       }
     });
+    // Load once when the editor opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function update<K extends keyof ChatbotProfile>(key: K, value: ChatbotProfile[K]) {
@@ -101,6 +141,9 @@ export function Chatbot() {
     });
   }
 
+  const isDefault = profile.is_default ?? profile.id === DEFAULT_CHATBOT_ID;
+  const scoped = profile.libraries ?? [];
+
   return (
     <VStack gap={5}>
       <Heading level={1}>{copy.chatbotTitle}</Heading>
@@ -113,6 +156,7 @@ export function Chatbot() {
             key={item.id}
             label={item.name}
             description={item.description}
+            isSelected={item.id === profile.id}
             onClick={() => applyProfile({ ...DEFAULT_CHATBOT, ...item })}
           />
         ))}
@@ -123,49 +167,47 @@ export function Chatbot() {
           variant="secondary"
           size="lg"
           onClick={() => {
+            touched.current = true;
             const created: ChatbotProfile = {
               ...DEFAULT_CHATBOT,
-              id: `chatbot-${profiles.length + 1}`,
+              id: newChatbotId(profiles),
               name: copy.chatbotNewName,
               description: copy.chatbotDefaultDescription,
+              starters: [],
             };
             setProfiles((current) => [...current, created]);
             applyProfile(created);
           }}
         />
         <Button
-          label={copy.chatbotReset}
+          label={isDefault ? copy.chatbotReset : copy.chatbotDelete}
           variant="secondary"
           size="lg"
-          onClick={() => {
-            void invokeCommand<ChatbotProfile>("chatbot_delete", { id: profile.id }).then(() => {
-              void invokeCommand<ChatbotProfile[]>("chatbot_list").then((items) => {
-                const list =
-                  items.length > 0
-                    ? items.map((item) => ({ ...DEFAULT_CHATBOT, ...item }))
-                    : [DEFAULT_CHATBOT];
-                setProfiles(list);
-                applyProfile(list[0] ?? DEFAULT_CHATBOT);
-              });
-            });
-          }}
+          onClick={() => setConfirmDelete(true)}
         />
       </HStack>
-      <TextInput
-        label={copy.chatbotName}
-        value={profile.name}
-        width="100%"
-        onChange={(value) => update("name", value)}
-      />
+      <TextInput label={copy.chatbotName} value={profile.name} width="100%" onChange={(value) => update("name", value)} />
       <TextInput
         label={copy.chatbotDescription}
         value={profile.description}
         width="100%"
         onChange={(value) => update("description", value)}
       />
+      {libraries.length > 0 ? (
+        <CheckboxList
+          label={copy.chatbotLibraries}
+          description={scoped.length === 0 ? copy.chatbotLibrariesAll : undefined}
+          value={scoped}
+          onChange={(values) => update("libraries", values)}
+        >
+          {libraries.map((library) => (
+            <CheckboxListItem key={library.id} value={library.id} label={library.name} />
+          ))}
+        </CheckboxList>
+      ) : null}
       <Selector
         label={copy.chatbotVoice}
-        options={VOICE_OPTIONS}
+        options={voiceOptions}
         value={profile.voice}
         width="100%"
         onChange={(value) => {
@@ -178,22 +220,22 @@ export function Chatbot() {
         label={copy.chatbotInstructions}
         value={profile.instructions}
         placeholder={copy.chatbotInstructionsHint}
-        maxLength={600}
+        maxLength={MAX_INSTRUCTIONS}
         rows={4}
         width="100%"
-        onChange={(value) => update("instructions", value.slice(0, 600))}
+        onChange={(value) => update("instructions", value.slice(0, MAX_INSTRUCTIONS))}
       />
       <Text as="p" color="secondary">
-        {profile.instructions.length}/600
+        {copy.chatbotGrounding}
       </Text>
-      {profile.instructions.length > 400 ? (
+      {profile.instructions.length > LONG_INSTRUCTIONS ? (
         <Text as="p" color="secondary">
           {copy.chatbotLongInstructions}
         </Text>
       ) : null}
       <Selector
         label={copy.chatbotLanguage}
-        options={LANGUAGE_OPTIONS}
+        options={languageOptions}
         value={profile.language}
         width="100%"
         onChange={(value) => {
@@ -204,7 +246,7 @@ export function Chatbot() {
       />
       <Selector
         label={copy.chatbotLength}
-        options={LENGTH_OPTIONS}
+        options={lengthOptions}
         value={profile.length}
         width="100%"
         onChange={(value) => {
@@ -215,7 +257,7 @@ export function Chatbot() {
       />
       <Selector
         label={copy.chatbotStrictness}
-        options={STRICT_OPTIONS}
+        options={strictOptions}
         value={profile.strictness}
         width="100%"
         onChange={(value) => {
@@ -224,41 +266,64 @@ export function Chatbot() {
           }
         }}
       />
-      {STARTER_LABELS.map((label, index) => (
-        <TextInput
-          key={label}
-          label={label}
-          value={starters[index] ?? ""}
-          width="100%"
-          onChange={(value) => updateStarter(index, value)}
-        />
-      ))}
+      <Text as="p" color="secondary">
+        {profile.strictness === "strict" ? copy.chatbotStrictHint : copy.chatbotBalancedHint}
+      </Text>
+      <VStack gap={3}>
+        <Heading level={2}>{copy.chatbotStarters}</Heading>
+        {starterLabels.map((label, index) => (
+          <TextInput
+            key={label}
+            label={label}
+            value={starters[index] ?? ""}
+            width="100%"
+            onChange={(value) => updateStarter(index, value)}
+          />
+        ))}
+      </VStack>
       <Button
         label={copy.chatbotSave}
         variant="primary"
         size="lg"
         onClick={() => {
           touched.current = true;
-          const nextProfile = {
-            ...profile,
-            starters: starters
-              .map((item) => item.trim())
-              .filter(Boolean)
-              .slice(0, 4),
-          };
-          void invokeCommand<ChatbotProfile>("chatbot_save", nextProfile).then((next) => {
-            const savedProfile = { ...DEFAULT_CHATBOT, ...next };
-            setProfile(savedProfile);
-            setStarters(padStarters(savedProfile.starters ?? []));
-            setProfiles((current) => {
-              const others = current.filter((item) => item.id !== savedProfile.id);
-              return [savedProfile, ...others];
-            });
-            setSaved(true);
-          });
+          const nextProfile = profileForSave(profile, starters);
+          void invokeCommand<unknown>("chatbot_save", { ...nextProfile, profile: nextProfile })
+            .then((raw) => {
+              const savedProfile = toChatbot(raw, nextProfile) ?? nextProfile;
+              applyProfile({ ...nextProfile, ...savedProfile });
+              setProfiles((current) => {
+                const exists = current.some((item) => item.id === savedProfile.id);
+                return exists
+                  ? current.map((item) => (item.id === savedProfile.id ? savedProfile : item))
+                  : [...current, savedProfile];
+              });
+              setSaved(true);
+            })
+            .catch((error) => setFailed(errorText(error) || copy.chatbotSaveFailed));
         }}
       />
       {saved ? <Text as="p">{copy.chatbotSaved}</Text> : null}
+      {saved && profile.warning ? <Text as="p">{profile.warning}</Text> : null}
+      {failed ? <Text as="p">{failed}</Text> : null}
+      <AlertDialog
+        isOpen={confirmDelete}
+        onOpenChange={setConfirmDelete}
+        title={isDefault ? copy.chatbotResetTitle : fill(copy.chatbotDeleteTitle, { name: profile.name })}
+        description={isDefault ? copy.chatbotResetBody : copy.chatbotDeleteBody}
+        actionLabel={isDefault ? copy.chatbotReset : copy.chatbotDelete}
+        actionVariant={isDefault ? "primary" : "destructive"}
+        cancelLabel={copy.connectCancel}
+        onAction={() => {
+          void invokeCommand<unknown>("chatbot_delete", { id: profile.id })
+            .then(() => reload(isDefault ? DEFAULT_CHATBOT_ID : undefined))
+            .then((next) => {
+              touched.current = false;
+              applyProfile(next);
+              setConfirmDelete(false);
+            });
+        }}
+      />
     </VStack>
   );
 }

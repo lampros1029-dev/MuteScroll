@@ -264,10 +264,8 @@ fn step4(w: &str) -> String {
     ];
     for suffix in SUFFIXES {
         if let Some(stem) = w.strip_suffix(suffix) {
-            if *suffix == "ion" {
-                if !(stem.ends_with('s') || stem.ends_with('t')) {
-                    continue;
-                }
+            if *suffix == "ion" && !(stem.ends_with('s') || stem.ends_with('t')) {
+                continue;
             }
             if r2_of(w).len() + suffix.len() <= w.len()
                 && w.len() - suffix.len() >= w.len() - r2_of(w).len()
@@ -350,7 +348,8 @@ fn region1(w: &str) -> &str {
 
 fn r1_of(w: &str) -> &str {
     if w.starts_with("gener") || w.starts_with("commun") || w.starts_with("arsen") {
-        let skip = if w.starts_with("arsen") { 5 } else { 5 };
+        // Porter2 exceptions: R1 starts after "gener", "commun" or "arsen".
+        let skip = if w.starts_with("commun") { 6 } else { 5 };
         if w.len() > skip {
             return &w[skip..];
         }

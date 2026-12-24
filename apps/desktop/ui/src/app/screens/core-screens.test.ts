@@ -1,0 +1,140 @@
+import { describe, expect, it } from "vitest";
+import { toComponentRows, summarize } from "../shell/components-model";
+import { shellCatalogs } from "../shell/strings";
+import { modelOptions } from "./Advanced";
+import { headerLine } from "./Components";
+import { chatbotReadiness } from "./Home";
+import { openLabel } from "./Onboarding";
+import { REPAIR_ACTIONS } from "./Repair";
+import { isSettingsSection, proxyPatch, SECTIONS, validProxy } from "./Settings";
+import { healthFrom, verifyResultHealthy } from "./Splash";
+
+const en = shellCatalogs.en;
+const MB = 1024 * 1024;
+
+const ROWS = toComponentRows([
+  { id: "search", role: "search", status: "ready", total: 1, received: 1 },
+  { id: "llama", role: "runtime", status: "ready", total: 40 * MB, received: 40 * MB },
+  { id: "embed", role: "embed", status: "queued", total: 310 * MB, received: 0 },
+  { id: "qwen3.5-2b", role: "chat", status: "queued", total: 1300 * MB, received: 0, model_name: "Qwen3.5-2B" },
+]);
+
+describe("health splash", () => {
+  it("reads repair results from Rust and from older mocks", () => {
+    expect(verifyResultHealthy(true)).toBe(true);
+    expect(verifyResultHealthy(false)).toBe(false);
+    expect(verifyResultHealthy({ ok: false })).toBe(false);
+    expect(verifyResultHealthy({ ok: true })).toBe(true);
+  });
+
+  it("opens Repair when settings do not answer or the engine failed", () => {
+    expect(healthFrom(true, undefined)).toEqual({ healthy: true, message: null });
+    expect(healthFrom(false, undefined).healthy).toBe(false);
+    expect(healthFrom(true, { embed: "ready", chat: "failed", message: "Windows blocked it." })).toEqual({
+      healthy: false,
+      message: "Windows blocked it.",
+    });
+    expect(healthFrom(true, { embed: "waiting", chat: "waiting" }).healthy).toBe(true);
+  });
+
+  it("opens Repair with the safe-mode banner when the core reports safe mode", () => {
+    expect(healthFrom(true, { embed: "ready", chat: "stopped" }, { theme: "system", safe_mode: true })).toEqual({
+      healthy: false,
+      message: null,
+      safeMode: true,
+    });
+    expect(healthFrom(true, { embed: "ready", safe_mode: true }).safeMode).toBe(true);
+    expect(healthFrom(true, { embed: "ready" }, { safe_mode: false }).healthy).toBe(true);
+  });
+});
+
+describe("Home and Components lines", () => {
+  it("says what the chatbot is waiting for", () => {
+    expect(chatbotReadiness(summarize(ROWS), true, en)?.title).toBe(en.homeChatbotNeedsDownload);
+    expect(chatbotReadiness(summarize(ROWS), false, en)).toBeNull();
+    const downloading = ROWS.map((row) =>
+      row.role === "chat" ? { ...row, status: "downloading" as const, progress: 62 } : row,
+    );
+    expect(chatbotReadiness(summarize(downloading), true, en)?.title).toBe(
+      "Your chatbot is getting ready · 62%. You can search now.",
+    );
+    const checking = ROWS.map((row) =>
+      row.role === "chat" ? { ...row, status: "verifying" as const, received: row.total, progress: 100 } : row,
+    );
+    expect(chatbotReadiness(summarize(checking), true, en)?.title).toBe(en.homeChatbotVerifying);
+    const ready = ROWS.map((row) => ({ ...row, status: "ready" as const, received: row.total }));
+    expect(chatbotReadiness(summarize(ready), true, en)?.title).toBe("Your chatbot is ready.");
+  });
+
+  it("writes the download header without a time until one is measured", () => {
+    expect(headerLine(ROWS, summarize(ROWS), en, "en")).toBe("Search works now; chat after a 1.6 GB download.");
+    const moving = ROWS.map((row) =>
+      row.role === "embed" ? { ...row, status: "downloading" as const, received: 155 * MB, speedBps: 10 * MB } : row,
+    );
+    expect(headerLine(moving, summarize(moving), en, "en")).toMatch(/^Setting up · .+ of .+ GB$/);
+    const timed = moving.map((row) => (row.role === "embed" ? { ...row, etaSecs: 16 } : row));
+    expect(headerLine(timed, summarize(timed), en, "en")).toMatch(/^Setting up · .+ · about \d+ min left$/);
+  });
+});
+
+describe("Advanced model choice", () => {
+  it("offers the starter and the larger model, local first", () => {
+    const options = modelOptions(ROWS, en);
+    expect(options.map((option) => option.value)).toEqual(["starter", "larger"]);
+    expect(options[0].label).toBe("Starter model (recommended) · Qwen3.5-2B");
+  });
+
+  it("lists every answer model by id when there are several", () => {
+    const rows = [
+      ...ROWS,
+      ...toComponentRows([{ id: "qwen3.5-4b", role: "chat", status: "queued", total: 2700 * MB, model_name: "Qwen3.5-4B" }]),
+    ];
+    const options = modelOptions(rows, en);
+    expect(options.map((option) => option.value)).toEqual(["starter", "qwen3.5-4b"]);
+    expect(options[1].label).toBe("Qwen3.5-4B (not downloaded yet)");
+  });
+});
+
+describe("Settings proxy", () => {
+  it("accepts what settings_set accepts", () => {
+    expect(validProxy("")).toBe(true);
+    expect(validProxy("http://proxy.example:8080")).toBe(true);
+    expect(validProxy("socks5://127.0.0.1:1080")).toBe(true);
+    expect(validProxy("proxy.example:8080")).toBe(false);
+    expect(validProxy("http://user:secret@proxy.example:8080")).toBe(false);
+    expect(validProxy("http://proxy.example:8080/path")).toBe(false);
+    expect(validProxy("ftp://proxy.example")).toBe(false);
+    expect(proxyPatch(" http://proxy.example:8080 ")).toEqual({
+      proxy_mode: "manual",
+      proxy_url: "http://proxy.example:8080",
+    });
+    expect(proxyPatch("")).toEqual({ proxy_mode: "system", proxy_url: "" });
+  });
+});
+
+describe("Repair", () => {
+  it("asks before resetting settings or restoring a backup", () => {
+    const confirmed = REPAIR_ACTIONS.filter((action) => action.confirm).map((action) => action.command);
+    expect(confirmed).toEqual(["repair_restore_backup", "repair_reset_settings"]);
+    expect(REPAIR_ACTIONS.map((action) => action.command)).toContain("repair_safe_mode");
+  });
+});
+
+describe("Onboarding: Ask your library", () => {
+  it("opens timed passages at the second and untimed ones at the line", () => {
+    expect(openLabel("12:34", 754000, en)).toBe("Open at 12:34");
+    expect(openLabel("00:04", null, en)).toBe("Open at 00:04");
+    expect(openLabel("¶ 12, no timestamp", null, en)).toBe("Show line");
+    expect(openLabel("12:34", 754000, shellCatalogs.el)).toBe("Άνοιγμα στο 12:34");
+  });
+});
+
+describe("Settings sections", () => {
+  it("lists every section of 6.8 once, with Advanced holding model selection", () => {
+    expect(SECTIONS).toEqual(["general", "answers", "storage", "network", "privacy", "help", "advanced", "about"]);
+    expect(new Set(SECTIONS).size).toBe(SECTIONS.length);
+    expect(isSettingsSection("advanced")).toBe(true);
+    expect(isSettingsSection("models")).toBe(false);
+    expect(isSettingsSection(null)).toBe(false);
+  });
+});

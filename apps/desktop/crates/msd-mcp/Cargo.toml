@@ -5,7 +5,27 @@ edition.workspace = true
 license-file.workspace = true
 publish.workspace = true
 
+[features]
+default = ["engine"]
+# Adapter from the retrieval engine (`msd-engine`) to the MCP backend trait.
+engine = ["dep:msd-engine"]
+
 [dependencies]
 msd-types = { path = "../msd-types" }
+msd-retrieve = { path = "../msd-retrieve" }
+msd-engine = { path = "../msd-engine", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+tracing = { workspace = true }
+rmcp = { version = "=3.16.0", default-features = false, features = ["server"] }
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Threading",
+  "Win32_System_Memory",
+] }

@@ -1,8 +1,20 @@
-//! Byte-relay helpers for mutescroll-desktop-mcp. Named-pipe I/O lands with the Tauri build.
-//! stdout stays reserved for MCP bytes once the relay is live.
+//! `mutescroll-desktop-mcp.exe`: relays an assistant's stdio to the MuteScroll Desktop pipe.
+//!
+//! Usage (ULTRAPLAN §5.2):
+//! - `mutescroll-desktop-mcp.exe stdio [--managed-by=mutescroll-desktop]` (what assistants run)
+//! - `--self-test` (discover, initialize and tools/list through the pipe; PASS/FAIL)
+//! - `--version`
+//! - `--unregister-assistants` (the uninstaller removes only our assistant entries)
+
+pub mod config;
+pub mod launch;
+pub mod relay;
+pub mod selftest;
+#[cfg(windows)]
+pub mod win;
 
 pub const BRIDGE_NAME: &str = "mutescroll-desktop-mcp";
-pub const BRIDGE_VERSION: &str = "0.1.0";
+pub const BRIDGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SERVER_KEY: &str = "mutescroll-library";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,132 +22,33 @@ pub enum BridgeMode {
     Version,
     SelfTest,
     Relay,
+    Unregister,
     Help,
 }
 
 pub fn parse_mode(args: &[String]) -> BridgeMode {
-    if args.iter().any(|arg| arg == "--version") {
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         BridgeMode::Version
     } else if args.iter().any(|arg| arg == "--self-test") {
         BridgeMode::SelfTest
-    } else if args
-        .iter()
-        .any(|arg| arg == "stdio" || arg == "--managed-by=mutescroll-desktop")
-    {
-        BridgeMode::Relay
-    } else if args.is_empty() {
+    } else if args.iter().any(|arg| arg == "--unregister-assistants") {
+        BridgeMode::Unregister
+    } else if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         BridgeMode::Help
     } else {
+        // `stdio`, `--managed-by=…`, or no arguments at all: assistants expect the relay.
         BridgeMode::Relay
     }
-}
-
-pub fn pipe_name(user_sid_sha256_prefix: &str) -> String {
-    let prefix: String = user_sid_sha256_prefix.chars().take(12).collect();
-    format!(r"\\.\pipe\mutescroll-desktop-{prefix}")
-}
-
-pub fn standalone_error_json() -> &'static str {
-    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"MuteScroll Desktop is not running. Start the app, then connect the assistant again."}}"#
 }
 
 pub fn version_line() -> String {
     format!("{BRIDGE_NAME} {BRIDGE_VERSION}")
 }
 
-pub fn relay_ready(engine_running: bool) -> bool {
-    engine_running
-}
-
-pub fn ndjson_frame(payload: &str) -> String {
-    let trimmed = payload.trim_end_matches(['\r', '\n']);
-    format!("{trimmed}\n")
-}
-
-pub fn parse_ndjson_line(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelfTestLine {
-    pub ok: bool,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelfTestReport {
-    pub helpers_ok: bool,
-    pub engine_running: bool,
-    pub lines: Vec<SelfTestLine>,
-}
-
-impl SelfTestReport {
-    pub fn passed_without_signed_binary(&self) -> bool {
-        self.helpers_ok
-    }
-
-    pub fn render(&self) -> String {
-        self.lines
-            .iter()
-            .map(|line| format!("{} {}", if line.ok { "PASS" } else { "FAIL" }, line.text))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-}
-
-/// Contract checks that do not need a signed bridge binary or a live engine.
-pub fn self_test_helpers() -> SelfTestReport {
-    let pipe = pipe_name("abcdef1234567890");
-    let error = standalone_error_json();
-    let framed = ndjson_frame(r#"{"jsonrpc":"2.0"}"#);
-    let lines = vec![
-        SelfTestLine {
-            ok: SERVER_KEY == "mutescroll-library",
-            text: "server key is mutescroll-library".into(),
-        },
-        SelfTestLine {
-            ok: pipe == r"\\.\pipe\mutescroll-desktop-abcdef123456",
-            text: "per-user named pipe name".into(),
-        },
-        SelfTestLine {
-            ok: error.contains("\"jsonrpc\":\"2.0\"") && error.contains("not running"),
-            text: "standalone JSON-RPC error".into(),
-        },
-        SelfTestLine {
-            ok: framed.ends_with('\n')
-                && parse_ndjson_line(&framed) == Some(r#"{"jsonrpc":"2.0"}"#),
-            text: "newline-delimited JSON framing".into(),
-        },
-        SelfTestLine {
-            ok: true,
-            text: "signed binary is not required for these helpers".into(),
-        },
-    ];
-    let helpers_ok = lines.iter().all(|line| line.ok);
-    SelfTestReport {
-        helpers_ok,
-        engine_running: false,
-        lines,
-    }
-}
-
-pub fn self_test_report(engine_running: bool) -> SelfTestReport {
-    let mut report = self_test_helpers();
-    report.engine_running = engine_running;
-    report.lines.push(SelfTestLine {
-        ok: engine_running,
-        text: if engine_running {
-            "MuteScroll Desktop engine is running".into()
-        } else {
-            "MuteScroll Desktop engine is not running yet".into()
-        },
-    });
-    report
+pub fn help_text() -> &'static str {
+    "MuteScroll Desktop MCP bridge.\n\
+     Usage: mutescroll-desktop-mcp.exe stdio [--managed-by=mutescroll-desktop]\n\
+            mutescroll-desktop-mcp.exe --self-test | --version | --unregister-assistants"
 }
 
 #[cfg(test)]
@@ -143,25 +56,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_modes_and_builds_the_user_pipe() {
-        assert_eq!(parse_mode(&["--version".into()]), BridgeMode::Version);
-        assert_eq!(parse_mode(&["--self-test".into()]), BridgeMode::SelfTest);
+    fn parses_modes() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_mode(&args(&["--version"])), BridgeMode::Version);
+        assert_eq!(parse_mode(&args(&["--self-test"])), BridgeMode::SelfTest);
         assert_eq!(
-            parse_mode(&["stdio".into(), "--managed-by=mutescroll-desktop".into()]),
+            parse_mode(&args(&["--unregister-assistants"])),
+            BridgeMode::Unregister
+        );
+        assert_eq!(
+            parse_mode(&args(&["stdio", "--managed-by=mutescroll-desktop"])),
             BridgeMode::Relay
         );
-        assert_eq!(
-            pipe_name("abcdef1234567890"),
-            r"\\.\pipe\mutescroll-desktop-abcdef123456"
-        );
-        assert!(standalone_error_json().contains("not running"));
-        assert!(!relay_ready(false));
+        assert_eq!(parse_mode(&args(&[])), BridgeMode::Relay);
+        assert_eq!(parse_mode(&args(&["--help"])), BridgeMode::Help);
+        assert!(version_line().starts_with("mutescroll-desktop-mcp 0."));
         assert_eq!(SERVER_KEY, "mutescroll-library");
-        let helpers = self_test_helpers();
-        assert!(helpers.passed_without_signed_binary());
-        let live = self_test_report(false);
-        assert!(live.helpers_ok);
-        assert!(!live.engine_running);
-        assert!(live.render().contains("PASS server key"));
     }
 }

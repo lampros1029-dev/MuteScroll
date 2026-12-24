@@ -81,7 +81,13 @@ fn split_long_segments(
             out.push(segment.clone());
             continue;
         }
-        let sentences = split_sentences(&segment.text);
+        let mut sentences = split_sentences(&segment.text);
+        // Pieces still over the cap (no sentence ends, as in auto captions) split at words.
+        let piece_cap = (HARD_CAP as f64 * 0.8) as u32;
+        sentences = sentences
+            .into_iter()
+            .flat_map(|sentence| split_words(&sentence, piece_cap, language))
+            .collect();
         if sentences.len() <= 1 {
             out.push(segment.clone());
             continue;
@@ -121,12 +127,46 @@ fn split_long_segments(
     out
 }
 
-fn split_sentences(text: &str) -> Vec<String> {
+/// Split `text` at word boundaries into pieces of at most `cap` estimated tokens.
+fn split_words(text: &str, cap: u32, language: Option<&str>) -> Vec<String> {
+    if estimate_tokens(text, language) <= cap {
+        return vec![text.to_string()];
+    }
     let mut out = Vec::new();
     let mut current = String::new();
-    for ch in text.chars() {
+    for word in text.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if !current.is_empty() && estimate_tokens(&candidate, language) > cap {
+            out.push(std::mem::take(&mut current));
+            current = word.to_string();
+        } else {
+            current = candidate;
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    // A sentence ends at . ! ? ; … or the Greek question mark when whitespace or the end of the
+    // text follows, so decimals ("3.5%"), times ("12:30") and dotted acronyms stay whole.
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         current.push(ch);
-        if matches!(ch, '.' | '!' | '?' | ';' | '…' | '\u{037E}') {
+        let ends = matches!(ch, '.' | '!' | '?' | ';' | '…' | '\u{037E}')
+            && chars
+                .peek()
+                .map(|next| next.is_whitespace())
+                .unwrap_or(true);
+        if ends {
             let trimmed = current.trim();
             if !trimmed.is_empty() {
                 out.push(trimmed.to_string());
@@ -245,17 +285,17 @@ pub fn simhash64(text: &str) -> u64 {
     let mut weights = [0i32; 64];
     for token in text.split_whitespace() {
         let hash = fnv64(token.as_bytes());
-        for bit in 0..64 {
+        for (bit, weight) in weights.iter_mut().enumerate() {
             if (hash >> bit) & 1 == 1 {
-                weights[bit] += 1;
+                *weight += 1;
             } else {
-                weights[bit] -= 1;
+                *weight -= 1;
             }
         }
     }
     let mut out = 0u64;
-    for bit in 0..64 {
-        if weights[bit] >= 0 {
+    for (bit, weight) in weights.iter().enumerate() {
+        if *weight >= 0 {
             out |= 1 << bit;
         }
     }
@@ -316,6 +356,60 @@ mod tests {
             ],
             uncertain_spans: Vec::new(),
         }
+    }
+
+    #[test]
+    fn long_unpunctuated_segments_split_under_the_cap() {
+        let mut t = sample();
+        let words: Vec<String> = (0..900).map(|i| format!("word{i}")).collect();
+        t.segments[0].text = words.join(" ");
+        t.segments[0].end_ms = Some(600_000);
+        let chunks = chunk_transcript("tr_long", &t);
+        assert!(chunks.len() > 3);
+        assert!(
+            chunks.iter().all(|c| c.est_tokens <= HARD_CAP),
+            "{:?}",
+            chunks.iter().map(|c| c.est_tokens).collect::<Vec<_>>()
+        );
+        let rejoined = chunks
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(rejoined, format!("{} Short line two.", words.join(" ")));
+        // Interpolated times stay inside the segment.
+        assert!(chunks.iter().all(|c| c.start_ms.unwrap() >= 1000));
+    }
+
+    #[test]
+    fn chunk_sizes_follow_the_target() {
+        let mut t = sample();
+        t.segments = (0..200u32)
+            .map(|i| CanonicalSegment {
+                idx: i,
+                start_ms: Some(u64::from(i) * 5_000),
+                end_ms: Some(u64::from(i) * 5_000 + 4_000),
+                speaker: None,
+                text: "This is one spoken sentence of ordinary length here.".into(),
+                time_quality: TimeQuality::Exact,
+                uncertain: Vec::new(),
+            })
+            .collect();
+        let chunks = chunk_transcript("tr_sizes", &t);
+        let mut sizes: Vec<u32> = chunks.iter().map(|c| c.est_tokens).collect();
+        sizes.sort_unstable();
+        let p95 = sizes[(sizes.len() * 95 / 100).min(sizes.len() - 1)];
+        assert!(p95 <= 330, "p95 {p95}");
+        assert!(sizes.iter().all(|s| *s <= HARD_CAP));
+        // Every segment is covered exactly once, in order.
+        let mut next = 0;
+        for chunk in &chunks {
+            assert_eq!(chunk.seg_from, next);
+            next = chunk.seg_to + 1;
+        }
+        assert_eq!(next, 200);
+        // Public ids are stable for the same input.
+        assert_eq!(chunk_transcript("tr_sizes", &t), chunks);
     }
 
     #[test]

@@ -11,6 +11,11 @@ the MuteScroll name or logo, except to identify the official MuteScroll
 Desktop application and to keep the Required Notice lines that this
 distribution provides.
 
+Third-party components
+MuteScroll Desktop includes third-party software and model files under
+their own licenses. They are listed, with their license texts, in
+resources\legal\THIRD_PARTY_NOTICES.txt in the install folder.
+
 # PolyForm Noncommercial License 1.0.0
 
 <https://polyformproject.org/licenses/noncommercial/1.0.0>

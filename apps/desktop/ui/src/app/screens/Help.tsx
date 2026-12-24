@@ -1,34 +1,60 @@
 import { useState } from "react";
 import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
+import { Kbd } from "@astryxdesign/core/Kbd";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { Markdown } from "@astryxdesign/core/Markdown";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
-import { copy } from "../../copy/en";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { useCopy, useLanguage, type Copy } from "../../copy";
 import { helpArticlesEl } from "../../copy/help-el";
-import { helpArticles } from "../../copy/help-en";
+import { helpArticles, type HelpArticle } from "../../copy/help-en";
 import type { DiagReport } from "../../ipc/bindings";
-import { invokeCommand } from "../../ipc/client";
+import { errorText, invokeCommand } from "../../ipc/client";
+import { CopyButton } from "./Reader";
 
-const DIAG_PATH = "MuteScrollDesktop\\exports\\diagnostics.zip";
+const DIAG_PATH = "%LOCALAPPDATA%\\MuteScrollDesktop\\diagnostics";
 
 type HelpProps = {
   onRepair: () => void;
 };
 
+/** Greek articles where a Greek draft exists, English for the rest, in the English order. */
+export function articlesFor(language: "en" | "el"): HelpArticle[] {
+  if (language !== "el") {
+    return helpArticles;
+  }
+  return helpArticles.map((article) => helpArticlesEl.find((item) => item.id === article.id) ?? article);
+}
+
+export function filterArticles(articles: HelpArticle[], query: string): HelpArticle[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return articles;
+  }
+  return articles.filter((article) => article.markdown.toLowerCase().includes(needle));
+}
+
+export function shortcuts(copy: Copy): Array<{ keys: string; label: string }> {
+  return [
+    { keys: "Ctrl+K", label: copy.shortcutPalette },
+    { keys: "Ctrl+V", label: copy.shortcutPaste },
+    { keys: "Enter", label: copy.shortcutAsk },
+    { keys: "Shift+Enter", label: copy.shortcutNewLine },
+    { keys: "Esc", label: copy.shortcutStop },
+  ];
+}
+
 export function Help({ onRepair }: HelpProps) {
+  const copy = useCopy();
+  const language = useLanguage();
   const [notes, setNotes] = useState<string[] | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [folderNote, setFolderNote] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const language = (() => {
-    try {
-      return window.localStorage.getItem("ms_desktop_language") ?? "en";
-    } catch {
-      return "en";
-    }
-  })();
-  const articles = language === "el" ? helpArticlesEl : helpArticles;
+  const [query, setQuery] = useState("");
+  const articles = articlesFor(language);
+  const shown = filterArticles(articles, query);
   const selected = articles.find((article) => article.id === selectedId) ?? null;
 
   return (
@@ -39,26 +65,30 @@ export function Help({ onRepair }: HelpProps) {
       </Text>
       {selected ? (
         <VStack gap={4}>
-          <Button
-            label={copy.helpBack}
-            variant="secondary"
-            size="lg"
-            onClick={() => setSelectedId(null)}
-          />
+          <Button label={copy.helpBack} variant="secondary" size="lg" onClick={() => setSelectedId(null)} />
           <Markdown headingLevelStart={2}>{selected.markdown}</Markdown>
         </VStack>
       ) : (
-        <List header={copy.helpStart} hasDividers>
-          {articles.map((article) => (
-            <ListItem
-              key={article.id}
-              label={article.title}
-              description={article.body}
-              onClick={() => setSelectedId(article.id)}
-            />
-          ))}
-          <ListItem label={copy.helpRepair} description={copy.repairBody} onClick={onRepair} />
-        </List>
+        <VStack gap={4}>
+          <TextInput label={copy.helpSearch} type="search" value={query} width="100%" onChange={setQuery} />
+          <List header={copy.helpStart} hasDividers>
+            {shown.map((article) => (
+              <ListItem
+                key={article.id}
+                label={article.title}
+                description={article.body}
+                onClick={() => setSelectedId(article.id)}
+              />
+            ))}
+            <ListItem label={copy.helpRepair} description={copy.repairBody} onClick={onRepair} />
+          </List>
+          {shown.length === 0 ? <Text as="p">{copy.helpNoMatch}</Text> : null}
+          <List header={copy.shortcutsTitle} hasDividers>
+            {shortcuts(copy).map((item) => (
+              <ListItem key={item.keys} label={item.label} endContent={<Kbd keys={item.keys} />} />
+            ))}
+          </List>
+        </VStack>
       )}
       <Text as="p">{copy.aboutLicense}</Text>
       <HStack gap={3} wrap="wrap">
@@ -67,9 +97,9 @@ export function Help({ onRepair }: HelpProps) {
           variant="primary"
           size="lg"
           onClick={() => {
-            void invokeCommand<DiagReport>("diag_create").then((report) => {
-              setNotes(report.notes);
-            });
+            void invokeCommand<DiagReport>("diag_create")
+              .then((report) => setNotes(Array.isArray(report?.notes) ? report.notes : []))
+              .catch((error) => setNotes([errorText(error) || copy.helpDiagFailed]));
           }}
         />
         <Button
@@ -77,21 +107,14 @@ export function Help({ onRepair }: HelpProps) {
           variant="secondary"
           size="lg"
           onClick={() => {
-            setNotes((current) => current ?? [copy.helpPrivacyBody, DIAG_PATH]);
+            void invokeCommand("open_external", { url: null, folder: "diagnostics" })
+              .then(() => setFolderNote(null))
+              .catch(() => setFolderNote(`${copy.helpPrivacyBody} ${DIAG_PATH}`));
           }}
         />
-        <Button
-          label={copied ? copy.helpCopied : copy.helpCopyPath}
-          variant="secondary"
-          size="lg"
-          className="ms-copy-action"
-          onClick={() => {
-            void navigator.clipboard.writeText(DIAG_PATH).then(() => {
-              setCopied(true);
-            });
-          }}
-        />
+        <CopyButton label={copy.helpCopyPath} text={DIAG_PATH} size="lg" />
       </HStack>
+      {folderNote ? <Text as="p">{folderNote}</Text> : null}
       {notes ? (
         <VStack gap={2}>
           <Text as="p">

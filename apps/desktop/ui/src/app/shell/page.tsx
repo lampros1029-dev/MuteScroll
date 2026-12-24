@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AppShell } from "@astryxdesign/core/AppShell";
+import { Button } from "@astryxdesign/core/Button";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
 import {
   SideNav,
@@ -7,15 +8,13 @@ import {
   SideNavItem,
   SideNavSection,
 } from "@astryxdesign/core/SideNav";
-import { HStack } from "@astryxdesign/core/Stack";
+import { HStack, StackItem } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
-import { copy } from "../../copy/en";
 import type { ThemeMode } from "../theme";
 import { useLibrary } from "../library";
 import { CommandPaletteHost } from "../CommandPaletteHost";
 import { AddTranscripts } from "../screens/AddTranscripts";
-import { Advanced } from "../screens/Advanced";
 import { Ask } from "../screens/Ask";
 import { Chatbot } from "../screens/Chatbot";
 import { Components } from "../screens/Components";
@@ -27,40 +26,136 @@ import { Reader } from "../screens/Reader";
 import { Repair } from "../screens/Repair";
 import { Search } from "../screens/Search";
 import { Settings } from "../screens/Settings";
+import { answersStatus, downloadMeter } from "./components-model";
+import { useComponents } from "./components-store";
+import {
+  AddIcon,
+  AskIcon,
+  ConnectIcon,
+  DownloadIcon,
+  HelpIcon,
+  HomeIcon,
+  LibraryIcon,
+  MuteScrollMark,
+  ProfileIcon,
+  SearchIcon,
+  SettingsIcon,
+} from "./icons";
+import { contentWidthFor, isScreen, readerRequested, shortcutTarget, type Screen } from "./navigation";
+import { fill, useShellStrings } from "./strings";
 
-type Screen =
-  | "home"
-  | "add"
-  | "search"
-  | "ask"
-  | "libraries"
-  | "connect"
-  | "components"
-  | "help"
-  | "settings"
-  | "advanced"
-  | "reader"
-  | "repair"
-  | "chatbot";
+export type { Screen } from "./navigation";
 
 type ShellProps = {
+  initialScreen?: Screen;
+  /** Set when the health splash found a problem and opened Repair. */
+  startupProblem?: string | null;
+  /** The core started in safe mode after a problem; Repair shows the safe-mode banner. */
+  safeMode?: boolean;
   onThemeChange?: (theme: ThemeMode) => void;
 };
 
-export function ShellSideNav({ onThemeChange }: ShellProps) {
-  const [screen, setScreen] = useState<Screen>("home");
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const { selected, openAt, openTranscript, clearTranscript } = useLibrary();
+/** Status footer: search, answers, the download mini-meter and import progress (6.2). */
+function StatusFooter({ onComponents }: { onComponents: () => void }) {
+  const s = useShellStrings();
+  const { rows, summary } = useComponents();
+  const { importProgress } = useLibrary();
+  const answers = answersStatus(rows, summary, s);
+  const meter = downloadMeter(rows, summary, s);
+  return (
+    <LayoutFooter>
+      <HStack gap={5} vAlign="center" role="status" aria-label={s.statusFooter}>
+        <HStack gap={2} vAlign="center">
+          <StatusDot variant="success" label={s.statusSearch} />
+          <Text type="supporting" color="secondary" maxLines={1}>
+            {s.statusSearch}
+          </Text>
+        </HStack>
+        {answers ? (
+          <HStack gap={2} vAlign="center">
+            <StatusDot variant={answers.variant} label={answers.label} />
+            <Text type="supporting" color="secondary" maxLines={1}>
+              {answers.label}
+            </Text>
+          </HStack>
+        ) : null}
+        {importProgress ? (
+          <Text type="supporting" color="secondary" maxLines={1} hasTabularNumbers>
+            {fill(s.statusImporting, { done: importProgress.done, total: importProgress.total })}
+          </Text>
+        ) : null}
+        <StackItem size="fill" />
+        {meter ? (
+          <Button
+            label={meter}
+            variant="ghost"
+            size="sm"
+            icon={<DownloadIcon width={16} height={16} />}
+            onClick={onComponents}
+          />
+        ) : null}
+      </HStack>
+    </LayoutFooter>
+  );
+}
 
-  function go(next: Screen) {
-    clearTranscript();
-    setScreen(next);
-  }
+/** The last `app://navigate` request the shell showed (module scope, so a remount does not repeat it). */
+let shownOpenRequest = 0;
+
+export function ShellSideNav({
+  initialScreen = "home",
+  startupProblem = null,
+  safeMode = false,
+  onThemeChange,
+}: ShellProps) {
+  const s = useShellStrings();
+  const [screen, setScreen] = useState<Screen>(initialScreen);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const { selected, openAt, openTranscript, clearTranscript, openRequest } = useLibrary();
+
+  // `mutescroll-desktop://open?transcript=…&t=…` (lane L5's `app://navigate`): the library
+  // already points at that line; the shell shows the Reader.
+  useEffect(() => {
+    if (readerRequested(openRequest, shownOpenRequest)) {
+      shownOpenRequest = openRequest;
+      setScreen("reader");
+    }
+  }, [openRequest]);
+
+  const go = useCallback(
+    (next: Screen) => {
+      clearTranscript();
+      setScreen(next);
+    },
+    [clearTranscript],
+  );
 
   function openReader(id: string, timestamp?: string) {
     openTranscript(id, timestamp);
     setScreen("reader");
   }
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      const target = shortcutTarget(event);
+      if (target) {
+        event.preventDefault();
+        go(target);
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [go]);
+
+  const item = (id: Screen, label: string, icon: typeof HomeIcon, selected = screen === id) => (
+    <SideNavItem
+      label={label}
+      icon={icon}
+      isSelected={selected}
+      aria-current={selected ? "page" : undefined}
+      onClick={() => go(id)}
+    />
+  );
 
   return (
     <AppShell
@@ -68,93 +163,37 @@ export function ShellSideNav({ onThemeChange }: ShellProps) {
       sideNav={
         <SideNav
           collapsible
-          resizable={{ defaultWidth: 260, minWidth: 220, maxWidth: 360 }}
-          header={<SideNavHeading heading={copy.product} subheading={copy.promiseShort} />}
+          resizable={{ defaultWidth: 248, minWidth: 216, maxWidth: 340 }}
+          header={
+            <SideNavHeading
+              heading={s.product}
+              subheading={s.promiseShort}
+              icon={<MuteScrollMark size={32} />}
+            />
+          }
           footer={
-            <SideNavSection title={copy.navAdvanced} isHeaderHidden>
-              <SideNavItem
-                label={copy.navSettings}
-                icon="check"
-                isSelected={screen === "settings"}
-                onClick={() => go("settings")}
-              />
-              <SideNavItem
-                label={copy.navHelp}
-                icon="copy"
-                isSelected={screen === "help"}
-                onClick={() => go("help")}
-              />
-              <SideNavItem
-                label={copy.navAdvanced}
-                icon="wrench"
-                collapsible={{ defaultIsCollapsed: true }}
-                isSelected={screen === "advanced"}
-              >
-                <SideNavItem
-                  label={copy.modelLabel}
-                  isSelected={screen === "advanced"}
-                  onClick={() => go("advanced")}
-                />
-              </SideNavItem>
+            <SideNavSection title={s.navMore} isHeaderHidden>
+              {item("help", s.navHelp, HelpIcon)}
+              {item("settings", s.navSettings, SettingsIcon, screen === "settings" || screen === "repair")}
             </SideNavSection>
           }
         >
-          <SideNavSection title="Main" isHeaderHidden>
-            <SideNavItem
-              label={copy.navHome}
-              icon="info"
-              isSelected={screen === "home"}
-              onClick={() => go("home")}
-            />
-            <SideNavItem
-              label={copy.navAdd}
-              icon="upload"
-              isSelected={screen === "add"}
-              onClick={() => go("add")}
-            />
-            <SideNavItem
-              label={copy.navSearch}
-              icon="search"
-              isSelected={screen === "search"}
-              onClick={() => go("search")}
-            />
-            <SideNavItem
-              label={copy.navAsk}
-              icon="microphone"
-              isSelected={screen === "ask"}
-              onClick={() => go("ask")}
-            />
-            <SideNavItem
-              label={copy.navChatbot}
-              icon="microphone"
-              isSelected={screen === "chatbot"}
-              onClick={() => go("chatbot")}
-            />
-            <SideNavItem
-              label={copy.navLibraries}
-              icon="viewColumns"
-              isSelected={screen === "libraries" || screen === "reader"}
-              onClick={() => go("libraries")}
-            />
-            <SideNavItem
-              label={copy.navConnect}
-              icon="externalLink"
-              isSelected={screen === "connect"}
-              onClick={() => go("connect")}
-            />
-            <SideNavItem
-              label={copy.navComponents}
-              icon="clock"
-              isSelected={screen === "components"}
-              onClick={() => go("components")}
-            />
+          <SideNavSection title={s.navMain} isHeaderHidden>
+            {item("home", s.navHome, HomeIcon)}
+            {item("add", s.navAdd, AddIcon)}
+            {item("search", s.navSearch, SearchIcon)}
+            {item("ask", s.navAsk, AskIcon)}
+            {item("chatbot", s.navChatbot, ProfileIcon)}
+            {item("libraries", s.navLibraries, LibraryIcon, screen === "libraries" || screen === "reader")}
+            {item("connect", s.navConnect, ConnectIcon)}
+            {item("components", s.navComponents, DownloadIcon)}
           </SideNavSection>
         </SideNav>
       }
     >
       <Layout
         height="fill"
-        contentWidth={768}
+        contentWidth={contentWidthFor(screen)}
         content={
           <LayoutContent padding={6}>
             {screen === "home" ? (
@@ -162,6 +201,8 @@ export function ShellSideNav({ onThemeChange }: ShellProps) {
                 onAdd={() => go("add")}
                 onSearch={() => go("search")}
                 onAsk={() => go("ask")}
+                onConnect={() => go("connect")}
+                onComponents={() => go("components")}
                 onOpen={openReader}
               />
             ) : null}
@@ -185,38 +226,31 @@ export function ShellSideNav({ onThemeChange }: ShellProps) {
             {screen === "connect" ? <Connect /> : null}
             {screen === "components" ? <Components /> : null}
             {screen === "help" ? <Help onRepair={() => go("repair")} /> : null}
-            {screen === "repair" ? <Repair /> : null}
-            {screen === "settings" ? <Settings onThemeChange={onThemeChange} /> : null}
-            {screen === "advanced" ? <Advanced /> : null}
+            {screen === "repair" ? (
+              <Repair
+                problem={initialScreen === "repair" ? startupProblem : null}
+                isSafeMode={safeMode}
+                isStartupProblem={initialScreen === "repair" && !safeMode}
+                onThemeChange={onThemeChange}
+              />
+            ) : null}
+            {screen === "settings" ? (
+              <Settings
+                onThemeChange={onThemeChange}
+                onRepair={() => go("repair")}
+                onHelp={() => go("help")}
+                onComponents={() => go("components")}
+              />
+            ) : null}
           </LayoutContent>
         }
-        footer={
-          <LayoutFooter>
-            <HStack gap={2} vAlign="center">
-              <StatusDot variant="success" label={copy.statusSearch} />
-              <Text color="secondary">{copy.statusSearch}</Text>
-              <Text color="secondary">{copy.aboutLicense}</Text>
-            </HStack>
-          </LayoutFooter>
-        }
+        footer={<StatusFooter onComponents={() => go("components")} />}
       />
       <CommandPaletteHost
         isOpen={paletteOpen}
         onOpenChange={setPaletteOpen}
         onChoose={(id) => {
-          if (
-            id === "home" ||
-            id === "add" ||
-            id === "search" ||
-            id === "ask" ||
-            id === "chatbot" ||
-            id === "libraries" ||
-            id === "connect" ||
-            id === "components" ||
-            id === "help" ||
-            id === "settings" ||
-            id === "repair"
-          ) {
+          if (isScreen(id) && id !== "reader") {
             go(id);
           }
         }}

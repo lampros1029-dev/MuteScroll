@@ -1,0 +1,197 @@
+/**
+ * Hardware card for the Welcome screen. Mirrors `SystemProbe` in
+ * `crates/msd-types/src/api.rs` (lane L2) and reads it defensively.
+ */
+import type { ComponentRow } from "./components-model";
+import { driveOf, formatBytes } from "./format";
+import { fill, type ShellStrings } from "./strings";
+import type { UiLanguage } from "../theme";
+
+export type GpuInfo = {
+  name: string;
+  dedicatedVramMb: number;
+  discrete: boolean;
+  software: boolean;
+};
+
+export type HardwareProbe = {
+  memoryGb: number;
+  ramTotalMb: number;
+  cpuName: string | null;
+  physicalCores: number;
+  gpus: GpuInfo[];
+  tier: "t0" | "t1" | "t2" | "t3" | null;
+  chatDevice: "gpu" | "cpu" | null;
+  freeDiskBytes: number | null;
+  emulated: boolean;
+};
+
+function record(raw: unknown): Record<string, unknown> {
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+}
+
+function num(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+export function toHardwareProbe(raw: unknown): HardwareProbe {
+  const item = record(raw);
+  const gpus = Array.isArray(item.gpus)
+    ? item.gpus
+        .map((gpu) => record(gpu))
+        .filter((gpu) => typeof gpu.name === "string" && gpu.name)
+        .map((gpu) => ({
+          name: String(gpu.name),
+          dedicatedVramMb: num(gpu.dedicated_vram_mb),
+          discrete: gpu.discrete === true,
+          software: gpu.software === true,
+        }))
+    : [];
+  const tier = item.tier;
+  const device = item.chat_device;
+  const ramTotalMb = num(item.ram_total_mb);
+  return {
+    memoryGb: num(item.memory_gb) || (ramTotalMb ? Math.round(ramTotalMb / 1024) : 0),
+    ramTotalMb,
+    cpuName: typeof item.cpu_name === "string" && item.cpu_name ? item.cpu_name : null,
+    physicalCores: num(item.physical_cores),
+    gpus,
+    tier: tier === "t0" || tier === "t1" || tier === "t2" || tier === "t3" ? tier : null,
+    chatDevice: device === "gpu" || device === "cpu" ? device : null,
+    freeDiskBytes: num(item.free_disk_bytes) || null,
+    emulated: item.emulated === true,
+  };
+}
+
+/** The adapter answers would use: the discrete one with the most video memory. */
+export function bestGpu(probe: HardwareProbe): GpuInfo | null {
+  const real = probe.gpus.filter((gpu) => !gpu.software);
+  const discrete = real.filter((gpu) => gpu.discrete && gpu.dedicatedVramMb > 0);
+  const pool = discrete.length > 0 ? discrete : [];
+  return pool.sort((a, b) => b.dedicatedVramMb - a.dedicatedVramMb)[0] ?? null;
+}
+
+/** "NVIDIA GeForce GTX 1660 SUPER" → "GTX 1660 SUPER". */
+export function shortGpuName(name: string): string {
+  return name
+    .replace(/\((R|TM)\)/gi, "")
+    .replace(/^\s*NVIDIA\s+(GeForce\s+)?/i, "")
+    .replace(/^\s*AMD\s+/i, "")
+    .replace(/^\s*Intel\s+/i, "Intel ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** "This PC: 16 GB memory · GTX 1660 SUPER 6 GB" */
+export function hardwareLine(probe: HardwareProbe, s: ShellStrings, language: UiLanguage): string {
+  const memory =
+    probe.memoryGb > 0 ? `${new Intl.NumberFormat(language === "el" ? "el-GR" : "en-GB").format(probe.memoryGb)} GB` : "—";
+  let line = fill(s.obPcMemory, { memory });
+  const gpu = bestGpu(probe);
+  if (gpu) {
+    const vramGb = Math.round(gpu.dedicatedVramMb / 1024);
+    line += ` · ${shortGpuName(gpu.name)}${vramGb > 0 ? ` ${vramGb} GB` : ""}`;
+  }
+  return line;
+}
+
+export type SetupChoice = "recommended" | "smaller" | "search";
+
+export type SetupPlan = {
+  choice: SetupChoice;
+  ids: string[];
+  /** Bytes still to download for this plan. */
+  bytes: number;
+};
+
+function remaining(row: ComponentRow): number {
+  return row.status === "ready" ? 0 : Math.max(0, row.total - row.received);
+}
+
+function plan(choice: SetupChoice, rows: ComponentRow[]): SetupPlan {
+  return {
+    choice,
+    ids: rows.map((row) => row.id),
+    bytes: rows.reduce((sum, row) => sum + remaining(row), 0),
+  };
+}
+
+/**
+ * Recommended = every component in the manifest; Smaller = runtime, meaning
+ * search and the first (starter) answer model; Search only = runtime and
+ * meaning search (T0 still downloads the embedding model, 4.3).
+ */
+export function setupPlans(rows: ComponentRow[]): Record<SetupChoice, SetupPlan> {
+  const runtime = rows.filter((row) => row.role === "runtime");
+  const embed = rows.filter((row) => row.role === "embed");
+  const chat = rows.filter((row) => row.role === "chat");
+  const starter = chat.slice(0, 1);
+  return {
+    recommended: plan("recommended", rows),
+    smaller: plan("smaller", [...runtime, ...embed, ...starter]),
+    search: plan("search", [...runtime, ...embed]),
+  };
+}
+
+export function defaultChoice(probe: HardwareProbe): SetupChoice {
+  return probe.tier === "t0" ? "search" : "recommended";
+}
+
+/** Drive the components live on ("D:"), from a row's folder. */
+export function componentsDrive(rows: ComponentRow[]): string | null {
+  for (const row of rows) {
+    const drive = driveOf(row.folder);
+    if (drive) {
+      return drive;
+    }
+  }
+  return null;
+}
+
+export type HardwareCard = {
+  pcLine: string;
+  setupLine: string | null;
+  readinessLine: string;
+  deviceLine: string | null;
+  freeLine: string | null;
+  notEnoughSpace: string | null;
+};
+
+/** The lines of the Welcome hardware card (1.3 step 3). No time estimate. */
+export function hardwareCard(
+  probe: HardwareProbe,
+  rows: ComponentRow[],
+  choice: SetupChoice,
+  s: ShellStrings,
+  language: UiLanguage,
+): HardwareCard {
+  const plans = setupPlans(rows);
+  const chosen = plans[choice];
+  const drive = componentsDrive(rows) ?? "C:";
+  const size = (bytes: number) => formatBytes(bytes, language);
+  const allReady = rows.length > 0 && rows.every((row) => row.status === "ready");
+  let readinessLine: string;
+  if (allReady) {
+    readinessLine = s.obAllReady;
+  } else if (choice === "search") {
+    readinessLine = fill(s.obSearchAfter, { size: size(plans.search.bytes) });
+  } else {
+    readinessLine = fill(s.obChatAfter, { size: size(plans.smaller.bytes) });
+  }
+  const free = probe.freeDiskBytes;
+  return {
+    pcLine: hardwareLine(probe, s, language),
+    setupLine:
+      chosen.bytes > 0
+        ? fill(choice === "recommended" ? s.obRecommended : s.obSetupSize, { size: size(chosen.bytes), drive })
+        : null,
+    readinessLine,
+    deviceLine:
+      probe.tier === "t0" ? s.obSlowPc : probe.chatDevice === "cpu" || probe.emulated ? s.obCpuOnly : null,
+    freeLine: free !== null ? fill(s.obFreeSpace, { drive, size: size(free) }) : null,
+    notEnoughSpace:
+      free !== null && chosen.bytes > free
+        ? fill(s.obNotEnoughSpace, { drive, size: size(chosen.bytes) })
+        : null,
+  };
+}

@@ -167,7 +167,7 @@ fn rewrite_number(raw: &str, language: Option<&str>) -> String {
         .iter()
         .any(|part| part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()))
     {
-        return raw.replace('.', "").replace(',', "");
+        return raw.replace(['.', ','], "");
     }
     if parts.len() >= 3 && parts[1..].iter().all(|part| part.len() == 3) {
         return parts.concat();
@@ -202,12 +202,12 @@ fn mixed_separators(raw: &str) -> String {
     }
 }
 
+/// A single separator followed by exactly three digits (`1.000`, `1,000`) is ambiguous.
+/// English transcripts read `1.000` as a decimal. Greek transcripts read both `1.000` and
+/// `1,000` as one thousand: speech services often write Greek numbers with English grouping,
+/// and a Greek decimal with exactly three places is rare in speech. Golden rows pin this.
 fn is_decimal_ambiguous(sep: char, language: Option<&str>) -> bool {
-    match (sep, language) {
-        ('.', Some("en")) => true,
-        (',', Some("el")) => true,
-        _ => false,
-    }
+    matches!((sep, language), ('.', Some("en")))
 }
 
 fn collapse_punct(text: &str) -> String {

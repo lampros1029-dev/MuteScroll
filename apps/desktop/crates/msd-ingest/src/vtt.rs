@@ -42,6 +42,16 @@ fn parse_cues(text: &str) -> Vec<Cue> {
     let mut cues = Vec::new();
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
+        if line.trim_start().starts_with("NOTE") || line.trim_start().starts_with("STYLE") {
+            // Skip the block.
+            while let Some(next) = lines.peek() {
+                if next.trim().is_empty() {
+                    break;
+                }
+                lines.next();
+            }
+            continue;
+        }
         if !line.contains("-->") {
             continue;
         }
@@ -68,16 +78,31 @@ fn parse_cues(text: &str) -> Vec<Cue> {
 fn split_timing(line: &str) -> Option<(u64, u64)> {
     let (left, right) = line.split_once("-->")?;
     let start = parse_timestamp_ms(left.trim())?;
-    let end_raw = right.trim().split_whitespace().next()?;
+    let end_raw = right.split_whitespace().next()?;
     let end = parse_timestamp_ms(end_raw)?;
     Some((start, end))
 }
 
+/// Drop cue markup (`<v Speaker>`, `<c.x>`, `<00:00:01.000>`, `<b>`), then unescape entities.
+/// MuteScroll escapes `& < >` in cue text, so real text never contains a raw tag.
 fn unescape(text: &str) -> String {
-    text.replace("&amp;", "&")
+    let mut plain = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for ch in text.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => plain.push(ch),
+            _ => {}
+        }
+    }
+    plain
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&nbsp;", " ")
+        .replace("&lrm;", "")
+        .replace("&rlm;", "")
+        .replace("&amp;", "&")
 }
 
 #[cfg(test)]
@@ -90,5 +115,14 @@ mod tests {
         assert!(looks_like_vtt(text));
         let parsed = parse_vtt("clip.vtt", text);
         assert_eq!(parsed.segments[0].text, "A & B.");
+    }
+
+    #[test]
+    fn strips_markup_and_notes() {
+        let text = "WEBVTT\n\nNOTE a comment\nmore\n\ncue-1\n00:00:01.000 --> 00:00:02.000 align:start\n<v Bob><c.loud>&lt;Hi&gt;</c> there.</v>\n";
+        let parsed = parse_vtt("clip.vtt", text);
+        assert_eq!(parsed.segments.len(), 1);
+        assert_eq!(parsed.segments[0].text, "<Hi> there.");
+        assert_eq!(parsed.segments[0].start_ms, Some(1000));
     }
 }

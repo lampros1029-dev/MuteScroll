@@ -26,6 +26,7 @@ pub fn looks_like_txt(text: &str) -> bool {
 pub fn parse_txt(file_name: &str, text: &str) -> CanonicalTranscript {
     let mut title = title_from_name(file_name);
     let mut segments = Vec::new();
+    let mut saw_title = false;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -34,6 +35,15 @@ pub fn parse_txt(file_name: &str, text: &str) -> CanonicalTranscript {
         if let Some(heading) = trimmed.strip_prefix("# ") {
             if segments.is_empty() {
                 title = heading.trim().to_string();
+                saw_title = true;
+            }
+            continue;
+        }
+        if segments.is_empty() && timestamp_line(trimmed).is_none() {
+            // A plain first line before any timestamp is the title ("Sample interview").
+            if !saw_title && trimmed.chars().count() <= 120 {
+                title = trimmed.to_string();
+                saw_title = true;
             }
             continue;
         }
@@ -104,5 +114,16 @@ mod tests {
             parsed.job_id.as_deref(),
             Some("job_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
         );
+    }
+
+    #[test]
+    fn first_plain_line_is_the_title() {
+        let parsed = parse_txt(
+            "x.txt",
+            "Sample interview\n[00:12] We kept the words.\n[00:20] More.\n",
+        );
+        assert_eq!(parsed.title, "Sample interview");
+        assert_eq!(parsed.segments.len(), 2);
+        assert_eq!(parsed.segments[0].end_ms, Some(20_000));
     }
 }

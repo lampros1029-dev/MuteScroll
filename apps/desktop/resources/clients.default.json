@@ -1,37 +1,55 @@
 {
-  "version": 1,
+  "version": 2,
   "server_key": "mutescroll-library",
+  "display_name": "MuteScroll Desktop",
   "managed_by": "mutescroll-desktop",
+  "bridge": "mutescroll-desktop-mcp.exe",
+  "args": ["stdio", "--managed-by=mutescroll-desktop"],
   "clients": [
     {
-      "id": "claude-desktop",
-      "label": "Claude",
-      "method": "mcpb",
-      "config_hint": "Claude/claude_desktop_config.json"
-    },
-    {
       "id": "claude-code",
-      "label": "Claude",
+      "label": "Claude Code",
       "method": "cli",
-      "cli": "claude mcp add --scope user --transport stdio mutescroll-library"
+      "fallback": null,
+      "command": "claude mcp add --scope user --transport stdio mutescroll-library -- \"<bridge>\" stdio --managed-by=mutescroll-desktop",
+      "config_hint": null,
+      "client_info_names": ["claude-code"]
     },
     {
       "id": "codex",
       "label": "Codex",
-      "method": "cli",
-      "config_hint": ".codex/config.toml"
+      "method": "file_merge",
+      "fallback": null,
+      "command": null,
+      "config_hint": "%USERPROFILE%\\.codex\\config.toml",
+      "client_info_names": ["codex-mcp-client", "codex"]
     },
     {
       "id": "cursor",
       "label": "Cursor",
       "method": "deeplink",
-      "config_hint": ".cursor/mcp.json"
+      "fallback": "file_merge",
+      "command": null,
+      "config_hint": "%USERPROFILE%\\.cursor\\mcp.json",
+      "client_info_names": ["cursor-vscode", "cursor"]
     },
     {
       "id": "vscode",
       "label": "VS Code",
       "method": "deeplink",
-      "config_hint": "Code/User/mcp.json"
+      "fallback": "file_merge",
+      "command": null,
+      "config_hint": "%APPDATA%\\Code\\User\\mcp.json",
+      "client_info_names": ["visual studio code", "vscode"]
+    },
+    {
+      "id": "claude-desktop",
+      "label": "Claude Desktop",
+      "method": "bundle",
+      "fallback": "file_merge",
+      "command": null,
+      "config_hint": "%APPDATA%\\Claude\\claude_desktop_config.json",
+      "client_info_names": ["claude-ai", "claude desktop"]
     }
   ]
 }

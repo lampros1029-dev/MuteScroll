@@ -1,46 +1,265 @@
 import { useEffect, useState } from "react";
+import { AlertDialog } from "@astryxdesign/core/AlertDialog";
+import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { CheckboxList, CheckboxListItem } from "@astryxdesign/core/CheckboxList";
+import { CodeBlock } from "@astryxdesign/core/CodeBlock";
+import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
+import { List, ListItem } from "@astryxdesign/core/List";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
+import { Switch } from "@astryxdesign/core/Switch";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
-import { copy } from "../../copy/en";
-import type { DetectedClient } from "../../ipc/bindings";
-import { invokeCommand } from "../../ipc/client";
+import { fill, useCopy, type Copy } from "../../copy";
+import type { AssistantsState, ConnectionLogEntry, ConnectPreview, ConnectResult } from "../../ipc/bindings";
+import {
+  toAssistantsState,
+  toConnectionLog,
+  toConnectResult,
+  toDetected,
+  toPreview,
+  toSelfTest,
+} from "../../ipc/adapters";
+import { errorText, invokeCommand } from "../../ipc/client";
+import { useLibrary } from "../library";
+import { CopyButton } from "./Reader";
 
-const ASSISTANTS = [
-  { id: "claude", label: copy.connectClaude },
-  { id: "codex", label: copy.connectCodex },
-  { id: "cursor", label: copy.connectCursor },
-  { id: "vscode", label: copy.connectVsCode },
-] as const;
+export type AssistantId = "claude-code" | "codex" | "cursor" | "claude-desktop" | "vscode" | "more";
+
+export const ASSISTANT_IDS: AssistantId[] = ["claude-code", "codex", "cursor", "claude-desktop", "vscode", "more"];
+
+/** In-app "More assistants" list (D11: shown by name inside the app only, never on the website). */
+export const MORE_ASSISTANTS = ["Windsurf", "Antigravity CLI", "LM Studio", "Zed", "Cline", "Continue", "Jan"];
+
+/** Assistants whose install link or bundle has a settings-file fallback. */
+const FILE_FALLBACK: string[] = ["cursor", "vscode", "claude-desktop"];
+
+const POLL_MS = 3000;
+const POLL_LIMIT = 40;
+
+export function assistantName(id: string, copy: Copy): string {
+  switch (id) {
+    case "claude-code":
+    case "claude":
+      return copy.connectClaudeCode;
+    case "codex":
+      return copy.connectCodex;
+    case "cursor":
+      return copy.connectCursor;
+    case "claude-desktop":
+      return copy.connectClaudeDesktop;
+    case "vscode":
+      return copy.connectVsCode;
+    default:
+      return copy.connectMore;
+  }
+}
+
+/** Detection rows use the core's ids; Phase 1 called Claude Code "claude". */
+export function normalizeClientId(id: string): string {
+  return id === "claude" ? "claude-code" : id;
+}
+
+function stepHint(id: AssistantId, copy: Copy): string {
+  switch (id) {
+    case "claude-code":
+      return copy.connectHintClaudeCode;
+    case "codex":
+      return copy.connectHintCodex;
+    case "cursor":
+      return copy.connectHintCursor;
+    case "claude-desktop":
+      return copy.connectHintClaudeDesktop;
+    case "vscode":
+      return copy.connectHintVsCode;
+    default:
+      return copy.connectHintMore;
+  }
+}
+
+const GENERIC_SNIPPET = `{
+  "mutescroll-library": {
+    "command": "%LOCALAPPDATA%\\\\MuteScrollDesktop\\\\bin\\\\mutescroll-desktop-mcp.exe",
+    "args": ["stdio", "--managed-by=mutescroll-desktop"]
+  }
+}`;
+
+type Phase = "idle" | "working" | "waiting" | "seen" | "failed";
 
 export function Connect() {
-  const [selected, setSelected] = useState<(typeof ASSISTANTS)[number]["id"]>("claude");
+  const copy = useCopy();
+  const { libraries, refresh } = useLibrary();
+  const [selected, setSelected] = useState<AssistantId>("claude-code");
+  const [found, setFound] = useState<Record<string, boolean>>({});
+  const [connected, setConnected] = useState<Record<string, boolean>>({});
+  const [allowed, setAllowed] = useState(false);
   const [consentOpen, setConsentOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [consentLibraries, setConsentLibraries] = useState<string[]>([]);
+  const [preview, setPreview] = useState<ConnectPreview | null>(null);
+  const [showPreview, setShowPreview] = useState(false);
+  const [result, setResult] = useState<ConnectResult | null>(null);
+  const [phase, setPhase] = useState<Phase>("idle");
   const [selfTest, setSelfTest] = useState<string | null>(null);
-  const [found, setFound] = useState<Record<string, boolean>>({
-    claude: false,
-    codex: false,
-    cursor: false,
-    vscode: false,
-  });
-  const current = ASSISTANTS.find((item) => item.id === selected) ?? ASSISTANTS[0];
-  const currentFound = found[current.id] ?? false;
+  const [log, setLog] = useState<ConnectionLogEntry[]>([]);
+  const [showGeneric, setShowGeneric] = useState(false);
+  const [answers, setAnswers] = useState<AssistantsState>({ allowed: false, pending: [], clients: {} });
+  const [confirmReplace, setConfirmReplace] = useState(false);
+
+  const name = assistantName(selected, copy);
+  const isMore = selected === "more";
+  const currentFound = found[selected] ?? false;
+  const currentConnected = connected[selected] ?? false;
+
+  function detect() {
+    void invokeCommand<unknown>("connect_detect")
+      .then((raw) => {
+        const nextFound: Record<string, boolean> = {};
+        const nextConnected: Record<string, boolean> = {};
+        for (const item of toDetected(raw)) {
+          const id = normalizeClientId(item.id);
+          nextFound[id] = item.found;
+          if (item.connected !== undefined) {
+            nextConnected[id] = item.connected;
+          }
+        }
+        setFound(nextFound);
+        setConnected((current) => ({ ...current, ...nextConnected }));
+      })
+      .catch(() => undefined);
+  }
+
+  function loadLog() {
+    return invokeCommand<unknown>("connections_log")
+      .then((raw) => {
+        const entries = toConnectionLog(raw).map((entry) => ({ ...entry, client: normalizeClientId(entry.client) }));
+        setLog(entries);
+        return entries;
+      })
+      .catch(() => [] as ConnectionLogEntry[]);
+  }
 
   useEffect(() => {
-    void invokeCommand<DetectedClient[]>("connect_detect").then((items) => {
-      const next: Record<string, boolean> = {};
-      for (const item of items) {
-        next[item.id] = item.found;
-      }
-      setFound((currentFoundMap) => ({ ...currentFoundMap, ...next }));
-    });
+    detect();
+    void loadLog();
+    loadAnswers();
   }, []);
+
+  function loadAnswers() {
+    void invokeCommand<unknown>("assistants_decide_client")
+      .then((raw) => {
+        const state = toAssistantsState(raw);
+        setAnswers(state);
+        setAllowed(state.allowed);
+      })
+      .catch(() => undefined);
+  }
+
+  function decide(client: string, allow: boolean) {
+    void invokeCommand<unknown>("assistants_decide_client", { client, allow })
+      .then((raw) => {
+        const state = toAssistantsState(raw);
+        setAnswers(state);
+        setAllowed(state.allowed);
+      })
+      .catch(() => undefined);
+  }
+
+  useEffect(() => {
+    setPreview(null);
+    setShowPreview(false);
+    setResult(null);
+    setPhase("idle");
+    setSelfTest(null);
+  }, [selected]);
+
+  // After Connect, wait for the assistant's first call in the Connections log.
+  useEffect(() => {
+    if (phase !== "waiting") {
+      return;
+    }
+    let tries = 0;
+    const timer = setInterval(() => {
+      tries += 1;
+      void loadLog().then((entries) => {
+        if (entries.some((entry) => entry.client === selected && entry.tool)) {
+          setPhase("seen");
+        }
+      });
+      if (tries >= POLL_LIMIT) {
+        clearInterval(timer);
+      }
+    }, POLL_MS);
+    return () => clearInterval(timer);
+    // loadLog only reads state setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, selected]);
+
+  async function loadPreview() {
+    try {
+      setPreview(toPreview(await invokeCommand<unknown>("connect_preview", { client: selected })));
+    } catch (error) {
+      setPreview({ summary: errorText(error), snippet: null, path: null, method: null });
+    }
+  }
+
+  function openConsent() {
+    setConsentLibraries(libraries.filter((item) => item.shared).map((item) => item.id));
+    setConsentOpen(true);
+  }
+
+  async function apply(options: { replace_existing?: boolean; method?: string } = {}) {
+    setPhase("working");
+    try {
+      const outcome = toConnectResult(await invokeCommand<unknown>("connect_apply", { client: selected, ...options }));
+      setResult(outcome);
+      if (outcome.ok) {
+        setConnected((current) => ({ ...current, [selected]: true }));
+        setPhase("waiting");
+      } else if (outcome.needs_confirm) {
+        setPhase("idle");
+        setConfirmReplace(true);
+      } else {
+        setPhase("failed");
+        if (!preview) {
+          void loadPreview();
+        }
+      }
+      loadAnswers();
+      void refresh();
+    } catch (error) {
+      setResult({ ok: false, message: errorText(error) || null, snippet: null, needs_restart: false });
+      setPhase("failed");
+      void loadPreview();
+    }
+  }
+
+  async function connect() {
+    setConsentOpen(false);
+    setPhase("working");
+    try {
+      for (const library of libraries) {
+        const shared = consentLibraries.includes(library.id);
+        if (shared !== library.shared) {
+          await invokeCommand("library_set_shared", { id: library.id, shared });
+        }
+      }
+      await invokeCommand("assistants_set_allowed", { allowed: true });
+      setAllowed(true);
+    } catch (error) {
+      setResult({ ok: false, message: errorText(error) || null, snippet: null, needs_restart: false });
+      setPhase("failed");
+      return;
+    }
+    await apply();
+  }
+
+  const manualSnippet = result?.snippet ?? preview?.snippet ?? null;
+  const sharedNames = libraries.filter((item) => consentLibraries.includes(item.id)).map((item) => item.name);
 
   return (
     <VStack gap={5}>
@@ -48,78 +267,309 @@ export function Connect() {
       <Text as="p" color="secondary">
         {copy.connectBody}
       </Text>
+      <Switch
+        label={copy.connectAllow}
+        description={copy.connectAllowBody}
+        value={allowed}
+        onChange={(checked) => {
+          setAllowed(checked);
+          void invokeCommand("assistants_set_allowed", { allowed: checked }).catch(() => setAllowed(!checked));
+        }}
+      />
       <TabList
         value={selected}
         onChange={(value) => {
-          if (ASSISTANTS.some((item) => item.id === value)) {
-            setSelected(value as (typeof ASSISTANTS)[number]["id"]);
+          if ((ASSISTANT_IDS as string[]).includes(value)) {
+            setSelected(value as AssistantId);
           }
         }}
       >
-        {ASSISTANTS.map((item) => (
-          <Tab key={item.id} value={item.id} label={item.label} />
+        {ASSISTANT_IDS.map((id) => (
+          <Tab key={id} value={id} label={assistantName(id, copy)} />
         ))}
       </TabList>
-      <HStack gap={2} vAlign="center">
-        <StatusDot
-          variant={currentFound ? "success" : "neutral"}
-          label={currentFound ? copy.connectFound : copy.connectMissing}
-        />
-        <Text>{currentFound ? copy.connectFound : copy.connectMissing}</Text>
-      </HStack>
+      {isMore ? (
+        <Card padding={4}>
+          <VStack gap={3}>
+            <Heading level={2}>{copy.connectMore}</Heading>
+            <Text as="p">{copy.connectHintMore}</Text>
+            <List hasDividers>
+              {MORE_ASSISTANTS.map((item) => (
+                <ListItem key={item} label={item} description={copy.connectMoreItem} />
+              ))}
+            </List>
+            <Button
+              label={showGeneric ? copy.connectHideEntry : copy.connectShowEntry}
+              variant="secondary"
+              size="lg"
+              onClick={() => setShowGeneric((current) => !current)}
+            />
+            {showGeneric ? <CodeBlock code={GENERIC_SNIPPET} language="json" hasCopyButton /> : null}
+          </VStack>
+        </Card>
+      ) : (
+        <Card padding={4}>
+          <VStack gap={4}>
+            <HStack gap={2} vAlign="center" wrap="wrap">
+              <StatusDot
+                variant={currentConnected ? "success" : currentFound ? "success" : "neutral"}
+                label={currentConnected ? copy.connectConnected : currentFound ? copy.connectFound : copy.connectMissing}
+              />
+              <Text>{currentConnected ? copy.connectConnected : currentFound ? copy.connectFound : copy.connectMissing}</Text>
+            </HStack>
+            <Text as="p" color="secondary">
+              {stepHint(selected, copy)}
+            </Text>
+            <VStack gap={3}>
+              <Heading level={2}>1. {copy.connectStep1}</Heading>
+              <HStack gap={3} wrap="wrap">
+                <Button
+                  label={copy.connectStep1}
+                  variant="primary"
+                  size="lg"
+                  isLoading={phase === "working"}
+                  onClick={openConsent}
+                />
+                <Button
+                  label={showPreview ? copy.connectHideChange : copy.connectShowChange}
+                  variant="secondary"
+                  size="lg"
+                  onClick={() => {
+                    const next = !showPreview;
+                    setShowPreview(next);
+                    if (next && !preview) {
+                      void loadPreview();
+                    }
+                  }}
+                />
+              </HStack>
+              {showPreview && preview ? (
+                <VStack gap={2}>
+                  <Text as="p" color="secondary">
+                    {preview.summary || fill(copy.connectChangeSummary, { name })}
+                  </Text>
+                  {preview.path ? <Text type="code">{preview.path}</Text> : null}
+                  {preview.snippet ? <CodeBlock code={preview.snippet} hasCopyButton isWrapped /> : null}
+                  {preview.url && preview.method === "deeplink" ? (
+                    <VStack gap={2}>
+                      <Text as="p" color="secondary">
+                        {fill(copy.connectOpensLink, { name })}
+                      </Text>
+                      <CodeBlock code={preview.url} isWrapped />
+                    </VStack>
+                  ) : null}
+                  {preview.after ? (
+                    <Collapsible trigger={copy.connectFileAfter} defaultIsOpen={false}>
+                      <CodeBlock code={preview.after} isWrapped />
+                    </Collapsible>
+                  ) : null}
+                </VStack>
+              ) : null}
+              {result?.ok ? (
+                <Banner
+                  status="success"
+                  title={fill(copy.connectDone, { name })}
+                  description={result.message ?? (result.needs_restart ? fill(copy.connectRestart, { name }) : undefined)}
+                />
+              ) : null}
+              {phase === "failed" ? (
+                <Banner
+                  status="error"
+                  title={fill(copy.connectFailed, { name })}
+                  description={result?.message ?? undefined}
+                />
+              ) : null}
+            </VStack>
+            <VStack gap={2}>
+              <Heading level={2}>2. {copy.connectStep2}</Heading>
+              <Text as="p" color="secondary">
+                {phase === "waiting"
+                  ? fill(copy.connectWaiting, { name })
+                  : phase === "seen"
+                    ? fill(copy.connectSeen, { name })
+                    : copy.connectStep2Body}
+              </Text>
+            </VStack>
+            <VStack gap={2}>
+              <Heading level={2}>3. {copy.connectStep3}</Heading>
+              <Text as="p">
+                {copy.connectTryLabel}: {copy.connectTry}
+              </Text>
+              <HStack gap={3}>
+                <CopyButton label={copy.connectCopyPrompt} text={copy.connectTry} size="lg" />
+              </HStack>
+            </VStack>
+          </VStack>
+        </Card>
+      )}
+      {!isMore ? (
+        <VStack gap={3}>
+          <Heading level={2}>{copy.connectWrong}</Heading>
+          <Text as="p" color="secondary">
+            {copy.connectWrongBody}
+          </Text>
+          <HStack gap={3} wrap="wrap">
+            <Button
+              label={copy.connectSelfTest}
+              variant="secondary"
+              size="lg"
+              onClick={() => {
+                void invokeCommand<unknown>("connect_selftest")
+                  .then((raw) => {
+                    const outcome = toSelfTest(raw);
+                    setSelfTest(
+                      outcome.ok
+                        ? [copy.connectSelfTestOk, ...outcome.notes].join(" ")
+                        : [copy.connectSelfTestWait, ...outcome.notes].join(" "),
+                    );
+                  })
+                  .catch(() => setSelfTest(copy.connectSelfTestWait));
+              }}
+            />
+            {currentConnected ? (
+              <Button
+                label={copy.connectUndo}
+                variant="secondary"
+                size="lg"
+                onClick={() => {
+                  void invokeCommand<unknown>("connect_remove", { client: selected })
+                    .then((raw) => {
+                      const outcome = toConnectResult(raw);
+                      if (!outcome.ok) {
+                        setResult(outcome);
+                        setPhase("failed");
+                        return;
+                      }
+                      setConnected((current) => ({ ...current, [selected]: false }));
+                      setResult(null);
+                      setPhase("idle");
+                      detect();
+                    })
+                    .catch((error) => {
+                      setResult({ ok: false, message: errorText(error) || null, snippet: null, needs_restart: false });
+                      setPhase("failed");
+                    });
+                }}
+              />
+            ) : null}
+          </HStack>
+          {selfTest ? <Text as="p">{selfTest}</Text> : null}
+          {phase === "failed" && FILE_FALLBACK.includes(selected) ? (
+            <HStack gap={3}>
+              <Button
+                label={copy.connectUseFile}
+                variant="secondary"
+                size="lg"
+                onClick={() => {
+                  void apply({ method: "file" });
+                }}
+              />
+            </HStack>
+          ) : null}
+          {phase === "failed" && manualSnippet ? (
+            <VStack gap={2}>
+              <Text as="p">{fill(copy.connectManual, { name })}</Text>
+              <CodeBlock code={manualSnippet} hasCopyButton isWrapped />
+            </VStack>
+          ) : null}
+        </VStack>
+      ) : null}
       <VStack gap={2}>
-        <Text as="p">1. {copy.connectStep1}</Text>
-        <Text as="p">2. {copy.connectStep2}</Text>
-        <Text as="p">3. {copy.connectStep3}</Text>
+        <Heading level={2}>{copy.connectOnlineTitle}</Heading>
+        <Text as="p" color="secondary">
+          {copy.connectOnlineBody}
+        </Text>
       </VStack>
-      <Button
-        label={copy.connectStep1}
-        variant="primary"
-        size="lg"
-        onClick={() => setConsentOpen(true)}
-      />
-      <Text as="p" color="secondary">
-        {copy.connectTryLabel}: {copy.connectTry}
-      </Text>
-      <Text as="p" color="secondary">
-        {copy.connectGuide}: {current.label}
-      </Text>
-      <Button
-        label={copied ? copy.helpCopied : copy.connectCopyPrompt}
-        variant="secondary"
-        size="lg"
-        className="ms-copy-action"
-        onClick={() => {
-          void navigator.clipboard.writeText(copy.connectTry).then(() => {
-            setCopied(true);
-          });
-        }}
-      />
-      <Button
-        label={copy.connectSelfTest}
-        variant="secondary"
-        size="lg"
-        onClick={() => {
-          void invokeCommand<{ ok?: boolean } | boolean | unknown[]>("connect_selftest").then((result) => {
-            const ok =
-              result === true ||
-              (typeof result === "object" && result !== null && "ok" in result && result.ok === true);
-            setSelfTest(ok ? copy.connectSelfTestOk : copy.connectSelfTestWait);
-          });
-        }}
-      />
-      {selfTest ? <Text as="p">{selfTest}</Text> : null}
-      <Text as="p" color="secondary">
-        {copy.connectWrong} {copy.connectWrongBody}
-      </Text>
+      {answers.pending.length > 0 ? (
+        <VStack gap={2}>
+          <Heading level={2}>{copy.connectPendingTitle}</Heading>
+          <List hasDividers>
+            {answers.pending.map((client) => (
+              <ListItem
+                key={client}
+                label={fill(copy.connectPendingAsk, { name: client })}
+                endContent={
+                  <HStack gap={2}>
+                    <Button label={copy.connectAllowOne} variant="primary" onClick={() => decide(client, true)} />
+                    <Button label={copy.connectDenyOne} variant="secondary" onClick={() => decide(client, false)} />
+                  </HStack>
+                }
+              />
+            ))}
+          </List>
+        </VStack>
+      ) : null}
+      {Object.keys(answers.clients).length > 0 ? (
+        <VStack gap={2}>
+          <Heading level={2}>{copy.connectAnswersTitle}</Heading>
+          <List hasDividers>
+            {Object.entries(answers.clients).map(([client, allow]) => (
+              <ListItem
+                key={client}
+                label={client}
+                description={allow ? copy.connectAnswerAllowed : copy.connectAnswerDenied}
+                endContent={
+                  <Button
+                    label={allow ? copy.connectDenyOne : copy.connectAllowOne}
+                    variant="secondary"
+                    onClick={() => decide(client, !allow)}
+                  />
+                }
+              />
+            ))}
+          </List>
+        </VStack>
+      ) : null}
+      <VStack gap={2}>
+        <Heading level={2}>{copy.connectLogTitle}</Heading>
+        {log.length === 0 ? (
+          <Text as="p" color="secondary">
+            {copy.connectLogEmpty}
+          </Text>
+        ) : (
+          <List hasDividers>
+            {log.slice(0, 30).map((entry, index) => (
+              <ListItem
+                key={`${entry.client}-${entry.at ?? index}-${index}`}
+                label={`${assistantName(entry.client, copy)}${entry.tool ? ` · ${entry.tool}` : ""}`}
+                description={[
+                  entry.at ? new Date(entry.at).toLocaleString() : null,
+                  entry.query_len != null ? fill(copy.connectLogLength, { count: entry.query_len }) : null,
+                  entry.allowed === false ? copy.connectLogDenied : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              />
+            ))}
+          </List>
+        )}
+      </VStack>
       <Dialog isOpen={consentOpen} onOpenChange={setConsentOpen} purpose="form">
         <Layout
-          header={
-            <DialogHeader title={copy.connectConfirm} onOpenChange={setConsentOpen} />
-          }
+          header={<DialogHeader title={fill(copy.connectConsentTitle, { name })} onOpenChange={setConsentOpen} />}
           content={
             <LayoutContent>
-              <Text as="p">{copy.connectConsent}</Text>
+              <VStack gap={3}>
+                {libraries.length > 0 ? (
+                  <CheckboxList
+                    label={fill(copy.connectConsentList, { name })}
+                    value={consentLibraries}
+                    onChange={setConsentLibraries}
+                  >
+                    {libraries.map((library) => (
+                      <CheckboxListItem key={library.id} value={library.id} label={library.name} />
+                    ))}
+                  </CheckboxList>
+                ) : (
+                  <Text as="p">{copy.connectConsentNoLibraries}</Text>
+                )}
+                <Text as="p">{copy.connectConsent}</Text>
+                {sharedNames.length === 0 && libraries.length > 0 ? (
+                  <Text as="p" color="secondary">
+                    {copy.connectConsentNone}
+                  </Text>
+                ) : null}
+              </VStack>
             </LayoutContent>
           }
           footer={
@@ -130,21 +580,27 @@ export function Connect() {
                   variant="primary"
                   size="lg"
                   onClick={() => {
-                    void invokeCommand("connect_apply", { client: current.id });
-                    setConsentOpen(false);
+                    void connect();
                   }}
                 />
-                <Button
-                  label={copy.connectCancel}
-                  variant="secondary"
-                  size="lg"
-                  onClick={() => setConsentOpen(false)}
-                />
+                <Button label={copy.connectCancel} variant="secondary" size="lg" onClick={() => setConsentOpen(false)} />
               </HStack>
             </LayoutFooter>
           }
         />
       </Dialog>
+      <AlertDialog
+        isOpen={confirmReplace}
+        onOpenChange={setConfirmReplace}
+        title={fill(copy.connectReplaceTitle, { name })}
+        description={result?.message ?? fill(copy.connectReplaceBody, { name })}
+        actionLabel={copy.connectReplace}
+        cancelLabel={copy.connectCancel}
+        onAction={() => {
+          setConfirmReplace(false);
+          void apply({ replace_existing: true });
+        }}
+      />
     </VStack>
   );
 }

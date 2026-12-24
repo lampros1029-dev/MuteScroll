@@ -64,6 +64,23 @@ pub fn ingest_bytes(file_name: &str, bytes: &[u8]) -> Result<IngestOutcome, Stri
     Ok(IngestOutcome { transcript, report })
 }
 
+/// Pasted text: timestamped lines become a TXT transcript, anything else untimed paragraphs.
+/// `title` replaces the detected title when given.
+pub fn ingest_paste(text: &str, title: Option<&str>) -> Result<IngestOutcome, String> {
+    if text.trim().is_empty() {
+        return Err("Paste some transcript text first.".to_string());
+    }
+    let mut outcome = ingest_bytes("paste.txt", text.as_bytes())?;
+    if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        outcome.transcript.title = title.chars().take(200).collect();
+    }
+    if outcome.transcript.source_format == "untimed" {
+        outcome.transcript.source_format = "paste".to_string();
+    }
+    outcome.report.format = outcome.transcript.source_format.clone();
+    Ok(outcome)
+}
+
 fn finish_language(transcript: &mut CanonicalTranscript) {
     if transcript.language.is_none() {
         transcript.language = Some(detect_language(None, &transcript.joined_text()));
@@ -95,6 +112,24 @@ mod tests {
             outcome.transcript.segments[0].text,
             "We kept the words as they were said."
         );
+    }
+
+    #[test]
+    fn paste_gets_a_title_and_format() {
+        let outcome = ingest_paste("First paragraph.\n\nSecond.", Some("My notes")).unwrap();
+        assert_eq!(outcome.transcript.title, "My notes");
+        assert_eq!(outcome.transcript.source_format, "paste");
+        assert!(ingest_paste("   ", None).is_err());
+        let timed = ingest_paste("[00:01] Hi.\n[00:03] There.", None).unwrap();
+        assert_eq!(timed.transcript.source_format, "txt");
+        assert!(timed.transcript.title.starts_with("Transcript from "));
+    }
+
+    #[test]
+    fn processing_and_failed_jobs_explain_themselves() {
+        let err =
+            ingest_bytes("j.json", br#"{"status":"processing","job_id":"job_x"}"#).unwrap_err();
+        assert!(err.contains("still processing"));
     }
 
     #[test]

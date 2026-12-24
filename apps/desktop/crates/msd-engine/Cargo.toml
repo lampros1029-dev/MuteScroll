@@ -9,6 +9,11 @@ publish.workspace = true
 msd-types = { path = "../msd-types" }
 msd-ingest = { path = "../msd-ingest" }
 msd-index = { path = "../msd-index" }
+msd-normalize = { path = "../msd-normalize" }
 msd-retrieve = { path = "../msd-retrieve" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# L5 backup.rs: catalog snapshot (SQLite online backup API), backup zip, manifest hashes.
+rusqlite = { workspace = true, features = ["backup"] }
+sha2 = { workspace = true }
+zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

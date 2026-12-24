@@ -1,127 +1,853 @@
-//! Library backup zip. Sources and the catalog stay on this PC. Models are excluded.
+//! "Back up my libraries": one zip with the canonical sources, a consistent snapshot of
+//! `catalog.sqlite` (settings, chatbots, chats), the libraries with their sharing switches and
+//! members (`libraries.json`; they live in `corpus.sqlite`, which is not copied) and a manifest
+//! with sizes and SHA-256 hashes. Models are excluded; `corpus.sqlite` is rebuilt from the
+//! sources on restore.
+//!
+//! Restore checks every entry before anything changes: only `manifest.json`,
+//! `catalog.sqlite`, `libraries.json` and `sources/<name>.json` are accepted (no zip-slip, no
+//! absolute paths, no surprises), sizes and hashes must match the manifest, and size caps stop
+//! zip bombs. Callers refuse OneDrive and network folders before calling in
+//! (`msd_diag::location`).
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::json;
+use std::collections::HashMap;
+
+use msd_index::{library_name_norm, CatalogStore, DEFAULT_LIBRARY_ID};
+use msd_types::CanonicalTranscript;
+use rusqlite::backup::NO_PROGRESS;
+use rusqlite::{Connection, MAIN_DB};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::engine::Engine;
 
-const MANIFEST_NAME: &str = "manifest.json";
+pub const MANIFEST_NAME: &str = "manifest.json";
+pub const CATALOG_NAME: &str = "catalog.sqlite";
+pub const LIBRARIES_NAME: &str = "libraries.json";
+pub const FORMAT: &str = "mutescroll-desktop-backup";
+pub const FORMAT_VERSION: u64 = 2;
+/// Catalog setting prefix where chatbot profiles keep their library scope (lane L3,
+/// `src-tauri/src/commands/chatbot.rs`): `chatbot.libraries.<chatbot id>` → JSON id list.
+pub const CHATBOT_LIBRARIES_PREFIX: &str = "chatbot.libraries.";
+const MAX_LIBRARIES_BYTES: u64 = 64 * 1024 * 1024;
 
-pub fn backup_summary(engine: &Engine) -> String {
-    json!({ "transcripts": engine.transcript_count() }).to_string()
+/// `libraries.json`: user libraries, their sharing switches and members.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibrariesFile {
+    #[serde(default)]
+    pub version: u64,
+    #[serde(default)]
+    pub libraries: Vec<LibraryEntry>,
 }
 
-pub fn default_backup_path() -> PathBuf {
-    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(base)
-            .join("MuteScrollDesktop")
-            .join("exports")
-            .join("libraries-backup.zip");
-    }
-    std::env::temp_dir().join("mutescroll-libraries-backup.zip")
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub shared: bool,
+    /// "All transcripts": only its sharing switch is restored.
+    #[serde(default)]
+    pub is_default: bool,
+    /// Transcript ids (the `sources/<id>.json` stems). Empty for "All transcripts".
+    #[serde(default)]
+    pub transcripts: Vec<String>,
 }
 
-pub fn create_backup(engine: &Engine, dest: &Path) -> Result<PathBuf, String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+/// Libraries of `engine` for the backup. `None` when the engine has no library store.
+pub fn libraries_snapshot(engine: &Engine) -> Option<LibrariesFile> {
+    let libraries = engine.list_libraries().ok()?;
+    let mut out = Vec::with_capacity(libraries.len());
+    for library in libraries {
+        let transcripts = if library.is_default || library.id == DEFAULT_LIBRARY_ID {
+            Vec::new()
+        } else {
+            engine
+                .transcripts(Some(&library.id))
+                .map(|list| list.into_iter().map(|t| t.id).collect())
+                .unwrap_or_default()
+        };
+        out.push(LibraryEntry {
+            is_default: library.is_default || library.id == DEFAULT_LIBRARY_ID,
+            id: library.id,
+            name: library.name,
+            description: library.description,
+            shared: library.shared,
+            transcripts,
+        });
     }
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    let transcripts = engine.stored_transcripts();
-    for (index, transcript) in transcripts.iter().enumerate() {
-        let name = format!("sources/{index:04}.json");
-        let bytes = serde_json::to_vec_pretty(transcript).map_err(|err| err.to_string())?;
-        files.push((name, bytes));
+    Some(LibrariesFile {
+        version: 1,
+        libraries: out,
+    })
+}
+
+const MAX_ENTRIES: usize = 200_000;
+const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestFile {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    #[serde(default)]
+    pub format: String,
+    pub version: u64,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub transcripts: usize,
+    #[serde(default)]
+    pub models_included: bool,
+    #[serde(default)]
+    pub files: Vec<ManifestFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupSummary {
+    pub path: PathBuf,
+    pub transcripts: usize,
+    pub catalog_included: bool,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreSummary {
+    /// Transcripts read from the backup.
+    pub transcripts: usize,
+    /// Transcripts the library did not have yet (or that changed).
+    pub imported: usize,
+    /// Transcripts that failed to import, with the file name.
+    pub failed: Vec<String>,
+    pub catalog_restored: bool,
+    /// Copy of the catalog taken just before the restore replaced it.
+    pub previous_catalog: Option<PathBuf>,
+    /// User libraries restored (created, or matched by id or name).
+    pub libraries: usize,
+}
+
+/// Backup schedule setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupSchedule {
+    Off,
+    Weekly,
+    Monthly,
+}
+
+impl BackupSchedule {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "weekly" => Some(Self::Weekly),
+            "monthly" => Some(Self::Monthly),
+            _ => None,
+        }
     }
-    if let Some(dir) = engine.sources_dir() {
-        if dir.is_dir() {
-            for entry in fs::read_dir(dir).map_err(|err| err.to_string())? {
-                let entry = entry.map_err(|err| err.to_string())?;
-                let path = entry.path();
-                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                    continue;
-                }
-                let name = format!(
-                    "sources/{}",
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("source.json")
-                );
-                if files.iter().any(|(existing, _)| existing == &name) {
-                    continue;
-                }
-                files.push((name, fs::read(&path).map_err(|err| err.to_string())?));
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Weekly => "weekly",
+            Self::Monthly => "monthly",
+        }
+    }
+
+    pub fn interval_ms(&self) -> Option<u64> {
+        const DAY: u64 = 86_400_000;
+        match self {
+            Self::Off => None,
+            Self::Weekly => Some(7 * DAY),
+            Self::Monthly => Some(30 * DAY),
+        }
+    }
+}
+
+/// True when a scheduled backup should run now.
+pub fn backup_due(schedule: BackupSchedule, last_ms: Option<u64>, now_ms: u64) -> bool {
+    match (schedule.interval_ms(), last_ms) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(interval), Some(last)) => now_ms >= last.saturating_add(interval) || now_ms < last,
+    }
+}
+
+/// File name for a scheduled backup made on `date` (`YYYY-MM-DD`).
+pub fn scheduled_backup_name(date: &str) -> String {
+    format!("MuteScroll Desktop backup {date}.zip")
+}
+
+/// Keep the newest `keep` scheduled backups in `dir` (names sort by date).
+pub fn prune_scheduled(dir: &Path, keep: usize) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("MuteScroll Desktop backup ") && n.ends_with(".zip"))
+        })
+        .collect();
+    found.sort();
+    let mut removed = 0;
+    if found.len() > keep {
+        for old in &found[..found.len() - keep] {
+            if fs::remove_file(old).is_ok() {
+                removed += 1;
             }
         }
     }
-    if let Some(catalog) = engine.catalog() {
-        let catalog_path = catalog.path();
-        if catalog_path.is_file() {
-            files.push((
-                "catalog.sqlite".into(),
-                fs::read(catalog_path).map_err(|err| err.to_string())?,
+    removed
+}
+
+/// Write a backup zip of `engine` to `dest`. The zip appears only when complete.
+pub fn create_backup(engine: &Engine, dest: &Path) -> Result<BackupSummary, String> {
+    let catalog = engine
+        .catalog()
+        .map(|catalog| catalog.path().to_path_buf())
+        .filter(|path| path.is_file());
+    let fallback: Vec<(String, CanonicalTranscript)> = if engine.sources_dir().is_none() {
+        engine
+            .list_transcripts()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .zip(engine.stored_transcripts())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Committed pages only, so the sources and the catalog snapshot agree with the index.
+    let _ = engine.checkpoint(true);
+    let libraries = libraries_snapshot(engine);
+    create_backup_from(
+        catalog.as_deref(),
+        engine.sources_dir(),
+        &fallback,
+        libraries.as_ref(),
+        dest,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+/// Backup from explicit locations (the engine wrapper above, and tests).
+pub fn create_backup_from(
+    catalog_path: Option<&Path>,
+    sources_dir: Option<&Path>,
+    fallback: &[(String, CanonicalTranscript)],
+    libraries: Option<&LibrariesFile>,
+    dest: &Path,
+    app_version: &str,
+) -> Result<BackupSummary, String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "Choose a folder for the backup.".to_string())?;
+    fs::create_dir_all(parent).map_err(io_message)?;
+    let partial = dest.with_extension("zip.partial");
+    let snapshot = dest.with_extension("catalog.partial");
+    let result = (|| {
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut catalog_included = false;
+        if let Some(path) = catalog_path {
+            snapshot_sqlite(path, &snapshot)?;
+            entries.push((
+                CATALOG_NAME.to_string(),
+                fs::read(&snapshot).map_err(io_message)?,
+            ));
+            catalog_included = true;
+        }
+        if let Some(libraries) = libraries {
+            entries.push((
+                LIBRARIES_NAME.to_string(),
+                serde_json::to_vec_pretty(libraries).map_err(|err| err.to_string())?,
+            ));
+        }
+        let mut transcripts = 0usize;
+        if let Some(dir) = sources_dir.filter(|dir| dir.is_dir()) {
+            let mut files: Vec<PathBuf> = fs::read_dir(dir)
+                .map_err(io_message)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension().and_then(|e| e.to_str()) == Some("json")
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(source_name_ok)
+                })
+                .collect();
+            files.sort();
+            for path in files {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                entries.push((
+                    format!("sources/{name}"),
+                    fs::read(&path).map_err(io_message)?,
+                ));
+                transcripts += 1;
+            }
+        }
+        for (id, transcript) in fallback {
+            let name = format!("{}.json", safe_id(id));
+            if entries
+                .iter()
+                .any(|(existing, _)| existing.ends_with(&name))
+            {
+                continue;
+            }
+            let bytes = serde_json::to_vec_pretty(transcript).map_err(|err| err.to_string())?;
+            entries.push((format!("sources/{name}"), bytes));
+            transcripts += 1;
+        }
+        let manifest = Manifest {
+            format: FORMAT.to_string(),
+            version: FORMAT_VERSION,
+            app_version: app_version.to_string(),
+            created_at: now_ms(),
+            transcripts,
+            models_included: false,
+            files: entries
+                .iter()
+                .map(|(name, bytes)| ManifestFile {
+                    name: name.clone(),
+                    size: bytes.len() as u64,
+                    sha256: sha256_hex(bytes),
+                })
+                .collect(),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| err.to_string())?;
+        {
+            let file = fs::File::create(&partial).map_err(io_message)?;
+            let mut zip = ZipWriter::new(file);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file(MANIFEST_NAME, options)
+                .map_err(|err| err.to_string())?;
+            zip.write_all(&manifest_bytes).map_err(io_message)?;
+            for (name, bytes) in &entries {
+                zip.start_file(
+                    name.as_str(),
+                    options.large_file(bytes.len() as u64 > u32::MAX as u64),
+                )
+                .map_err(|err| err.to_string())?;
+                zip.write_all(bytes).map_err(io_message)?;
+            }
+            let file = zip.finish().map_err(|err| err.to_string())?;
+            file.sync_all().map_err(io_message)?;
+        }
+        fs::rename(&partial, dest).map_err(io_message)?;
+        Ok(BackupSummary {
+            path: dest.to_path_buf(),
+            transcripts,
+            catalog_included,
+            bytes: fs::metadata(dest).map(|m| m.len()).unwrap_or(0),
+        })
+    })();
+    let _ = fs::remove_file(&snapshot);
+    if result.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    result
+}
+
+/// Consistent copy of a (WAL-mode) SQLite file: checkpoint, then the online backup API.
+pub fn snapshot_sqlite(src: &Path, dest: &Path) -> Result<(), String> {
+    let conn = Connection::open(src).map_err(|err| err.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|err| err.to_string())?;
+    // A busy checkpoint is fine: the backup API still reads a consistent snapshot.
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    let _ = fs::remove_file(dest);
+    conn.backup(MAIN_DB, dest, NO_PROGRESS)
+        .map_err(|err| format!("The catalog could not be copied: {err}"))
+}
+
+/// The checked contents of a backup zip.
+#[derive(Debug, Clone)]
+pub struct BackupContents {
+    pub manifest: Manifest,
+    pub catalog: Option<Vec<u8>>,
+    /// Libraries and their members (backups made before this file existed have none).
+    pub libraries: Option<LibrariesFile>,
+    /// (file name, bytes) for each source.
+    pub sources: Vec<(String, Vec<u8>)>,
+}
+
+/// Open and check a backup. Nothing on disk changes.
+pub fn read_backup(src: &Path) -> Result<BackupContents, String> {
+    let file = fs::File::open(src).map_err(io_message)?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|_| "This file is not a MuteScroll Desktop backup.".to_string())?;
+    if archive.len() > MAX_ENTRIES {
+        return Err("This backup has too many files.".to_string());
+    }
+    let mut manifest: Option<Manifest> = None;
+    let mut catalog: Option<Vec<u8>> = None;
+    let mut libraries_bytes: Option<Vec<u8>> = None;
+    let mut sources: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total: u64 = 0;
+    let mut seen: Vec<String> = Vec::new();
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|err| format!("The backup is damaged: {err}"))?;
+        let name = entry
+            .name()
+            .map_err(|_| "The backup has a file name that cannot be read.".to_string())?
+            .to_string();
+        if entry.is_dir() {
+            if name == "sources/" {
+                continue;
+            }
+            return Err(format!(
+                "The backup has an unexpected folder: {}",
+                printable(&name)
+            ));
+        }
+        let kind = entry_kind(&name)
+            .ok_or_else(|| format!("The backup has an unexpected file: {}", printable(&name)))?;
+        if entry.enclosed_name().is_none() {
+            return Err(format!(
+                "The backup has an unsafe file path: {}",
+                printable(&name)
+            ));
+        }
+        if seen.contains(&name) {
+            return Err(format!(
+                "The backup lists a file twice: {}",
+                printable(&name)
+            ));
+        }
+        seen.push(name.clone());
+        let declared = entry.size();
+        let cap = match kind {
+            EntryKind::Source => MAX_SOURCE_BYTES,
+            EntryKind::Libraries => MAX_LIBRARIES_BYTES,
+            _ => MAX_ENTRY_BYTES,
+        };
+        if declared > cap {
+            return Err(format!(
+                "A file in the backup is too large: {}",
+                printable(&name)
+            ));
+        }
+        total = total.saturating_add(declared);
+        if total > MAX_TOTAL_BYTES {
+            return Err("This backup is too large to restore.".to_string());
+        }
+        let mut bytes = Vec::with_capacity(declared.min(64 * 1024 * 1024) as usize);
+        (&mut entry)
+            .take(declared + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("The backup is damaged: {err}"))?;
+        if bytes.len() as u64 != declared {
+            return Err(format!(
+                "A file in the backup is damaged: {}",
+                printable(&name)
+            ));
+        }
+        match kind {
+            EntryKind::Manifest => {
+                let parsed: Manifest = serde_json::from_slice(&bytes)
+                    .map_err(|_| "The backup manifest could not be read.".to_string())?;
+                manifest = Some(parsed);
+            }
+            EntryKind::Catalog => catalog = Some(bytes),
+            EntryKind::Libraries => libraries_bytes = Some(bytes),
+            EntryKind::Source => {
+                let file_name = name.trim_start_matches("sources/").to_string();
+                sources.push((file_name, bytes));
+            }
+        }
+    }
+    let manifest = manifest.ok_or_else(|| "The backup manifest is missing.".to_string())?;
+    match manifest.version {
+        1 => {}
+        FORMAT_VERSION => {
+            if manifest.format != FORMAT {
+                return Err("This file is not a MuteScroll Desktop backup.".to_string());
+            }
+            verify_against_manifest(
+                &manifest,
+                catalog.as_deref(),
+                libraries_bytes.as_deref(),
+                &sources,
+            )?;
+        }
+        _ => {
+            return Err(
+                "This backup was made by a newer MuteScroll Desktop. Update the app first."
+                    .to_string(),
+            )
+        }
+    }
+    if let Some(bytes) = &catalog {
+        if !bytes.starts_with(b"SQLite format 3\0") {
+            return Err("The catalog in this backup is damaged.".to_string());
+        }
+    }
+    let libraries = match libraries_bytes {
+        Some(bytes) => Some(
+            serde_json::from_slice::<LibrariesFile>(&bytes)
+                .map_err(|_| "The library list in this backup is damaged.".to_string())?,
+        ),
+        None => None,
+    };
+    Ok(BackupContents {
+        manifest,
+        catalog,
+        libraries,
+        sources,
+    })
+}
+
+fn verify_against_manifest(
+    manifest: &Manifest,
+    catalog: Option<&[u8]>,
+    libraries: Option<&[u8]>,
+    sources: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    let mut present: Vec<(String, &[u8])> = sources
+        .iter()
+        .map(|(name, bytes)| (format!("sources/{name}"), bytes.as_slice()))
+        .collect();
+    if let Some(bytes) = catalog {
+        present.push((CATALOG_NAME.to_string(), bytes));
+    }
+    if let Some(bytes) = libraries {
+        present.push((LIBRARIES_NAME.to_string(), bytes));
+    }
+    if present.len() != manifest.files.len() {
+        return Err("The backup does not match its manifest.".to_string());
+    }
+    for (name, bytes) in present {
+        let listed = manifest
+            .files
+            .iter()
+            .find(|file| file.name == name)
+            .ok_or_else(|| "The backup does not match its manifest.".to_string())?;
+        if listed.size != bytes.len() as u64
+            || !listed.sha256.eq_ignore_ascii_case(&sha256_hex(bytes))
+        {
+            return Err(format!(
+                "A file in the backup is damaged: {}",
+                printable(&name)
             ));
         }
     }
-    let manifest = json!({
-        "version": 1,
-        "created_at": now_ms(),
-        "transcripts": transcripts.len(),
-        "models_included": false,
-    });
-    files.push((
-        MANIFEST_NAME.into(),
-        serde_json::to_vec_pretty(&manifest).map_err(|err| err.to_string())?,
-    ));
-    write_stored_zip(dest, &files)?;
-    Ok(dest.to_path_buf())
+    Ok(())
 }
 
-pub fn restore_backup(engine: &mut Engine, src: &Path) -> Result<usize, String> {
-    let files = read_stored_zip(src)?;
-    let manifest = files
-        .iter()
-        .find(|(name, _)| name == MANIFEST_NAME)
-        .ok_or_else(|| "Backup manifest is missing.".to_string())?;
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&manifest.1).map_err(|err| err.to_string())?;
-    if parsed.get("version").and_then(|value| value.as_u64()) != Some(1) {
-        return Err("Backup manifest version is not supported.".to_string());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Manifest,
+    Catalog,
+    Libraries,
+    Source,
+}
+
+/// Only these names are accepted. Everything else (absolute paths, `..`, backslashes, drive
+/// letters, alternate data streams, nested folders) is refused.
+fn entry_kind(name: &str) -> Option<EntryKind> {
+    match name {
+        MANIFEST_NAME => Some(EntryKind::Manifest),
+        CATALOG_NAME => Some(EntryKind::Catalog),
+        LIBRARIES_NAME => Some(EntryKind::Libraries),
+        _ => {
+            let rest = name.strip_prefix("sources/")?;
+            if source_name_ok(rest) {
+                Some(EntryKind::Source)
+            } else {
+                None
+            }
+        }
     }
-    let mut restored = 0usize;
-    for (name, bytes) in files {
-        if !name.starts_with("sources/") || !name.ends_with(".json") {
+}
+
+fn source_name_ok(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".json") else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.len() <= 128
+        && !stem.starts_with('.')
+        && !stem.contains("..")
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn safe_id(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(100)
+        .collect();
+    if cleaned.is_empty() {
+        "transcript".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn printable(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .take(120)
+        .collect()
+}
+
+/// Restore a backup into `engine`: replace the catalog (after keeping a copy of the current
+/// one in `previous_dir`), re-import every source so search is rebuilt, then bring back the
+/// libraries, their sharing switches and members. Transcripts already on this PC stay.
+pub fn restore_backup(
+    engine: &Engine,
+    src: &Path,
+    previous_dir: &Path,
+) -> Result<RestoreSummary, String> {
+    let contents = read_backup(src)?;
+    let mut summary = RestoreSummary {
+        transcripts: contents.sources.len(),
+        imported: 0,
+        failed: Vec::new(),
+        catalog_restored: false,
+        previous_catalog: None,
+        libraries: 0,
+    };
+    let live_catalog = engine
+        .catalog()
+        .map(|catalog| catalog.path().to_path_buf())
+        .filter(|path| path.is_file());
+    if let (Some(bytes), Some(live)) = (&contents.catalog, live_catalog) {
+        let (restored, previous) = restore_catalog(&live, bytes, previous_dir)?;
+        summary.catalog_restored = restored;
+        summary.previous_catalog = previous;
+    }
+    // Backup transcript id (the source file stem) → id in this library.
+    let mut ids: HashMap<String, String> = HashMap::new();
+    for (name, bytes) in &contents.sources {
+        let stem = name.trim_end_matches(".json").to_string();
+        let payload = match import_payload(bytes) {
+            Ok(payload) => payload,
+            Err(_) => {
+                summary.failed.push(name.clone());
+                continue;
+            }
+        };
+        let item = engine.import_file_bytes(&format!("{stem}.json"), &payload, None);
+        if item.verdict == "rejected" {
+            summary.failed.push(name.clone());
             continue;
         }
-        let file_name = name.rsplit('/').next().unwrap_or("source.json");
-        let payload = restore_payload(file_name, &bytes)?;
-        engine.import_bytes(&payload.0, payload.1.as_bytes())?;
-        restored += 1;
+        summary.imported += 1;
+        let id = item
+            .transcript
+            .map(|t| t.id)
+            .unwrap_or_else(|| stem.clone());
+        ids.insert(stem, id);
     }
-    Ok(restored)
+    if let Some(libraries) = &contents.libraries {
+        let renamed = restore_libraries(engine, libraries, &ids)?;
+        summary.libraries = libraries
+            .libraries
+            .iter()
+            .filter(|entry| !entry.is_default)
+            .count();
+        if let Some(catalog) = engine.catalog() {
+            remap_chatbot_libraries(catalog, &renamed);
+        }
+    }
+    Ok(summary)
 }
 
-fn restore_payload(file_name: &str, bytes: &[u8]) -> Result<(String, String), String> {
-    if let Ok(transcript) = serde_json::from_slice::<msd_types::CanonicalTranscript>(bytes) {
-        let mut lines = vec![transcript.title.clone()];
-        for segment in transcript.segments {
-            let stamp = segment
-                .start_ms
-                .map(|ms| {
-                    let total = ms / 1000;
-                    format!("[{:02}:{:02}] ", total / 60, total % 60)
-                })
-                .unwrap_or_default();
-            lines.push(format!("{stamp}{}", segment.text));
+/// Recreate the libraries of a backup. A library that already exists here (same id, or the same
+/// name ignoring case and accents) is reused. Returns backup library id → id here, for the ones
+/// that differ.
+pub fn restore_libraries(
+    engine: &Engine,
+    file: &LibrariesFile,
+    transcript_ids: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, String> {
+    let mut renamed = HashMap::new();
+    for entry in &file.libraries {
+        if entry.is_default || entry.id == DEFAULT_LIBRARY_ID {
+            engine.set_library_shared(DEFAULT_LIBRARY_ID, entry.shared)?;
+            continue;
         }
-        let txt_name = file_name.trim_end_matches(".json").to_string() + ".txt";
-        return Ok((txt_name, lines.join("\n")));
+        let existing = engine.list_libraries()?;
+        let norm = library_name_norm(&entry.name);
+        let found = existing
+            .iter()
+            .find(|lib| lib.id == entry.id)
+            .or_else(|| {
+                existing
+                    .iter()
+                    .find(|lib| !lib.is_default && library_name_norm(&lib.name) == norm)
+            })
+            .map(|lib| lib.id.clone());
+        let id = match found {
+            Some(id) => {
+                engine.set_library_shared(&id, entry.shared)?;
+                id
+            }
+            None => {
+                engine
+                    .create_library(&entry.name, entry.description.as_deref(), entry.shared)?
+                    .id
+            }
+        };
+        if id != entry.id {
+            renamed.insert(entry.id.clone(), id.clone());
+        }
+        for old in &entry.transcripts {
+            let here = transcript_ids.get(old).unwrap_or(old);
+            if engine.transcript(here).ok().flatten().is_some() {
+                engine.add_to_library(&id, here)?;
+            }
+        }
     }
-    let text = String::from_utf8(bytes.to_vec()).map_err(|err| err.to_string())?;
-    Ok((file_name.to_string(), text))
+    Ok(renamed)
+}
+
+/// Point chatbot library scopes in the restored catalog at the libraries' ids on this PC.
+fn remap_chatbot_libraries(catalog: &CatalogStore, renamed: &HashMap<String, String>) {
+    if renamed.is_empty() {
+        return;
+    }
+    let Ok(bots) = catalog.list_chatbots() else {
+        return;
+    };
+    for bot in bots {
+        let key = format!("{CHATBOT_LIBRARIES_PREFIX}{}", bot.id);
+        let Some(list) = catalog
+            .setting(&key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        else {
+            continue;
+        };
+        let mapped: Vec<String> = list
+            .iter()
+            .map(|id| renamed.get(id).cloned().unwrap_or_else(|| id.clone()))
+            .collect();
+        if mapped != list {
+            if let Ok(raw) = serde_json::to_string(&mapped) {
+                let _ = catalog.set_setting(&key, &raw);
+            }
+        }
+    }
+}
+
+/// Replace the live catalog with `bytes` through SQLite's backup API, so open connections stay
+/// valid. Returns whether it ran and where the previous catalog was kept.
+pub fn restore_catalog(
+    live: &Path,
+    bytes: &[u8],
+    previous_dir: &Path,
+) -> Result<(bool, Option<PathBuf>), String> {
+    fs::create_dir_all(previous_dir).map_err(io_message)?;
+    let ts = now_ms();
+    let previous = previous_dir.join(format!("catalog-before-restore-{ts}.sqlite"));
+    snapshot_sqlite(live, &previous)?;
+    let staged = previous_dir.join(format!("catalog-restore-{ts}.partial"));
+    fs::write(&staged, bytes).map_err(io_message)?;
+    let result = (|| {
+        let check = Connection::open(&staged).map_err(|err| err.to_string())?;
+        let ok: String = check
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .map_err(|_| "The catalog in this backup is damaged.".to_string())?;
+        drop(check);
+        if ok != "ok" {
+            return Err("The catalog in this backup is damaged.".to_string());
+        }
+        let mut conn = Connection::open(live).map_err(|err| err.to_string())?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|err| err.to_string())?;
+        conn.restore(MAIN_DB, &staged, NO_PROGRESS)
+            .map_err(|err| format!("The catalog could not be restored: {err}"))
+    })();
+    let _ = fs::remove_file(&staged);
+    result.map(|_| (true, Some(previous)))
+}
+
+/// Canonical source JSON → MuteScroll export JSON that `msd-ingest` reads back with timings,
+/// speakers, uncertain spans and the source link intact. Other JSON passes through.
+fn import_payload(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let Ok(transcript) = serde_json::from_slice::<CanonicalTranscript>(bytes) else {
+        return Ok(bytes.to_vec());
+    };
+    let seconds = |ms: Option<u64>| ms.map(|ms| ms as f64 / 1000.0);
+    let segments: Vec<Value> = transcript
+        .segments
+        .iter()
+        .map(|segment| {
+            json!({
+                "start": seconds(segment.start_ms),
+                "end": seconds(segment.end_ms),
+                "speaker": segment.speaker,
+                "text": segment.text,
+            })
+        })
+        .collect();
+    let value = json!({
+        "title": transcript.title,
+        "job_id": transcript.job_id,
+        "metadata": {
+            "title": transcript.title,
+            "language": transcript.language,
+            "source_url": transcript.source_url,
+            "method": transcript.method,
+            "platform": transcript.platform,
+            "content_type": transcript.content_type,
+            "duration": transcript.duration_s,
+            "author": transcript.creator,
+            "job_id": transcript.job_id,
+        },
+        "segments": segments,
+        "uncertain_spans": transcript.uncertain_spans,
+    });
+    serde_json::to_vec(&value).map_err(|err| err.to_string())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn io_message(err: std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5) {
+        "Windows security blocked saving to this folder. Save to Downloads instead?".to_string()
+    } else {
+        err.to_string()
+    }
 }
 
 fn now_ms() -> u64 {
@@ -131,144 +857,342 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn write_stored_zip(path: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
-    let mut out = File::create(path).map_err(|err| err.to_string())?;
-    let mut central = Vec::new();
-    let mut offset = 0u32;
-    for (name, data) in files {
-        let name_bytes = name.as_bytes();
-        let crc = crc32(data);
-        let mut local = Vec::new();
-        local.extend_from_slice(&0x04034b50u32.to_le_bytes());
-        local.extend_from_slice(&20u16.to_le_bytes());
-        local.extend_from_slice(&0u16.to_le_bytes());
-        local.extend_from_slice(&0u16.to_le_bytes());
-        local.extend_from_slice(&0u16.to_le_bytes());
-        local.extend_from_slice(&0u16.to_le_bytes());
-        local.extend_from_slice(&crc.to_le_bytes());
-        local.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        local.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        local.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        local.extend_from_slice(&0u16.to_le_bytes());
-        local.extend_from_slice(name_bytes);
-        out.write_all(&local).map_err(|err| err.to_string())?;
-        out.write_all(data).map_err(|err| err.to_string())?;
-
-        let mut entry = Vec::new();
-        entry.extend_from_slice(&0x02014b50u32.to_le_bytes());
-        entry.extend_from_slice(&20u16.to_le_bytes());
-        entry.extend_from_slice(&20u16.to_le_bytes());
-        entry.extend_from_slice(&0u16.to_le_bytes());
-        entry.extend_from_slice(&0u16.to_le_bytes());
-        entry.extend_from_slice(&0u16.to_le_bytes());
-        entry.extend_from_slice(&0u16.to_le_bytes());
-        entry.extend_from_slice(&crc.to_le_bytes());
-        entry.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        entry.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        entry.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        entry.extend_from_slice(&0u16.to_le_bytes());
-        entry.extend_from_slice(&0u16.to_le_bytes());
-        entry.extend_from_slice(&0u16.to_le_bytes());
-        entry.extend_from_slice(&0u16.to_le_bytes());
-        entry.extend_from_slice(&0u32.to_le_bytes());
-        entry.extend_from_slice(&offset.to_le_bytes());
-        entry.extend_from_slice(name_bytes);
-        central.extend_from_slice(&entry);
-        offset = offset
-            .checked_add(local.len() as u32 + data.len() as u32)
-            .ok_or_else(|| "Backup zip is too large.".to_string())?;
-    }
-    let central_offset = offset;
-    out.write_all(&central).map_err(|err| err.to_string())?;
-    let mut end = Vec::new();
-    end.extend_from_slice(&0x06054b50u32.to_le_bytes());
-    end.extend_from_slice(&0u16.to_le_bytes());
-    end.extend_from_slice(&0u16.to_le_bytes());
-    end.extend_from_slice(&(files.len() as u16).to_le_bytes());
-    end.extend_from_slice(&(files.len() as u16).to_le_bytes());
-    end.extend_from_slice(&(central.len() as u32).to_le_bytes());
-    end.extend_from_slice(&central_offset.to_le_bytes());
-    end.extend_from_slice(&0u16.to_le_bytes());
-    out.write_all(&end).map_err(|err| err.to_string())?;
-    Ok(())
-}
-
-fn read_stored_zip(path: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(|err| err.to_string())?
-        .read_to_end(&mut bytes)
-        .map_err(|err| err.to_string())?;
-    let mut files = Vec::new();
-    let mut cursor = 0usize;
-    while cursor + 30 <= bytes.len() {
-        let sig = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
-        if sig != 0x04034b50 {
-            break;
-        }
-        let method = u16::from_le_bytes(bytes[cursor + 8..cursor + 10].try_into().unwrap());
-        if method != 0 {
-            return Err("Backup zip uses an unsupported compression method.".to_string());
-        }
-        let size = u32::from_le_bytes(bytes[cursor + 18..cursor + 22].try_into().unwrap()) as usize;
-        let name_len =
-            u16::from_le_bytes(bytes[cursor + 26..cursor + 28].try_into().unwrap()) as usize;
-        let extra_len =
-            u16::from_le_bytes(bytes[cursor + 28..cursor + 30].try_into().unwrap()) as usize;
-        let name_start = cursor + 30;
-        let data_start = name_start + name_len + extra_len;
-        let data_end = data_start + size;
-        if data_end > bytes.len() {
-            return Err("Backup zip is truncated.".to_string());
-        }
-        let name = String::from_utf8(bytes[name_start..name_start + name_len].to_vec())
-            .map_err(|err| err.to_string())?;
-        files.push((name, bytes[data_start..data_end].to_vec()));
-        cursor = data_end;
-    }
-    if files.is_empty() {
-        return Err("Backup zip is empty.".to_string());
-    }
-    Ok(files)
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for byte in data {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Engine;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "msd-backup-{name}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const CLIP: &[u8] =
+        b"[00:12] We kept the words as they were said.\n[00:20] We sold 1,250 units in 2025.\n";
 
     #[test]
-    fn backup_round_trip_keeps_transcripts() {
-        let mut engine = Engine::new();
+    fn round_trip_keeps_transcripts_catalog_and_timings() {
+        let root = scratch("roundtrip");
+        let data = root.join("data");
+        let mut engine = Engine::open(&data).unwrap();
+        engine.import_bytes("clip.txt", CLIP).unwrap();
         engine
-            .import_bytes(
-                "clip.txt",
-                b"[00:12] We kept the words as they were said.\n",
+            .catalog()
+            .unwrap()
+            .set_setting("theme", "dark")
+            .unwrap();
+        let zip_path = root.join("out").join("backup.zip");
+        let summary = create_backup(&engine, &zip_path).unwrap();
+        assert_eq!(summary.transcripts, 1);
+        assert!(summary.catalog_included);
+        assert!(zip_path.is_file());
+        assert!(!zip_path.with_extension("zip.partial").exists());
+
+        let contents = read_backup(&zip_path).unwrap();
+        assert_eq!(contents.manifest.version, FORMAT_VERSION);
+        assert!(!contents.manifest.models_included);
+        assert_eq!(contents.sources.len(), 1);
+
+        // A new PC: empty data folder.
+        let fresh = root.join("fresh");
+        let restored = Engine::open(&fresh).unwrap();
+        let outcome = restore_backup(&restored, &zip_path, &fresh.join("backups")).unwrap();
+        assert_eq!(outcome.transcripts, 1);
+        assert_eq!(outcome.imported, 1);
+        assert!(outcome.failed.is_empty());
+        assert!(outcome.catalog_restored);
+        assert!(outcome.previous_catalog.as_ref().unwrap().is_file());
+        assert_eq!(restored.transcript_count(), 1);
+        assert_eq!(
+            restored
+                .catalog()
+                .unwrap()
+                .setting("theme")
+                .unwrap()
+                .as_deref(),
+            Some("dark")
+        );
+        let segments = restored
+            .read_transcript(&restored.list_transcripts()[0].0)
+            .unwrap();
+        assert_eq!(segments[0].start_ms, Some(12_000));
+        assert!(segments[1].text.contains("1,250"));
+        let response = restored.search("kept the words");
+        assert!(!response.results.is_empty());
+        drop(engine);
+        drop(restored);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    const CLIP_TWO: &[u8] = b"[00:05] Second talk about the harbour.\n[00:09] It opened in 1998.\n";
+
+    #[test]
+    fn libraries_members_sharing_and_chatbot_scope_survive_a_restore() {
+        let root = scratch("libraries");
+        let engine = Engine::open(root.join("data")).unwrap();
+        let first = engine.import_file_bytes("clip.txt", CLIP, None);
+        let second = engine.import_file_bytes("harbour.txt", CLIP_TWO, None);
+        let first_id = first.transcript.unwrap().id;
+        let second_id = second.transcript.unwrap().id;
+        let research = engine
+            .create_library("Research", Some("Interviews"), false)
+            .unwrap();
+        engine.add_to_library(&research.id, &second_id).unwrap();
+        engine
+            .set_library_shared(DEFAULT_LIBRARY_ID, false)
+            .unwrap();
+        let catalog = engine.catalog().unwrap();
+        let key = format!("{CHATBOT_LIBRARIES_PREFIX}ask-my-transcripts");
+        catalog
+            .save_chatbot(&msd_index::ChatbotRecord::default_profile())
+            .unwrap();
+        catalog
+            .set_setting(&key, &serde_json::to_string(&[&research.id]).unwrap())
+            .unwrap();
+        let zip_path = root.join("backup.zip");
+        create_backup(&engine, &zip_path).unwrap();
+        let contents = read_backup(&zip_path).unwrap();
+        let listed = contents.libraries.as_ref().unwrap();
+        let entry = listed
+            .libraries
+            .iter()
+            .find(|l| l.name == "Research")
+            .unwrap();
+        assert_eq!(entry.transcripts, vec![second_id.clone()]);
+        assert!(!entry.shared);
+        assert!(contents
+            .manifest
+            .files
+            .iter()
+            .any(|f| f.name == LIBRARIES_NAME));
+
+        // A new PC: the library comes back with a new id, its member, its sharing switch, and the
+        // chatbot that searched it now points at the new id.
+        let fresh = Engine::open(root.join("fresh")).unwrap();
+        let outcome = restore_backup(&fresh, &zip_path, &root.join("prev")).unwrap();
+        assert_eq!(outcome.imported, 2);
+        assert_eq!(outcome.libraries, 1);
+        let libs = fresh.list_libraries().unwrap();
+        let all = libs.iter().find(|l| l.id == DEFAULT_LIBRARY_ID).unwrap();
+        assert!(!all.shared);
+        let back = libs.iter().find(|l| l.name == "Research").unwrap();
+        assert!(!back.shared);
+        assert_eq!(back.description.as_deref(), Some("Interviews"));
+        let members: Vec<String> = fresh
+            .transcripts(Some(&back.id))
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(members, vec![second_id.clone()]);
+        assert!(fresh.transcript(&first_id).unwrap().is_some());
+        let scope: Vec<String> =
+            serde_json::from_str(&fresh.catalog().unwrap().setting(&key).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(scope, vec![back.id.clone()]);
+
+        // Restoring again onto the same PC reuses the library instead of failing on the name.
+        let again = restore_backup(&fresh, &zip_path, &root.join("prev")).unwrap();
+        assert!(again.failed.is_empty());
+        let count = fresh
+            .list_libraries()
+            .unwrap()
+            .iter()
+            .filter(|l| l.name == "Research")
+            .count();
+        assert_eq!(count, 1);
+        drop(engine);
+        drop(fresh);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, bytes) in entries {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn refuses_zip_slip_and_unexpected_entries() {
+        let root = scratch("slip");
+        let manifest = br#"{"version":1}"#;
+        for bad in [
+            "../evil.json",
+            "sources/../../evil.json",
+            "/abs.json",
+            "C:/Windows/evil.json",
+            "sources\\..\\evil.json",
+            "sources/a/b.json",
+            "sources/evil.exe",
+            "sources/x.json:stream",
+            "run.bat",
+        ] {
+            let zip_path = root.join("bad.zip");
+            write_zip(&zip_path, &[("manifest.json", manifest), (bad, b"{}")]);
+            let err = read_backup(&zip_path).unwrap_err();
+            assert!(
+                err.contains("unexpected") || err.contains("unsafe"),
+                "{bad}: {err}"
+            );
+        }
+        let zip_path = root.join("nomanifest.zip");
+        write_zip(&zip_path, &[("sources/a.json", b"{}")]);
+        assert!(read_backup(&zip_path).unwrap_err().contains("manifest"));
+        let not_zip = root.join("not.zip");
+        fs::write(&not_zip, b"hello").unwrap();
+        assert!(read_backup(&not_zip)
+            .unwrap_err()
+            .contains("not a MuteScroll"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn refuses_tampered_files_and_newer_versions() {
+        let root = scratch("tamper");
+        let data = root.join("data");
+        let mut engine = Engine::open(&data).unwrap();
+        engine.import_bytes("clip.txt", CLIP).unwrap();
+        let good = root.join("good.zip");
+        create_backup(&engine, &good).unwrap();
+        let contents = read_backup(&good).unwrap();
+        let manifest = serde_json::to_vec(&contents.manifest).unwrap();
+        let catalog = contents.catalog.clone().unwrap();
+        let libraries = {
+            let mut archive = ZipArchive::new(fs::File::open(&good).unwrap()).unwrap();
+            let mut entry = archive.by_name(LIBRARIES_NAME).unwrap();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        let (source_name, source) = contents.sources[0].clone();
+        let mut changed = source.clone();
+        changed[10] ^= 1;
+        let tampered = root.join("tampered.zip");
+        write_zip(
+            &tampered,
+            &[
+                ("manifest.json", &manifest),
+                ("catalog.sqlite", &catalog),
+                (LIBRARIES_NAME, &libraries),
+                (&format!("sources/{source_name}"), &changed),
+            ],
+        );
+        assert!(read_backup(&tampered).unwrap_err().contains("damaged"));
+
+        let mut edited = libraries.clone();
+        edited.push(b' ');
+        let libraries_changed = root.join("libraries-changed.zip");
+        write_zip(
+            &libraries_changed,
+            &[
+                ("manifest.json", &manifest),
+                ("catalog.sqlite", &catalog),
+                (LIBRARIES_NAME, &edited),
+                (&format!("sources/{source_name}"), &source),
+            ],
+        );
+        assert!(read_backup(&libraries_changed)
+            .unwrap_err()
+            .contains("damaged"));
+
+        let extra = root.join("extra.zip");
+        write_zip(
+            &extra,
+            &[
+                ("manifest.json", &manifest),
+                ("catalog.sqlite", &catalog),
+                (LIBRARIES_NAME, &libraries),
+                (&format!("sources/{source_name}"), &source),
+                ("sources/added.json", b"{}"),
+            ],
+        );
+        assert!(read_backup(&extra).unwrap_err().contains("manifest"));
+
+        let newer = root.join("newer.zip");
+        write_zip(&newer, &[("manifest.json", br#"{"version":9}"#)]);
+        assert!(read_backup(&newer).unwrap_err().contains("newer"));
+        drop(engine);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn legacy_version_one_backups_still_restore() {
+        let root = scratch("legacy");
+        let transcript = msd_ingest::ingest_bytes("clip.txt", CLIP)
+            .unwrap()
+            .transcript;
+        let source = serde_json::to_vec_pretty(&transcript).unwrap();
+        let zip_path = root.join("legacy.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("sources/0000.json", &source),
+                (
+                    "manifest.json",
+                    br#"{"version":1,"created_at":1,"transcripts":1,"models_included":false}"#,
+                ),
+            ],
+        );
+        let engine = Engine::open(root.join("data")).unwrap();
+        let outcome = restore_backup(&engine, &zip_path, &root.join("prev")).unwrap();
+        assert_eq!(outcome.imported, 1);
+        assert_eq!(outcome.libraries, 0);
+        assert_eq!(engine.transcript_count(), 1);
+        drop(engine);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schedule_rules() {
+        let day = 86_400_000;
+        assert!(!backup_due(BackupSchedule::Off, None, 10 * day));
+        assert!(backup_due(BackupSchedule::Weekly, None, 10 * day));
+        assert!(!backup_due(
+            BackupSchedule::Weekly,
+            Some(10 * day),
+            16 * day
+        ));
+        assert!(backup_due(BackupSchedule::Weekly, Some(10 * day), 17 * day));
+        assert!(!backup_due(
+            BackupSchedule::Monthly,
+            Some(10 * day),
+            39 * day
+        ));
+        assert!(backup_due(
+            BackupSchedule::Monthly,
+            Some(10 * day),
+            40 * day
+        ));
+        // A clock that went backwards runs a backup rather than waiting for years.
+        assert!(backup_due(BackupSchedule::Weekly, Some(40 * day), 10 * day));
+        assert_eq!(
+            BackupSchedule::parse("weekly"),
+            Some(BackupSchedule::Weekly)
+        );
+        assert_eq!(BackupSchedule::parse("daily"), None);
+        let root = scratch("prune");
+        for d in 1..=7 {
+            fs::write(
+                root.join(scheduled_backup_name(&format!("2026-12-0{d}"))),
+                b"z",
             )
             .unwrap();
-        let dir = std::env::temp_dir().join(format!("msd-backup-{}", now_ms()));
-        fs::create_dir_all(&dir).unwrap();
-        let zip = dir.join("libraries-backup.zip");
-        create_backup(&engine, &zip).unwrap();
-        let mut restored = Engine::new();
-        let count = restore_backup(&mut restored, &zip).unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(restored.transcript_count(), 1);
-        let _ = fs::remove_dir_all(dir);
+        }
+        fs::write(root.join("mine.zip"), b"z").unwrap();
+        assert_eq!(prune_scheduled(&root, 5), 2);
+        assert!(root.join("mine.zip").exists());
+        assert!(!root.join(scheduled_backup_name("2026-12-01")).exists());
+        let _ = fs::remove_dir_all(root);
     }
 }

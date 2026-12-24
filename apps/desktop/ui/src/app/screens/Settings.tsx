@@ -1,75 +1,460 @@
-import { useEffect, useState } from "react";
-import { Heading } from "@astryxdesign/core/Heading";
-import { Selector } from "@astryxdesign/core/Selector";
-import { VStack } from "@astryxdesign/core/Stack";
-import { Text } from "@astryxdesign/core/Text";
-import { copy } from "../../copy/en";
-import type { Settings as SettingsState } from "../../ipc/bindings";
-import { invokeCommand } from "../../ipc/client";
-import { applyDocumentLanguage, saveTheme, storedLanguage, type ThemeMode } from "../theme";
+/**
+ * Settings (ULTRAPLAN 6.8): General, Answers, Storage, Network, Privacy, Help
+ * and repair, About, and the Advanced toggle that holds model selection.
+ * Values go to `settings_set` (lane L5: theme, language, model, advanced,
+ * proxy_mode, proxy_url, models_dir), which validates and stores them in
+ * `catalog.sqlite` on this PC.
+ */
+import { useEffect, useState, type ReactNode } from "react";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Kbd } from "@astryxdesign/core/Kbd";
+import { List, ListItem } from "@astryxdesign/core/List";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
+import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
+import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
+import { Switch } from "@astryxdesign/core/Switch";
+import { Heading, Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { inTauri, invokeCommand } from "../../ipc/client";
+import { useComponents } from "../shell/components-store";
+import { toHardwareProbe, type HardwareProbe } from "../shell/hardware";
+import { fill, useShellStrings, type ShellKey } from "../shell/strings";
+import {
+  isThemeMode,
+  saveLanguage,
+  saveTheme,
+  storedTheme,
+  useUiLanguage,
+  type ThemeMode,
+} from "../theme";
 import { Advanced } from "./Advanced";
 
-const THEME_OPTIONS = [
-  { value: "system", label: copy.themeSystem },
-  { value: "light", label: copy.themeLight },
-  { value: "dark", label: copy.themeDark },
-];
+const ADVANCED_KEY = "ms_desktop_advanced";
+const PROXY_KEY = "ms_desktop_proxy";
 
-const LANGUAGE_OPTIONS = [
-  { value: "en", label: copy.onboardingEnglish },
-  { value: "el", label: copy.onboardingGreek },
-];
+function readFlag(key: string, fallback: boolean): boolean {
+  try {
+    const value = window.localStorage.getItem(key);
+    return value === null ? fallback : value === "1";
+  } catch {
+    return fallback;
+  }
+}
+
+function writeValue(key: string, value: string) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // The preview keeps the in-memory value.
+  }
+}
+
+function readValue(key: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Empty (use the Windows proxy), or what `settings_set` accepts for
+ * `proxy_url`: http, https or socks5, a host, no user name or password, no path.
+ */
+export function validProxy(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return true;
+  }
+  try {
+    const url = new URL(trimmed);
+    return (
+      ["http:", "https:", "socks5:", "socks5h:"].includes(url.protocol) &&
+      Boolean(url.hostname) &&
+      !url.username &&
+      !url.password &&
+      (url.pathname === "" || url.pathname === "/") &&
+      !url.search &&
+      !url.hash
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** The `settings_set` fields for the proxy box. */
+export function proxyPatch(value: string): { proxy_mode: "system" | "manual"; proxy_url: string } {
+  const trimmed = value.trim();
+  return trimmed ? { proxy_mode: "manual", proxy_url: trimmed } : { proxy_mode: "system", proxy_url: "" };
+}
+
+async function appVersion(): Promise<string | null> {
+  if (!inTauri()) {
+    return null;
+  }
+  try {
+    const { getVersion } = await import("@tauri-apps/api/app");
+    return await getVersion();
+  } catch {
+    return null;
+  }
+}
 
 type SettingsProps = {
   onThemeChange?: (theme: ThemeMode) => void;
+  onRepair?: () => void;
+  onHelp?: () => void;
+  onComponents?: () => void;
 };
 
-export function Settings({ onThemeChange }: SettingsProps) {
-  const [theme, setTheme] = useState<string>("system");
-  const [language, setLanguage] = useState(storedLanguage);
+export type SettingsSection =
+  | "general"
+  | "answers"
+  | "storage"
+  | "network"
+  | "privacy"
+  | "help"
+  | "advanced"
+  | "about";
+
+/** The settings-sidebar sections (ULTRAPLAN 6.8), in order. */
+export const SECTIONS: readonly SettingsSection[] = [
+  "general",
+  "answers",
+  "storage",
+  "network",
+  "privacy",
+  "help",
+  "advanced",
+  "about",
+];
+
+const SECTION_LABEL: Record<SettingsSection, ShellKey> = {
+  general: "setGeneral",
+  answers: "setAnswers",
+  storage: "setStorage",
+  network: "setNetwork",
+  privacy: "setPrivacy",
+  help: "setHelpRepair",
+  advanced: "setAdvanced",
+  about: "setAbout",
+};
+
+const SECTION_KEY = "ms_desktop_settings_section";
+
+export function isSettingsSection(value: unknown): value is SettingsSection {
+  return typeof value === "string" && (SECTIONS as readonly string[]).includes(value);
+}
+
+function readSection(): SettingsSection {
+  try {
+    const value = window.sessionStorage.getItem(SECTION_KEY);
+    return isSettingsSection(value) ? value : "general";
+  } catch {
+    return "general";
+  }
+}
+
+const SHORTCUTS: Array<{ keys: string; label: "scPalette" | "scAsk" | "scAdd" | "scSettings" | "scHelp" }> = [
+  { keys: "Ctrl+K", label: "scPalette" },
+  { keys: "Ctrl+N", label: "scAsk" },
+  { keys: "Ctrl+O", label: "scAdd" },
+  { keys: "Ctrl+,", label: "scSettings" },
+  { keys: "F1", label: "scHelp" },
+];
+
+export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: SettingsProps) {
+  const s = useShellStrings();
+  const language = useUiLanguage();
+  const { rows, summary } = useComponents();
+  const [theme, setTheme] = useState<ThemeMode>(storedTheme);
+  const [advanced, setAdvanced] = useState(() => readFlag(ADVANCED_KEY, false));
+  const [proxy, setProxy] = useState(() => readValue(PROXY_KEY));
+  const [proxyState, setProxyState] = useState<"idle" | "saved" | "invalid">("idle");
+  const [modelsDir, setModelsDir] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [probe, setProbe] = useState<HardwareProbe | null>(null);
+  const [version, setVersion] = useState<string | null>(null);
+  const [section, setSection] = useState<SettingsSection>(readSection);
+
+  function chooseSection(next: SettingsSection) {
+    setSection(next);
+    try {
+      window.sessionStorage.setItem(SECTION_KEY, next);
+    } catch {
+      // The preview keeps the in-memory section.
+    }
+  }
 
   useEffect(() => {
-    void invokeCommand<SettingsState>("settings_get").then((settings) => {
-      setTheme(settings.theme);
+    let cancelled = false;
+    void invokeCommand<Record<string, unknown> | null>("settings_get")
+      .then((settings) => {
+        if (cancelled || !settings) {
+          return;
+        }
+        if (isThemeMode(settings.theme)) {
+          setTheme(settings.theme);
+        }
+        if (typeof settings.advanced === "boolean") {
+          setAdvanced(settings.advanced);
+        }
+        if (typeof settings.proxy_url === "string") {
+          setProxy(settings.proxy_url);
+        } else if (settings.proxy_mode === "system") {
+          setProxy("");
+        }
+        if (typeof settings.models_dir === "string" && settings.models_dir) {
+          setModelsDir(settings.models_dir);
+        }
+      })
+      .catch(() => undefined);
+    void invokeCommand<unknown>("system_probe")
+      .then((raw) => {
+        if (!cancelled) {
+          setProbe(toHardwareProbe(raw));
+        }
+      })
+      .catch(() => undefined);
+    void appVersion().then((value) => {
+      if (!cancelled) {
+        setVersion(value);
+      }
     });
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  function saveProxy() {
+    if (!validProxy(proxy)) {
+      setProxyState("invalid");
+      return;
+    }
+    const value = proxy.trim();
+    void invokeCommand<Record<string, unknown> | null>("settings_set", proxyPatch(value))
+      .then((settings) => {
+        writeValue(PROXY_KEY, value);
+        setProxy(typeof settings?.proxy_url === "string" ? settings.proxy_url : value);
+        setProxyState("saved");
+      })
+      .catch((error: unknown) => {
+        setProxyState("invalid");
+        setProblem(typeof error === "string" ? error : null);
+      });
+  }
+
+  const chatRow = rows.find((row) => row.role === "chat" && row.status === "ready") ?? null;
+  const device = !summary.chatReady
+    ? s.setDeviceUnknown
+    : probe?.chatDevice === "gpu"
+      ? s.setDeviceGpu
+      : s.setDeviceCpu;
+  const folder = modelsDir ?? rows.find((row) => row.folder)?.folder ?? null;
+
+  const general = (
+    <VStack gap={4}>
+      <Heading level={2}>{s.setGeneral}</Heading>
+      <VStack gap={2}>
+        <Text weight="semibold">{s.setLanguage}</Text>
+        <SegmentedControl
+          label={s.setLanguage}
+          value={language}
+          onChange={(value) => {
+            if (value === "en" || value === "el") {
+              saveLanguage(value);
+              void invokeCommand("settings_set", { language: value }).catch(() => undefined);
+            }
+          }}
+        >
+          <SegmentedControlItem value="en" label="English" />
+          <SegmentedControlItem value="el" label="Ελληνικά" />
+        </SegmentedControl>
+      </VStack>
+      <VStack gap={2}>
+        <Text weight="semibold">{s.setTheme}</Text>
+        <SegmentedControl
+          label={s.setTheme}
+          value={theme}
+          onChange={(value) => {
+            if (!isThemeMode(value)) {
+              return;
+            }
+            setTheme(value);
+            saveTheme(value);
+            onThemeChange?.(value);
+            void invokeCommand("settings_set", { theme: value }).catch(() => undefined);
+          }}
+        >
+          <SegmentedControlItem value="system" label={s.themeSystem} />
+          <SegmentedControlItem value="light" label={s.themeLight} />
+          <SegmentedControlItem value="dark" label={s.themeDark} />
+        </SegmentedControl>
+      </VStack>
+      <MetadataList title={s.setShortcuts} columns={1}>
+        {SHORTCUTS.map((shortcut) => (
+          <MetadataListItem key={shortcut.keys} label={s[shortcut.label]}>
+            <Kbd keys={shortcut.keys} />
+          </MetadataListItem>
+        ))}
+      </MetadataList>
+    </VStack>
+  );
+
+  const answers = (
+    <VStack gap={3}>
+      <Heading level={2}>{s.setAnswers}</Heading>
+      <Text as="p">{device}</Text>
+      {chatRow?.modelName ? (
+        <Text color="secondary">{fill(s.setAnswerModel, { name: chatRow.modelName })}</Text>
+      ) : null}
+      <Text as="p" color="secondary">
+        {s.setAnswersAdvancedHint}
+      </Text>
+    </VStack>
+  );
+
+  const storage = (
+    <VStack gap={3}>
+      <Heading level={2}>{s.setStorage}</Heading>
+      {folder ? (
+        <MetadataList columns={1}>
+          <MetadataListItem label={s.setComponentsFolder}>
+            <Text wordBreak="break-all">{folder}</Text>
+          </MetadataListItem>
+        </MetadataList>
+      ) : null}
+      <Text color="secondary">{s.setBackupHint}</Text>
+      {onComponents ? (
+        <HStack>
+          <Button label={s.setManage} variant="secondary" onClick={onComponents} />
+        </HStack>
+      ) : null}
+    </VStack>
+  );
+
+  const network = (
+    <VStack gap={3}>
+      <Heading level={2}>{s.setNetwork}</Heading>
+      <TextInput
+        label={s.setProxy}
+        description={s.setProxyHint}
+        value={proxy}
+        width="100%"
+        autoComplete="off"
+        hasSpellCheck={false}
+        status={
+          proxyState === "invalid"
+            ? { type: "error", message: problem ?? s.setProxyInvalid }
+            : proxyState === "saved"
+              ? { type: "success", message: s.setProxySaved }
+              : undefined
+        }
+        onChange={(value) => {
+          setProxy(value);
+          setProxyState("idle");
+          setProblem(null);
+        }}
+        onEnter={saveProxy}
+      />
+      <HStack>
+        <Button label={s.setProxySave} variant="secondary" onClick={saveProxy} />
+      </HStack>
+    </VStack>
+  );
+
+  const privacy = (
+    <VStack gap={3}>
+      <Heading level={2}>{s.setPrivacy}</Heading>
+      <Text as="p">{s.setPrivacyBody}</Text>
+      <HStack>
+        <Button
+          label={s.setOpenLogs}
+          variant="secondary"
+          onClick={() => {
+            void invokeCommand("open_external", { url: null, folder: "logs" }).catch(() => undefined);
+          }}
+        />
+      </HStack>
+    </VStack>
+  );
+
+  const help = (
+    <VStack gap={3}>
+      <Heading level={2}>{s.setHelpRepair}</Heading>
+      <HStack gap={3} wrap="wrap">
+        {onHelp ? <Button label={s.setOpenHelp} variant="secondary" onClick={onHelp} /> : null}
+        {onRepair ? <Button label={s.setOpenRepair} variant="secondary" onClick={onRepair} /> : null}
+      </HStack>
+    </VStack>
+  );
+
+  const advancedSection = (
+    <VStack gap={3}>
+      <Heading level={2}>{s.setAdvanced}</Heading>
+      <Switch
+        label={s.setAdvancedToggle}
+        description={s.setAdvancedBody}
+        value={advanced}
+        onChange={(checked) => {
+          setAdvanced(checked);
+          writeValue(ADVANCED_KEY, checked ? "1" : "0");
+          void invokeCommand("settings_set", { advanced: checked }).catch(() => undefined);
+        }}
+      />
+      {advanced ? <Advanced headingLevel={3} /> : null}
+    </VStack>
+  );
+
+  const about = (
+    <VStack gap={2}>
+      <Heading level={2}>{s.setAbout}</Heading>
+      <Text>{version ? `${s.product} ${version}` : s.product}</Text>
+      <Text color="secondary">{s.licenseShort}</Text>
+      <Text color="secondary">{s.promise}</Text>
+    </VStack>
+  );
+
+  const panels: Record<SettingsSection, ReactNode> = {
+    general,
+    answers,
+    storage,
+    network,
+    privacy,
+    help,
+    advanced: advancedSection,
+    about,
+  };
 
   return (
     <VStack gap={5}>
-      <Heading level={1}>{copy.settingsTitle}</Heading>
-      <Text as="p" color="secondary">
-        {copy.settingsBody} {copy.settingsPrivacy}
-      </Text>
-      <Selector
-        label={copy.settingsLanguage}
-        options={LANGUAGE_OPTIONS}
-        value={language}
-        width="100%"
-        onChange={(value) => {
-          if (value !== "en" && value !== "el") {
-            return;
-          }
-          setLanguage(value);
-          window.localStorage.setItem("ms_desktop_language", value);
-          applyDocumentLanguage(value);
-        }}
-      />
-      <Selector
-        label={copy.themeLabel}
-        options={THEME_OPTIONS}
-        value={theme}
-        width="100%"
-        onChange={(value) => {
-          if (value !== "system" && value !== "light" && value !== "dark") {
-            return;
-          }
-          setTheme(value);
-          saveTheme(value);
-          onThemeChange?.(value);
-          void invokeCommand<SettingsState>("settings_set", { theme: value });
-        }}
-      />
-      <Advanced />
+      <VStack gap={2}>
+        <Heading level={1}>{s.setTitle}</Heading>
+        <Text as="p" color="secondary">
+          {s.setBody}
+        </Text>
+      </VStack>
+      <HStack gap={6} vAlign="start">
+        <VStack width={208}>
+          <List aria-label={s.setSections} density="compact">
+            {SECTIONS.map((id) => (
+              <ListItem
+                key={id}
+                label={s[SECTION_LABEL[id]]}
+                isSelected={section === id}
+                aria-current={section === id ? "page" : undefined}
+                onClick={() => chooseSection(id)}
+              />
+            ))}
+          </List>
+        </VStack>
+        <StackItem size="fill">
+          <Card padding={5} width="100%">
+            {panels[section]}
+          </Card>
+        </StackItem>
+      </HStack>
     </VStack>
   );
 }

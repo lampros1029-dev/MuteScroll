@@ -47,44 +47,154 @@ struct Paragraph {
     bold: bool,
 }
 
+/// Walk `document.xml` tag by tag: `<w:p>` paragraphs, `<w:t>` text, `<w:tab/>` and `<w:br/>` as
+/// spaces, bold from `<w:b/>` (not `<w:b w:val="0"/>`). Other markup is ignored.
 fn xml_paragraphs(xml: &str) -> Vec<Paragraph> {
     let mut out = Vec::new();
-    for chunk in xml.split("<w:p") {
-        if !chunk.contains("</w:p>") {
-            continue;
+    let mut in_paragraph = false;
+    let mut in_text = false;
+    let mut text = String::new();
+    let mut bold = false;
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        if in_text {
+            text.push_str(&unescape_xml(&rest[..lt]));
         }
-        let bold = chunk.contains("<w:b") || chunk.contains("<w:b ");
-        let mut text = String::new();
-        let mut rest = chunk;
-        while let Some(start) = rest.find("<w:t") {
-            let after = &rest[start..];
-            let Some(gt) = after.find('>') else {
-                break;
-            };
-            let content = &after[gt + 1..];
-            let Some(end) = content.find("</w:t>") else {
-                break;
-            };
-            text.push_str(&unescape_xml(&content[..end]));
-            rest = &content[end + 6..];
-        }
-        let trimmed = text.trim().to_string();
-        if !trimmed.is_empty() {
-            out.push(Paragraph {
-                text: trimmed,
-                bold,
-            });
+        let after = &rest[lt..];
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let tag = &after[1..gt];
+        rest = &after[gt + 1..];
+        let closing = tag.starts_with('/');
+        let body = tag.trim_start_matches('/');
+        let (name, attrs) = match body.find(|ch: char| ch.is_whitespace() || ch == '/') {
+            Some(i) => (&body[..i], &body[i..]),
+            None => (body, ""),
+        };
+        match (name, closing) {
+            ("w:p", false) => {
+                in_paragraph = true;
+                text.clear();
+                bold = false;
+                if tag.ends_with('/') {
+                    in_paragraph = false;
+                }
+            }
+            ("w:p", true) => {
+                if in_paragraph {
+                    let trimmed = text.trim().to_string();
+                    if !trimmed.is_empty() {
+                        out.push(Paragraph {
+                            text: trimmed,
+                            bold,
+                        });
+                    }
+                }
+                in_paragraph = false;
+                in_text = false;
+            }
+            ("w:t", false) if in_paragraph => in_text = !tag.ends_with('/'),
+            ("w:t", true) => in_text = false,
+            ("w:tab", false) | ("w:br", false) | ("w:cr", false) if in_paragraph => text.push(' '),
+            ("w:b", false) if in_paragraph => {
+                let off = attrs.contains("w:val=\"0\"") || attrs.contains("w:val=\"false\"");
+                if !off {
+                    bold = true;
+                }
+            }
+            _ => {}
         }
     }
     out
 }
 
+/// Files inside a `.zip` of exports: zip-slip safe names, at most `max_entries` files and
+/// `max_total` uncompressed bytes. Folders and hidden files are skipped.
+pub fn zip_archive_files(
+    bytes: &[u8],
+    max_entries: usize,
+    max_total: usize,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let entries = list_zip_entries(bytes)?;
+    if entries.len() > max_entries {
+        return Err(format!("The zip has more than {max_entries} files."));
+    }
+    let mut total = 0usize;
+    let mut out = Vec::new();
+    for entry in &entries {
+        if entry.name.ends_with('/') {
+            continue;
+        }
+        let base = entry.name.rsplit('/').next().unwrap_or(&entry.name);
+        if base.starts_with('.') || entry.name.starts_with("__MACOSX/") || base.is_empty() {
+            continue;
+        }
+        if entry.name.starts_with('/') || entry.name.contains(':') {
+            return Err("The zip has an unsafe file path.".to_string());
+        }
+        total = total.saturating_add(entry.uncompressed_size);
+        if total > max_total {
+            return Err("The zip is larger than 500 MB when unpacked.".to_string());
+        }
+        let data = read_zip_entry(bytes, entry)?;
+        out.push((entry.name.clone(), data));
+    }
+    Ok(out)
+}
+
+pub fn looks_like_zip(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
+}
+
 fn unescape_xml(text: &str) -> String {
-    text.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        let Some(semi) = after.find(';').filter(|i| *i <= 10) else {
+            out.push('&');
+            rest = &after[1..];
+            continue;
+        };
+        let entity = &after[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => {
+                let code = if let Some(hex) = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                {
+                    u32::from_str_radix(hex, 16).ok()
+                } else if let Some(dec) = entity.strip_prefix('#') {
+                    dec.parse().ok()
+                } else {
+                    None
+                };
+                code.and_then(char::from_u32)
+            }
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &after[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &after[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_document_xml(bytes: &[u8]) -> Result<String, String> {

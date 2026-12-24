@@ -1,46 +1,95 @@
-import { useEffect, useState } from "react";
-import { Heading } from "@astryxdesign/core/Heading";
+/**
+ * Advanced model selection (D7 amendment, D36): local models first. Shown in
+ * Settings behind the Advanced toggle, never on the main path.
+ */
+import { useEffect, useMemo, useState } from "react";
 import { Selector } from "@astryxdesign/core/Selector";
 import { VStack } from "@astryxdesign/core/Stack";
-import { Text } from "@astryxdesign/core/Text";
-import { copy } from "../../copy/en";
-import type { Settings } from "../../ipc/bindings";
+import { Heading, Text } from "@astryxdesign/core/Text";
 import { invokeCommand } from "../../ipc/client";
+import { useComponents } from "../shell/components-store";
+import type { ComponentRow } from "../shell/components-model";
+import { fill, useShellStrings, type ShellStrings } from "../shell/strings";
 
-const MODEL_OPTIONS = [
-  { value: "starter", label: copy.modelStarter },
-  { value: "larger", label: copy.modelLarger },
-];
+export type ModelOption = { value: string; label: string };
 
-export function Advanced() {
+/**
+ * "starter" and "larger" are the values the settings command stores today.
+ * When the components list names more than one answer model, each one is
+ * offered by id, with its model name (D11) and whether it is on this PC.
+ */
+export function modelOptions(rows: ComponentRow[], s: ShellStrings): ModelOption[] {
+  const chat = rows.filter((row) => row.role === "chat");
+  if (chat.length <= 1) {
+    const starter = chat[0];
+    const starterLabel = starter?.modelName ? `${s.advStarter} · ${starter.modelName}` : s.advStarter;
+    return [
+      { value: "starter", label: starterLabel },
+      { value: "larger", label: s.advLarger },
+    ];
+  }
+  return chat.map((row, index) => {
+    const base = index === 0 ? s.advStarter : (row.modelName ?? row.name ?? s.advLarger);
+    const named = index === 0 && row.modelName ? `${base} · ${row.modelName}` : base;
+    return {
+      value: index === 0 ? "starter" : row.id,
+      label: row.status === "ready" ? named : fill(s.advNotDownloaded, { name: named }),
+    };
+  });
+}
+
+type AdvancedProps = {
+  /** Inside Settings the heading is a section heading. */
+  headingLevel?: 1 | 2 | 3;
+};
+
+export function Advanced({ headingLevel = 1 }: AdvancedProps) {
+  const s = useShellStrings();
+  const { rows } = useComponents();
   const [model, setModel] = useState<string>("starter");
+  const [saved, setSaved] = useState(false);
+  const options = useMemo(() => modelOptions(rows, s), [rows, s]);
 
   useEffect(() => {
-    void invokeCommand<Settings>("settings_get").then((settings) => {
-      setModel(settings.model);
-    });
+    void invokeCommand<{ model?: unknown } | null>("settings_get")
+      .then((settings) => {
+        if (settings && typeof settings.model === "string" && settings.model) {
+          setModel(settings.model);
+        }
+      })
+      .catch(() => undefined);
   }, []);
 
+  const value = options.some((option) => option.value === model) ? model : (options[0]?.value ?? "starter");
+
   return (
-    <VStack gap={5}>
-      <Heading level={1}>{copy.advancedTitle}</Heading>
+    <VStack gap={4}>
+      <Heading level={headingLevel}>{s.advTitle}</Heading>
       <Text as="p" color="secondary">
-        {copy.advancedBody}
+        {s.setAdvancedBody}
       </Text>
       <Selector
-        label={copy.modelLabel}
-        description={copy.modelDescription}
-        options={MODEL_OPTIONS}
-        value={model}
+        label={s.advModel}
+        description={s.advModelHint}
+        options={options}
+        value={value}
         width="100%"
-        onChange={(value) => {
-          if (value !== "starter" && value !== "larger") {
+        onChange={(next) => {
+          if (typeof next !== "string" || !next) {
             return;
           }
-          setModel(value);
-          void invokeCommand<Settings>("settings_set", { model: value });
+          setModel(next);
+          setSaved(false);
+          void invokeCommand("settings_set", { model: next })
+            .then(() => setSaved(true))
+            .catch(() => undefined);
         }}
       />
+      {saved ? (
+        <Text type="supporting" color="secondary" aria-live="polite">
+          {s.advSaved}
+        </Text>
+      ) : null}
     </VStack>
   );
 }
