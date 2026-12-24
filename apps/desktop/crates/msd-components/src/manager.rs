@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -17,8 +18,9 @@ use crate::disk;
 use crate::download::{self, state_key, Control, DownloadError, DownloadJob, DownloadState, Phase};
 use crate::extract::{self, InstallMarker};
 use crate::manifest::{Component, Kind, Layout, Manifest, Role};
-use crate::net::{self, NetConfig};
+use crate::net::{self, CostProbe, NetConfig, NetCost};
 use crate::power;
+use crate::remote;
 use crate::server_files;
 use crate::verify;
 
@@ -27,6 +29,9 @@ pub type Listener = Arc<dyn Fn(&ComponentProgress) + Send + Sync>;
 
 /// How long a row waits before retrying after the internet went away.
 const WAIT_FOR_INTERNET: Duration = Duration::from_secs(30);
+
+/// How often a row held by a metered connection checks the connection again.
+const METERED_RECHECK: Duration = Duration::from_secs(30);
 
 struct Row {
     job: DownloadJob,
@@ -52,6 +57,12 @@ pub struct Manager {
     app_dir: RwLock<Option<PathBuf>>,
     /// `HKCU` key that records a moved models folder for the uninstaller (`None`: off).
     models_root_key: RwLock<Option<String>>,
+    /// Reads the connection cost (`None`: unknown, never metered).
+    cost_probe: RwLock<Option<CostProbe>>,
+    /// The person allowed downloads on the current metered connection. Cleared once the
+    /// connection is seen unmetered (a later metered connection asks again) and at restart.
+    metered_allowed: AtomicBool,
+    metered_recheck: RwLock<Duration>,
 }
 
 impl Manager {
@@ -83,7 +94,115 @@ impl Manager {
             listener: RwLock::new(None),
             app_dir: RwLock::new(app_dir),
             models_root_key: RwLock::new(Some(datafolder::REG_KEY.to_string())),
+            cost_probe: RwLock::new(None),
+            metered_allowed: AtomicBool::new(false),
+            metered_recheck: RwLock::new(METERED_RECHECK),
         })
+    }
+
+    /// Read the connection cost with `probe` (the app passes `msd_hw::net::connection_cost`;
+    /// tests a fake). Without one the connection counts as unknown, which never holds a download.
+    pub fn set_cost_probe(&self, probe: Option<CostProbe>) {
+        if let Ok(mut slot) = self.cost_probe.write() {
+            *slot = probe;
+        }
+    }
+
+    /// How often a row held by a metered connection checks again (30 s; tests use less).
+    pub fn set_metered_recheck(&self, every: Duration) {
+        if let Ok(mut slot) = self.metered_recheck.write() {
+            *slot = every;
+        }
+    }
+
+    /// What the connection costs now.
+    pub fn connection_cost(&self) -> NetCost {
+        let probe = self.cost_probe.read().ok().and_then(|p| p.clone());
+        probe.map(|p| p()).unwrap_or(NetCost::Unknown)
+    }
+
+    /// Downloads may use the current metered connection (the person said "Download now").
+    pub fn metered_allowed(&self) -> bool {
+        self.metered_allowed.load(Ordering::SeqCst)
+    }
+
+    /// "Download now" on a metered connection: allow it until the connection is unmetered again
+    /// (or the app restarts), and start every row that waits for that.
+    pub fn allow_metered(self: &Arc<Self>) -> Vec<ComponentState> {
+        self.metered_allowed.store(true, Ordering::SeqCst);
+        self.start_metered_rows();
+        self.list()
+    }
+
+    /// Start the rows that wait for a metered connection (after "Download now", or when
+    /// Settings turned "ask on metered connections" off).
+    pub fn start_metered_rows(self: &Arc<Self>) {
+        let waiting: Vec<String> = {
+            let inner = self.lock();
+            inner
+                .rows
+                .iter()
+                .filter(|(_, row)| row.waits_for_metered())
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for id in waiting {
+            let _ = self.start(&id);
+        }
+    }
+
+    /// True when the connection is metered, the person has not allowed it and Settings asks.
+    fn hold_for_metered(&self, cfg: &NetConfig) -> bool {
+        if cfg.offline {
+            // Offline mode answers first (the download reports it).
+            return false;
+        }
+        match self.connection_cost() {
+            NetCost::Metered => cfg.ask_on_metered && !self.metered_allowed(),
+            NetCost::Unmetered => {
+                self.metered_allowed.store(false, Ordering::SeqCst);
+                false
+            }
+            NetCost::Unknown => false,
+        }
+    }
+
+    /// The row waits for an unmetered connection or the person's "Download now"; it checks again
+    /// every [`METERED_RECHECK`].
+    fn hold_metered(self: &Arc<Self>, id: &str) {
+        {
+            let mut inner = self.lock();
+            inner.active = None;
+            if let Some(row) = inner.rows.get_mut(id) {
+                row.job.state = DownloadState::WaitingForInternet;
+                row.job.error = Some(download::METERED_WAIT.to_string());
+                row.speed_bps = None;
+                row.eta_secs = None;
+            }
+        }
+        self.emit(id);
+        self.recheck_metered_later(id);
+    }
+
+    fn metered_recheck_every(&self) -> Duration {
+        self.metered_recheck
+            .read()
+            .map(|d| *d)
+            .unwrap_or(METERED_RECHECK)
+    }
+
+    /// Start the row again after [`METERED_RECHECK`] if it still waits for the connection.
+    fn recheck_metered_later(self: &Arc<Self>, id: &str) {
+        let every = self.metered_recheck_every();
+        let me = Arc::clone(self);
+        let id = id.to_string();
+        std::thread::spawn(move || {
+            std::thread::sleep(every);
+            let waiting = me.lock().rows.get(&id).is_some_and(Row::waits_for_metered);
+            if waiting {
+                let _ = me.start(&id);
+            }
+        });
     }
 
     /// The folder searched for the installer's runtime copy (the app's folder by default).
@@ -175,11 +294,14 @@ impl Manager {
         Ok(self.state_of(c, row))
     }
 
+    /// Ready on disk and not blocked by the signed manifest ([`crate::remote`]).
     pub fn is_ready(&self, id: &str) -> bool {
-        self.lock()
-            .rows
-            .get(id)
-            .is_some_and(|r| r.job.state == DownloadState::Ready)
+        !remote::is_blocked(id)
+            && self
+                .lock()
+                .rows
+                .get(id)
+                .is_some_and(|r| r.job.state == DownloadState::Ready)
     }
 
     /// Path of a ready model file, or the executable of a ready runtime.
@@ -195,9 +317,13 @@ impl Manager {
         }
     }
 
-    /// Queue a download (or resume a paused one). Ready rows stay ready.
+    /// Queue a download (or resume a paused one). Ready rows stay ready. A component the signed
+    /// manifest blocks is never queued.
     pub fn start(self: &Arc<Self>, id: &str) -> Result<ComponentState, String> {
         self.component(id)?;
+        if remote::is_blocked(id) {
+            return self.get(id);
+        }
         {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -571,6 +697,20 @@ impl Manager {
                 .or_else(|| layout.install_dir(c))
                 .unwrap_or_else(|| layout.root.clone()),
         };
+        if remote::is_blocked(&c.id) {
+            // Not downloaded and not used, whatever is on disk (plan 7.5).
+            let mut state = self.state_of_row(c, row, folder);
+            state.status = state_key(DownloadState::Failed).to_string();
+            state.error = Some(download::BLOCKED.to_string());
+            state.error_kind = Some(download::error_kind_of(download::BLOCKED).to_string());
+            state.speed_bps = None;
+            state.eta_secs = None;
+            return state;
+        }
+        self.state_of_row(c, row, folder)
+    }
+
+    fn state_of_row(&self, c: &Component, row: &Row, folder: PathBuf) -> ComponentState {
         ComponentState {
             id: c.id.clone(),
             status: state_key(row.job.state).to_string(),
@@ -661,8 +801,17 @@ impl Manager {
                 }
             };
             let Some(id) = next else { return };
-            self.emit(&id);
+            if remote::is_blocked(&id) {
+                // Blocked while it waited in the queue: it is not downloaded.
+                self.finish(&id, Err(DownloadError::Paused));
+                continue;
+            }
             let cfg = self.net();
+            if self.hold_for_metered(&cfg) {
+                self.hold_metered(&id);
+                continue;
+            }
+            self.emit(&id);
             let reuse = client.as_ref().is_some_and(|(_, used)| {
                 used.proxy == cfg.proxy && used.allow_loopback_http == cfg.allow_loopback_http
             });
@@ -703,8 +852,20 @@ impl Manager {
         let target = target_for(c, &layout);
         // Windows does not sleep mid-download on AC power; on battery it may (plan 4.3).
         let mut awake = power::AwakeGuard::begin();
+        // A connection that becomes metered mid-download (a phone hotspot) pauses it: the part
+        // is kept and the row waits like one that never started.
+        let every = self.metered_recheck_every();
+        let mut cost_checked = Instant::now();
+        let mut went_metered = false;
         let mut on_progress = |p: &download::Progress| {
             awake.refresh();
+            if !went_metered && cost_checked.elapsed() >= every {
+                cost_checked = Instant::now();
+                if self.hold_for_metered(cfg) {
+                    went_metered = true;
+                    control.pause();
+                }
+            }
             {
                 let mut inner = self.lock();
                 if let Some(row) = inner.rows.get_mut(id) {
@@ -719,7 +880,11 @@ impl Manager {
             }
             self.emit(id);
         };
-        download::fetch(http, cfg, &target, &control, &mut on_progress)?;
+        let fetched = download::fetch(http, cfg, &target, &control, &mut on_progress);
+        match fetched {
+            Err(DownloadError::Paused) if went_metered => return Err(DownloadError::Metered),
+            other => other?,
+        }
         if c.kind == Kind::Zip {
             {
                 let mut inner = self.lock();
@@ -737,6 +902,7 @@ impl Manager {
 
     fn finish(self: &Arc<Self>, id: &str, result: Result<(), DownloadError>) {
         let mut retry_later = false;
+        let mut metered = false;
         {
             let mut inner = self.lock();
             inner.active = None;
@@ -755,6 +921,11 @@ impl Manager {
                         row.job.state = DownloadState::WaitingForInternet;
                         row.job.error = Some(DownloadError::Offline.user_message());
                     }
+                    Err(DownloadError::Metered) => {
+                        row.job.state = DownloadState::WaitingForInternet;
+                        row.job.error = Some(DownloadError::Metered.user_message());
+                        metered = true;
+                    }
                     Err(ref e) if e.is_network() => {
                         row.job.state = DownloadState::WaitingForInternet;
                         row.job.error = Some(e.user_message());
@@ -765,6 +936,9 @@ impl Manager {
             }
         }
         self.emit(id);
+        if metered {
+            self.recheck_metered_later(id);
+        }
         if retry_later {
             let me = Arc::clone(self);
             let id = id.to_string();
@@ -784,6 +958,11 @@ impl Manager {
 }
 
 impl Row {
+    fn waits_for_metered(&self) -> bool {
+        self.job.state == DownloadState::WaitingForInternet
+            && self.job.error.as_deref() == Some(download::METERED_WAIT)
+    }
+
     fn from_disk(c: &Component, layout: &Layout, app_dir: Option<&Path>) -> Self {
         let mut job = DownloadJob::queued(c.id.clone(), c.size);
         let installed = c.kind == Kind::Zip && server_files::installed_usable(c, layout, app_dir);
@@ -820,7 +999,8 @@ pub fn quick_ready(c: &Component, layout: &Layout) -> bool {
 fn target_for(c: &Component, layout: &Layout) -> download::Target {
     download::Target {
         id: c.id.clone(),
-        urls: c.urls.clone(),
+        // The signed manifest may add mirrors for the same pinned file (plan 7.5).
+        urls: remote::urls_for(&c.id, &c.urls),
         size: c.size,
         sha256: c.sha256.clone(),
         dest: layout.file_path(c),
@@ -1011,6 +1191,70 @@ mod tests {
         assert!(c.requires_vc_runtime.iter().all(|d| dir.join(d).is_file()));
         assert_eq!(copy_vc_runtime(&layout, &c, Some(&app)), 0, "already there");
         assert_eq!(copy_vc_runtime(&layout, &c, None), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_blocked_component_is_neither_used_nor_downloaded_and_mirrors_are_tried_after() {
+        let _guard = crate::remote::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let text = r#"
+schema = 1
+[[component]]
+id = "blocktest"
+role = "embed"
+name = "Search model"
+version = "1"
+file = "blocktest.gguf"
+kind = "model"
+size = 4
+sha256 = "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589"
+license = "MIT"
+urls = ["https://example.invalid/blocktest.gguf"]
+"#;
+        let manifest = Manifest::parse(text).unwrap();
+        let root = crate::scratch_dir().join(format!("blocked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let layout = Layout::new(root.join("components"));
+        let c = manifest.get("blocktest").unwrap().clone();
+        fs::create_dir_all(layout.models_dir()).unwrap();
+        fs::write(layout.file_path(&c), b"abcd").unwrap();
+        write_sidecar(&layout, &c);
+        let manager = Manager::new(manifest, root.join("components"), NetConfig::default());
+        assert!(manager.is_ready("blocktest"));
+
+        let mut mirrors = BTreeMap::new();
+        mirrors.insert(
+            "blocktest".to_string(),
+            vec!["https://mirror.example/blocktest.gguf".to_string()],
+        );
+        crate::remote::set_policy(crate::remote::Policy {
+            blocked: vec!["blocktest".into()],
+            mirrors,
+        });
+        let state = manager.get("blocktest").unwrap();
+        assert_eq!(state.status, "failed");
+        assert_eq!(state.error_kind.as_deref(), Some("blocked"));
+        assert!(!manager.is_ready("blocktest"));
+        assert!(manager.ready_path("blocktest").is_none());
+        assert_eq!(manager.start("blocktest").unwrap().status, "failed");
+        assert!(
+            manager.lock().queue.is_empty(),
+            "a blocked row is never queued"
+        );
+        assert_eq!(
+            target_for(&c, &layout).urls,
+            vec![
+                "https://example.invalid/blocktest.gguf".to_string(),
+                "https://mirror.example/blocktest.gguf".to_string()
+            ]
+        );
+
+        crate::remote::set_policy(crate::remote::Policy::default());
+        assert!(manager.is_ready("blocktest"));
+        assert_eq!(manager.get("blocktest").unwrap().status, "ready");
+        assert_eq!(target_for(&c, &layout).urls.len(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 

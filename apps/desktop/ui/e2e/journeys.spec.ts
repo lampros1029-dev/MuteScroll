@@ -288,7 +288,7 @@ test("keyboard shortcuts and Repair confirmations", async ({ page }) => {
   await expect(page.getByRole("alertdialog", { name: "Reset settings?" })).toBeVisible();
   await page.getByRole("button", { name: "Cancel" }).click();
   await page.getByRole("button", { name: "Run: Verify files" }).click();
-  await expect(page.getByText("Verify files: finished on this PC.")).toBeVisible();
+  await expect(page.getByText("Verify files: finished on this PC.").first()).toBeVisible();
 });
 
 for (const viewport of [

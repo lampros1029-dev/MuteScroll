@@ -1,0 +1,101 @@
+name: Desktop native E2E
+
+# MuteScroll Desktop only (R3-M7). The real app (debug build with the embedded UI) driven over
+# WebView2's debugging port by apps/desktop/tests/e2e-native/run.mjs, in a fake profile, with
+# msd-fake-llama-server laid out as the installer's runtime copy (fake-runtime/launcher.exe padded
+# to the pinned llama-server.exe size) and sized model files, so no model is downloaded.
+# The same harness runs on a dev PC against the real models (MSD_E2E_REAL=1, see the README).
+on:
+  push:
+    branches: ["desktop/**"]
+    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml", ".gitattributes"]
+  pull_request:
+    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml", ".gitattributes"]
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-native:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: apps/desktop
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}\apps\desktop\target
+    steps:
+      - uses: actions/checkout@v5
+      # The runner context is not available in job-level env (GitHub rejects the file), so the
+      # output folder is set here.
+      - name: Set the output folder
+        run: |
+          "MSD_E2E_OUT=$env:RUNNER_TEMP\e2e-out" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop -> target
+          key: e2e
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/ui/package-lock.json
+      - name: UI dependencies (Playwright drives the app over CDP; no browser download)
+        run: |
+          npm ci --prefix ui
+          npm run build --prefix ui
+      - name: Build the app (debug, embedded UI), the bridge and the fake llama-server
+        run: |
+          npx --yes @tauri-apps/cli@2.13.1 build --debug --no-bundle
+          if ($LASTEXITCODE -ne 0) { throw "app build failed" }
+          cargo build --locked -p msd-bridge -p msd-runtime --bin mutescroll-desktop-mcp --bin msd-fake-llama-server
+          if ($LASTEXITCODE -ne 0) { throw "bridge or fake server build failed" }
+      - name: Build the fake runtime launcher (MSVC, no C runtime)
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $out = Join-Path $env:RUNNER_TEMP "launcher"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $src = (Resolve-Path tests\e2e-native\fake-runtime\launcher.c).Path
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cd /d `"$out`" && cl /nologo /O1 /GS- `"$src`" /Fe:launcher.exe /link /NODEFAULTLIB /ENTRY:start /SUBSYSTEM:CONSOLE kernel32.lib"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$out\launcher.exe")) { throw "launcher build failed" }
+          Write-Host ("launcher.exe {0} bytes" -f (Get-Item "$out\launcher.exe").Length)
+          "MSD_LAUNCHER=$out\launcher.exe" >> $env:GITHUB_ENV
+      - name: Native E2E with the fake runtime
+        run: >
+          node tests/e2e-native/run.mjs
+          --app "$env:CARGO_TARGET_DIR\debug\MuteScrollDesktop.exe"
+          --bridge "$env:CARGO_TARGET_DIR\debug\mutescroll-desktop-mcp.exe"
+          --runtime fake
+          --fake-server "$env:CARGO_TARGET_DIR\debug\msd-fake-llama-server.exe"
+          --launcher "$env:MSD_LAUNCHER"
+          --work "$env:RUNNER_TEMP\e2e-work"
+          --cdp-port 9333
+      - name: Native E2E without models (search-only)
+        run: >
+          node tests/e2e-native/run.mjs
+          --app "$env:CARGO_TARGET_DIR\debug\MuteScrollDesktop.exe"
+          --bridge "$env:CARGO_TARGET_DIR\debug\mutescroll-desktop-mcp.exe"
+          --runtime none
+          --work "$env:RUNNER_TEMP\e2e-work-none"
+          --cdp-port 9334
+      - name: Upload screenshots, logs and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-native
+          path: ${{ runner.temp }}\e2e-out
+          if-no-files-found: ignore
+          retention-days: 14

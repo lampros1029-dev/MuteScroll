@@ -112,6 +112,9 @@ impl Engine {
             }
         }
         self.shared.refresh_chunk_total();
+        if !deleted.is_empty() {
+            self.invalidate_query_cache();
+        }
         Ok(deleted)
     }
 
@@ -265,6 +268,7 @@ impl Engine {
         self.shared.forget_chunks(&chunks);
         self.shared.refresh_chunk_total();
         self.remove_source(id);
+        self.invalidate_query_cache();
         Ok(true)
     }
 

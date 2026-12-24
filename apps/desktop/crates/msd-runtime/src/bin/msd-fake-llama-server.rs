@@ -9,7 +9,11 @@
 //! disconnect, `slow` streams slowly, `prefill` spends 10 s "reading the prompt" before the
 //! first token with the slot busy (like recent llama-server builds, the response head comes with
 //! the first token; `headfirst` sends the head at once), and frees the slot when the client
-//! disconnects meanwhile.
+//! disconnects meanwhile. `lateready` answers `/health` with 503 ("loading the model") for 4 s.
+//!
+//! `--version` prints a version line and exits 0. A file `fake-version` next to the executable
+//! changes that: `exit:<code>` exits with that code (for example `-1073741515`, 0xC0000135, a
+//! missing DLL), `hang` never exits.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -51,6 +55,23 @@ fn parse() -> Opts {
 
 fn main() {
     let opts = parse();
+    if std::env::args().any(|a| a == "--version") {
+        let behaviour = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("fake-version")))
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .unwrap_or_default();
+        let behaviour = behaviour.trim();
+        if let Some(code) = behaviour.strip_prefix("exit:") {
+            std::process::exit(code.trim().parse().unwrap_or(1));
+        }
+        if behaviour == "hang" {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        eprintln!("version: 13465 (fake)");
+        eprintln!("built with fake for x86_64");
+        return;
+    }
     if std::env::args().any(|a| a == "--list-devices") {
         println!("Available devices:\n  Vulkan0: Fake GPU 6000 (6144 MiB, 5000 MiB free)");
         return;
@@ -137,7 +158,12 @@ fn handle(
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
     let mut out = stream;
-    let ready = started.elapsed() > Duration::from_millis(300) && !opts.model.contains("hang");
+    let load = if opts.model.contains("lateready") {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_millis(300)
+    };
+    let ready = started.elapsed() > load && !opts.model.contains("hang");
     if path == "/health" {
         return if ready {
             reply(&mut out, 200, r#"{"status":"ok"}"#)

@@ -15,6 +15,7 @@ import { SafeModeBanner, useSettingsView } from "../SafeModeBanner";
 import { useComponents } from "../shell/components-store";
 import type { PanelSummary } from "../shell/components-model";
 import { fill, useShellStrings, type ShellStrings } from "../shell/strings";
+import { MeteredPrompt } from "./Components";
 
 const MORE_TRANSCRIPTS_URL = "https://mutescroll.xyz/try";
 const RECENT_LIMIT = 5;
@@ -45,6 +46,9 @@ export function chatbotReadiness(summary: PanelSummary, hasRows: boolean, s: She
   }
   if (summary.chatStatus === "paused") {
     return { status: "warning", title: s.homeChatbotPaused };
+  }
+  if (summary.anyMetered) {
+    return { status: "warning", title: s.homeChatbotMetered };
   }
   if (summary.chatStatus === "verifying") {
     return { status: "info", title: s.homeChatbotVerifying };
@@ -96,6 +100,8 @@ export function Home({ onAdd, onSearch, onAsk, onConnect, onComponents, onOpen, 
 
       <SafeModeBanner view={settings} onRepair={onRepair} />
 
+      {/* On a metered connection Home asks the same question as Components (UX3-02). */}
+      {summary.anyMetered ? <MeteredPrompt rows={rows} /> : null}
       {readiness ? (
         <Banner
           status={readiness.status}

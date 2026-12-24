@@ -12,42 +12,49 @@ pub struct DenseHit {
     pub score: f32,
 }
 
-/// One encoded vector, ready for storage.
+/// One encoded vector (schema v3). Only `vfull` and `sfull` are stored; the 256-d prefilter
+/// prefix is derived from them, so a vector read back from the database is identical to the
+/// one encoded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncodedVector {
     pub dim: usize,
+    /// Matryoshka prefix (first 256 dims, renormalized), int8, derived from `vfull`.
     pub v256: Vec<i8>,
     pub s256: f32,
-    /// IEEE half-precision bits of the L2-normalized full vector.
-    pub vfull: Vec<u16>,
+    /// The L2-normalized full vector, int8 with one scale (`value ≈ vfull[i] × sfull`).
+    pub vfull: Vec<i8>,
+    pub sfull: f32,
 }
 
 impl EncodedVector {
-    pub fn v256_bytes(&self) -> Vec<u8> {
-        self.v256.iter().map(|v| *v as u8).collect()
+    /// Bytes stored in `chunk_vec.v`.
+    pub fn stored_bytes(&self) -> Vec<u8> {
+        self.vfull.iter().map(|v| *v as u8).collect()
     }
 
-    pub fn vfull_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.vfull.len() * 2);
-        for bits in &self.vfull {
-            out.extend_from_slice(&bits.to_le_bytes());
-        }
-        out
-    }
-
-    pub fn from_bytes(dim: usize, v256: &[u8], s256: f32, vfull: &[u8]) -> Option<Self> {
-        if vfull.len() != dim * 2 || v256.len() != dim.min(PREFILTER_DIMS) {
+    /// Rebuild from `chunk_vec.v` and `chunk_vec.scale`.
+    pub fn from_stored(dim: usize, v: &[u8], scale: f32) -> Option<Self> {
+        if v.len() != dim || dim == 0 || !scale.is_finite() {
             return None;
         }
-        Some(Self {
-            dim,
-            v256: v256.iter().map(|v| *v as i8).collect(),
+        Some(Self::from_full(v.iter().map(|b| *b as i8).collect(), scale))
+    }
+
+    fn from_full(vfull: Vec<i8>, sfull: f32) -> Self {
+        let mut prefix: Vec<f32> = vfull
+            .iter()
+            .take(PREFILTER_DIMS)
+            .map(|q| f32::from(*q) * sfull)
+            .collect();
+        l2_normalize(&mut prefix);
+        let (v256, s256) = quantize_i8(&prefix);
+        Self {
+            dim: vfull.len(),
+            v256,
             s256,
-            vfull: vfull
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                .collect(),
-        })
+            vfull,
+            sfull,
+        }
     }
 }
 
@@ -75,22 +82,16 @@ pub fn quantize_i8(values: &[f32]) -> (Vec<i8>, f32) {
     (quantized, scale)
 }
 
-/// Normalize, cut the Matryoshka prefix, quantize; full vector to f16.
+/// Normalize and quantize the full vector to int8 (one scale); the prefilter prefix is derived
+/// from that (see [`EncodedVector::from_stored`]).
 pub fn encode(values: &[f32]) -> EncodedVector {
     let mut full: Vec<f32> = values
         .iter()
         .map(|v| if v.is_finite() { *v } else { 0.0 })
         .collect();
     l2_normalize(&mut full);
-    let mut prefix: Vec<f32> = full.iter().copied().take(PREFILTER_DIMS).collect();
-    l2_normalize(&mut prefix);
-    let (v256, s256) = quantize_i8(&prefix);
-    EncodedVector {
-        dim: full.len(),
-        v256,
-        s256,
-        vfull: full.iter().map(|v| f32_to_f16(*v)).collect(),
-    }
+    let (vfull, sfull) = quantize_i8(&full);
+    EncodedVector::from_full(vfull, sfull)
 }
 
 /// f32 → IEEE 754 binary16 bits (round to nearest even; overflow saturates to infinity).
@@ -175,7 +176,25 @@ pub struct VectorIndex {
     pos: HashMap<i64, usize>,
     pre: Vec<i8>,
     pre_scale: Vec<f32>,
-    full: Vec<u16>,
+    full: Vec<i8>,
+    /// Per row: scale ÷ norm of the dequantized vector, so a dot product is a true cosine.
+    full_scale: Vec<f32>,
+}
+
+fn row_factor(v: &[i8], scale: f32) -> f32 {
+    let norm = v
+        .iter()
+        .map(|q| {
+            let x = f32::from(*q) * scale;
+            x * x
+        })
+        .sum::<f32>()
+        .sqrt();
+    if norm > 0.0 && norm.is_finite() {
+        scale / norm
+    } else {
+        0.0
+    }
 }
 
 impl VectorIndex {
@@ -210,13 +229,18 @@ impl VectorIndex {
 
     /// Insert or replace. Vectors of another dimension are refused.
     pub fn upsert(&mut self, chunk_id: i64, vector: &EncodedVector) -> bool {
-        if vector.dim != self.dim || vector.v256.len() != self.pre_dim {
+        if vector.dim != self.dim
+            || vector.v256.len() != self.pre_dim
+            || vector.vfull.len() != self.dim
+        {
             return false;
         }
+        let factor = row_factor(&vector.vfull, vector.sfull);
         if let Some(&at) = self.pos.get(&chunk_id) {
             self.pre[at * self.pre_dim..(at + 1) * self.pre_dim].copy_from_slice(&vector.v256);
             self.pre_scale[at] = vector.s256;
             self.full[at * self.dim..(at + 1) * self.dim].copy_from_slice(&vector.vfull);
+            self.full_scale[at] = factor;
             return true;
         }
         self.pos.insert(chunk_id, self.ids.len());
@@ -224,7 +248,20 @@ impl VectorIndex {
         self.pre.extend_from_slice(&vector.v256);
         self.pre_scale.push(vector.s256);
         self.full.extend_from_slice(&vector.vfull);
+        self.full_scale.push(factor);
         true
+    }
+
+    /// The 256-d prefix of a stored vector, as f32 with unit length (MMR similarity).
+    pub fn prefix_vector(&self, chunk_id: i64) -> Option<Vec<f32>> {
+        let at = *self.pos.get(&chunk_id)?;
+        let row = &self.pre[at * self.pre_dim..(at + 1) * self.pre_dim];
+        let mut out: Vec<f32> = row
+            .iter()
+            .map(|q| f32::from(*q) * self.pre_scale[at])
+            .collect();
+        l2_normalize(&mut out);
+        Some(out)
     }
 
     /// Remove by swapping the last row into the hole.
@@ -241,11 +278,13 @@ impl VectorIndex {
             self.pre.copy_within(last * pd..(last + 1) * pd, at * pd);
             self.pre_scale[at] = self.pre_scale[last];
             self.full.copy_within(last * d..(last + 1) * d, at * d);
+            self.full_scale[at] = self.full_scale[last];
         }
         self.ids.pop();
         self.pre.truncate(last * self.pre_dim);
         self.pre_scale.pop();
         self.full.truncate(last * self.dim);
+        self.full_scale.pop();
         true
     }
 
@@ -257,10 +296,12 @@ impl VectorIndex {
 
     fn full_dot(&self, at: usize, query: &[f32]) -> f32 {
         let row = &self.full[at * self.dim..(at + 1) * self.dim];
-        row.iter()
+        let dot: f32 = row
+            .iter()
             .zip(query.iter())
-            .map(|(bits, q)| f16_to_f32(*bits) * q)
-            .sum()
+            .map(|(v, q)| f32::from(*v) * q)
+            .sum();
+        dot * self.full_scale[at]
     }
 
     /// Top `limit` chunks by cosine. `allowed` restricts candidates (filters). The query is
@@ -377,12 +418,24 @@ mod tests {
         let mut index = VectorIndex::new("m", 768);
         index.upsert(7, &encode(&b));
         let got = index.cosine(7, &an).unwrap();
-        assert!((got - exact).abs() < 2e-3, "{got} vs {exact}");
+        assert!((got - exact).abs() < 1e-2, "{got} vs {exact}");
         let enc = encode(&a);
         assert_eq!(enc.v256.len(), 256);
-        let round = EncodedVector::from_bytes(768, &enc.v256_bytes(), enc.s256, &enc.vfull_bytes())
-            .unwrap();
+        assert_eq!(
+            enc.stored_bytes().len(),
+            768,
+            "one byte per dimension is stored"
+        );
+        let round = EncodedVector::from_stored(768, &enc.stored_bytes(), enc.sfull).unwrap();
         assert_eq!(round, enc);
+        assert!(EncodedVector::from_stored(768, &enc.stored_bytes()[..10], enc.sfull).is_none());
+        // A vector is (almost exactly) its own nearest neighbour after the round trip.
+        let mut self_index = VectorIndex::new("m", 768);
+        self_index.upsert(1, &round);
+        assert!(self_index.cosine(1, &an).unwrap() > 0.999);
+        let prefix = self_index.prefix_vector(1).unwrap();
+        assert_eq!(prefix.len(), 256);
+        assert!((prefix.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-3);
     }
 
     #[test]

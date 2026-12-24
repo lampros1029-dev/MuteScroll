@@ -206,7 +206,7 @@ fn emulated() -> bool {
 pub fn gpus() -> Vec<GpuInfo> {
     use windows::core::Interface;
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+        CreateDXGIFactory1, IDXGIAdapter3, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
         DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
     };
     let mut out = Vec::new();
@@ -250,6 +250,11 @@ pub fn gpus() -> Vec<GpuInfo> {
             }
             Err(_) => (None, None),
         };
+        // The user-mode driver version (the standard DXGI way to read it, no admin needed).
+        // SAFETY: valid adapter interface and a static interface id.
+        let driver_version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+            .ok()
+            .map(format_driver_version);
         out.push(GpuInfo {
             name,
             vendor_id: desc.VendorId,
@@ -259,6 +264,7 @@ pub fn gpus() -> Vec<GpuInfo> {
             usage_mb,
             discrete: is_discrete(desc.VendorId, dedicated_vram_mb, software),
             software,
+            driver_version,
         });
     }
     out
@@ -267,6 +273,19 @@ pub fn gpus() -> Vec<GpuInfo> {
 #[cfg(not(windows))]
 pub fn gpus() -> Vec<GpuInfo> {
     Vec::new()
+}
+
+/// DXGI's `UMDVersion` as `a.b.c.d` (four 16-bit parts, high to low), the form Device Manager
+/// shows, for example `32.0.15.6094`.
+pub fn format_driver_version(umd: i64) -> String {
+    let v = umd as u64;
+    format!(
+        "{}.{}.{}.{}",
+        (v >> 48) & 0xffff,
+        (v >> 32) & 0xffff,
+        (v >> 16) & 0xffff,
+        v & 0xffff
+    )
 }
 
 /// Integrated GPUs report a small dedicated carve-out (usually ≤ 512 MB); Intel iGPUs always
@@ -327,6 +346,23 @@ mod tests {
             assert!(free_disk_bytes(std::path::Path::new(".")).unwrap() > 0);
         }
         println!("{}", serde_json::to_string_pretty(&hw).unwrap());
+    }
+
+    #[test]
+    fn driver_versions_read_like_device_manager() {
+        let umd: i64 = (32 << 48) | (15 << 16) | 6094;
+        assert_eq!(format_driver_version(umd), "32.0.15.6094");
+        if cfg!(windows) {
+            // A real adapter reports its driver (the Basic Render Driver has one too).
+            let gpus = gpus();
+            assert!(
+                gpus.iter().any(|g| g
+                    .driver_version
+                    .as_deref()
+                    .is_some_and(|d| d.split('.').count() == 4)),
+                "{gpus:?}"
+            );
+        }
     }
 
     #[test]

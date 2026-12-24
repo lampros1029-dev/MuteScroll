@@ -17,12 +17,14 @@ import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import type { DropdownMenuOption } from "@astryxdesign/core/DropdownMenu";
-import { useCopy } from "../../copy";
-import { inTauri, invokeCommand } from "../../ipc/client";
+import { fill as fillCopy, useCopy, type Copy } from "../../copy";
+import { inTauri, invokeCommand, invokeOptional } from "../../ipc/client";
 import { notifySettingsChanged, useSettingsView } from "../SafeModeBanner";
 import { downloadLimitOptions, downloadLimitPatch } from "./Settings";
 import {
   canRemove,
+  meteredBytes,
+  meteredRows,
   nothingMoving,
   rowActions,
   rowDetails,
@@ -52,9 +54,11 @@ const ACTION_COMMAND: Record<RowAction, ComponentCommand> = {
   // Handled on the screen: "Choose drive" moves the files, "online" turns offline mode off.
   move: "components_start",
   online: "components_start",
+  // Handled on the screen: "Download now" on a metered connection (group RT).
+  metered: "components_start",
 };
 
-function actionLabel(action: RowAction, s: ShellStrings): string {
+function actionLabel(action: RowAction, s: ShellStrings, copy: Copy): string {
   switch (action) {
     case "start":
       return s.acDownload;
@@ -70,6 +74,8 @@ function actionLabel(action: RowAction, s: ShellStrings): string {
       return s.acChooseDrive;
     case "online":
       return s.compTurnOnline;
+    case "metered":
+      return copy.meteredNow;
   }
 }
 
@@ -191,8 +197,19 @@ export function Components() {
       void move();
     } else if (action === "online") {
       void goOnline();
+    } else if (action === "metered") {
+      void allowMetered();
     } else {
       void run(ACTION_COMMAND[action], row.id);
+    }
+  }
+
+  /** "Download now" on a metered connection: every row that waited for it starts (group RT). */
+  async function allowMetered() {
+    try {
+      await invokeOptional("components_allow_metered");
+    } catch {
+      // The rows keep waiting; the banner stays.
     }
   }
 
@@ -320,6 +337,8 @@ export function Components() {
           title={s.compOfflineMode}
           endContent={<Button label={s.compTurnOnline} variant="secondary" onClick={() => void goOnline()} />}
         />
+      ) : meteredRows(rows).length > 0 ? (
+        <MeteredPrompt rows={rows} />
       ) : summary.anyWaiting ? (
         <Banner status="warning" title={s.compOffline} />
       ) : null}
@@ -375,7 +394,7 @@ export function Components() {
                       {rowActions(row).map((action) => (
                         <Button
                           key={action}
-                          label={actionLabel(action, s)}
+                          label={actionLabel(action, s, copy)}
                           variant={action === "start" || action === "resume" || action === "retry" ? "primary" : "secondary"}
                           onClick={() => act(action, row)}
                         />
@@ -424,5 +443,46 @@ export function Components() {
         }}
       />
     </VStack>
+  );
+}
+
+/**
+ * "This connection is metered. Download 1.6 GB now?" (ULTRAPLAN 6.9): shown while a download
+ * waits because Windows says the connection is metered and Settings asks first. "Wait for
+ * Wi-Fi" just hides it; the rows start by themselves on an unmetered connection.
+ */
+/**
+ * "Download 1.5 GB now, or wait for Wi-Fi?" on a metered connection (group RT holds every
+ * download). The answer is kept in the components store for the session, so the question does
+ * not come back on every screen (UX3-10).
+ */
+export function MeteredPrompt({ rows }: { rows: ComponentRow[] }) {
+  const copy = useCopy();
+  const language = useUiLanguage();
+  const { meteredDeferred, deferMetered, allowMetered } = useComponents();
+  if (meteredRows(rows).length === 0) {
+    return null;
+  }
+  if (meteredDeferred) {
+    return (
+      <Banner
+        status="info"
+        title={copy.meteredWaiting}
+        endContent={<Button label={copy.meteredNow} variant="secondary" onClick={() => void allowMetered()} />}
+      />
+    );
+  }
+  return (
+    <Banner
+      status="warning"
+      title={copy.meteredTitle}
+      description={fillCopy(copy.meteredBody, { size: formatBytes(meteredBytes(rows), language) })}
+      endContent={
+        <HStack gap={2}>
+          <Button label={copy.meteredNow} variant="primary" onClick={() => void allowMetered()} />
+          <Button label={copy.meteredWait} variant="secondary" onClick={deferMetered} />
+        </HStack>
+      }
+    />
   );
 }

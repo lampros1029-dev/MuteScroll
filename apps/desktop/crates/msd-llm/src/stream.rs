@@ -85,9 +85,15 @@ pub enum StreamEvent<'a> {
 }
 
 enum Msg {
+    /// The request reached the model (after a model load or an earlier generation).
+    Started,
     Piece(String),
     Done(Result<GenOutcome, String>),
 }
+
+/// Longest wait for the request to reach the model (a model load: the runtime's own health
+/// limit is 300 s). The first-token and total limits count from the request, not this wait.
+pub const LOAD_WAIT: Duration = Duration::from_secs(300);
 
 /// Stream one reply. `on_event` sees batched text and the slow notice.
 pub fn stream_cancellable(
@@ -112,7 +118,17 @@ pub fn stream_cancellable(
                 piece_tx.send(Msg::Piece(piece.to_string())).is_ok()
             };
             let halted = || worker_halt.load(Ordering::SeqCst);
-            let result = model.stream_until(&messages, &params, &halted, &mut on_delta);
+            let started_tx = tx.clone();
+            let mut on_started = || {
+                let _ = started_tx.send(Msg::Started);
+            };
+            let result = model.stream_until_started(
+                &messages,
+                &params,
+                &halted,
+                &mut on_started,
+                &mut on_delta,
+            );
             let _ = tx.send(Msg::Done(result));
         });
     if let Err(err) = spawned {
@@ -120,6 +136,9 @@ pub fn stream_cancellable(
     }
 
     let started = Instant::now();
+    // The limits count from the request: a question asked while the model loads, or while the
+    // start-up warm-up holds it, is not timed out by that wait (found by the native E2E run).
+    let mut request_at: Option<Instant> = None;
     let mut text = String::new();
     let mut pending = String::new();
     let mut last_flush = Instant::now();
@@ -135,11 +154,15 @@ pub fn stream_cancellable(
     };
 
     loop {
+        let (clock, allowance) = match request_at {
+            Some(at) => (at.elapsed(), Duration::ZERO),
+            None => (started.elapsed(), LOAD_WAIT),
+        };
         let reason = if cancel.is_cancelled() {
             Some(StopReason::User)
-        } else if first_token_after.is_none() && started.elapsed() >= limits.first_token {
+        } else if first_token_after.is_none() && clock >= limits.first_token + allowance {
             Some(StopReason::FirstTokenTimeout)
-        } else if started.elapsed() >= limits.total {
+        } else if clock >= limits.total + allowance {
             Some(StopReason::TotalTimeout)
         } else {
             None
@@ -156,7 +179,7 @@ pub fn stream_cancellable(
                         outcome = result.ok();
                         break;
                     }
-                    Ok(Msg::Piece(_)) => {}
+                    Ok(Msg::Started | Msg::Piece(_)) => {}
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
@@ -173,6 +196,9 @@ pub fn stream_cancellable(
             on_event(StreamEvent::Slow);
         }
         match rx.recv_timeout(poll) {
+            Ok(Msg::Started) => {
+                request_at.get_or_insert_with(Instant::now);
+            }
             Ok(Msg::Piece(piece)) => {
                 if first_token_after.is_none() {
                     first_token_after = Some(started.elapsed());
@@ -415,6 +441,88 @@ mod tests {
         .unwrap();
         assert_eq!(result.reason, StopReason::FirstTokenTimeout);
         assert!(slow);
+    }
+
+    /// Reaches the model only after `load` (a model load, or the start-up warm-up holding the
+    /// slot), then answers after `think`.
+    struct Loading {
+        load: Duration,
+        think: Duration,
+    }
+
+    impl ChatModel for Loading {
+        fn model_id(&self) -> String {
+            "loading".into()
+        }
+        fn context_tokens(&self) -> u32 {
+            4096
+        }
+        fn count_tokens(&self, text: &str) -> u32 {
+            text.len() as u32
+        }
+        fn stream(
+            &self,
+            _: &[ChatMessage],
+            _: &GenParams,
+            on_delta: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<GenOutcome, String> {
+            std::thread::sleep(self.think);
+            on_delta("Answer.");
+            Ok(GenOutcome {
+                text: "Answer.".into(),
+                ..GenOutcome::default()
+            })
+        }
+        fn stream_until_started(
+            &self,
+            messages: &[ChatMessage],
+            params: &GenParams,
+            cancelled: &dyn Fn() -> bool,
+            on_started: &mut dyn FnMut(),
+            on_delta: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<GenOutcome, String> {
+            std::thread::sleep(self.load);
+            on_started();
+            self.stream_until(messages, params, cancelled, on_delta)
+        }
+    }
+
+    #[test]
+    fn the_first_token_limit_counts_from_the_request_not_from_the_model_load() {
+        let limits = Limits {
+            first_token: Duration::from_millis(400),
+            stop_grace: Duration::from_millis(100),
+            ..Limits::cpu()
+        };
+        // A 900 ms load, then a quick answer: no timeout.
+        let loaded = stream_cancellable(
+            Arc::new(Loading {
+                load: Duration::from_millis(900),
+                think: Duration::from_millis(50),
+            }),
+            messages(),
+            GenParams::default(),
+            &CancelToken::new(),
+            &limits,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(loaded.reason, StopReason::Finished);
+        assert_eq!(loaded.text, "Answer.");
+        // A quick load, then no token within the limit: timed out from the request.
+        let stuck = stream_cancellable(
+            Arc::new(Loading {
+                load: Duration::from_millis(50),
+                think: Duration::from_millis(1500),
+            }),
+            messages(),
+            GenParams::default(),
+            &CancelToken::new(),
+            &limits,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(stuck.reason, StopReason::FirstTokenTimeout);
     }
 
     #[test]

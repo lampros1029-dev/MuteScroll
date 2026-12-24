@@ -196,6 +196,14 @@ pub struct SearchResponse {
     pub note: Option<String>,
     #[serde(default)]
     pub took_ms: u64,
+    /// True when the keyword search hit its deadline (250 ms, 1.5 s for the first query) and
+    /// the results come from the part it had scanned (plan 3.6). Wave 3 EN-engine-retrieval.
+    #[serde(default)]
+    pub keyword_partial: bool,
+    /// True while a new embedding model's vectors are built in the background; `search_mode`
+    /// then describes the vectors that answered this search.
+    #[serde(default)]
+    pub reembedding: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -472,6 +480,23 @@ pub struct ComponentProgress {
     pub error_kind: Option<String>,
 }
 
+/// `components_network` result (group RT, plan 7.6): what the internet connection costs, and
+/// whether downloads wait for the person's "Download now".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkState {
+    /// `metered`, `unmetered` or `unknown` (unknown never holds a download).
+    pub cost: String,
+    /// Settings: ask before downloading on a metered connection.
+    #[serde(default)]
+    pub ask_on_metered: bool,
+    /// The person allowed downloads on this metered connection.
+    #[serde(default)]
+    pub metered_allowed: bool,
+    /// A download that starts now waits (`error_kind: "metered"`).
+    #[serde(default)]
+    pub downloads_wait: bool,
+}
+
 /// One graphics adapter from DXGI (never WMI `AdapterRAM`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GpuInfo {
@@ -492,6 +517,9 @@ pub struct GpuInfo {
     pub discrete: bool,
     #[serde(default)]
     pub software: bool,
+    /// Display driver version from DXGI (`a.b.c.d`), when Windows reports it.
+    #[serde(default)]
+    pub driver_version: Option<String>,
 }
 
 /// `system_probe` result. `memory_gb` and `search_ready` are the original fields.
@@ -589,6 +617,23 @@ pub struct ImportItem {
     pub chunks: u64,
     #[serde(default)]
     pub injection_flag: bool,
+    /// Stable key for `reason` (wave 3), so the UI can write it in English or Greek. The list is
+    /// `msd_engine::kinds::IMPORT_REASON_KINDS`.
+    #[serde(default)]
+    pub reason_kind: Option<String>,
+    /// An existing transcript that looks like this one (MinHash): ask "Looks like the same
+    /// transcript as «title». Merge them?" (`import_merge_duplicate` / `import_keep_both`).
+    #[serde(default)]
+    pub near_duplicate: Option<NearDuplicate>,
+}
+
+/// A transcript already in the library that resembles an imported file (ULTRAPLAN 3.11).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NearDuplicate {
+    pub transcript_id: String,
+    pub title: String,
+    /// Jaccard estimate of the word 5-shingles, 0–1 (0.85 or more).
+    pub similarity: f64,
 }
 
 /// A small-to-big window of whole segments around one or more hits (about ±45 s).
@@ -714,6 +759,19 @@ pub struct EngineStats {
     /// `file` or `memory`.
     #[serde(default)]
     pub storage: String,
+    /// Why background embedding is paused: `answer`, `safe_mode`, `battery`, `user` (empty when
+    /// it runs). Added by wave 3 EN-engine-retrieval.
+    #[serde(default)]
+    pub pause_reasons: Vec<String>,
+    /// True while vectors for a new embedding model are built in the shadow table; search keeps
+    /// using the previous vectors meanwhile when the two models share a vector space.
+    #[serde(default)]
+    pub reembedding: bool,
+    /// Shadow re-embed progress: chunks done and in total (0 when not re-embedding).
+    #[serde(default)]
+    pub reembed_done: u64,
+    #[serde(default)]
+    pub reembed_total: u64,
 }
 
 // ---- App shell, packs, backup (lane L5). Commands: `pack_export`, `backup_create`,

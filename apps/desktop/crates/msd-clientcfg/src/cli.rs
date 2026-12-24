@@ -100,6 +100,32 @@ pub fn claude_add_display(bridge: &str) -> String {
     )
 }
 
+/// `codex` on PATH: `codex.exe`, then the `codex.cmd` shim npm installs.
+pub fn find_codex(dirs: &UserDirs) -> Option<PathBuf> {
+    find_on_path(&dirs.path, "codex")
+}
+
+/// `codex mcp add mutescroll-library -- <bridge> stdio --managed-by=mutescroll-desktop`. Each
+/// value is one argument; nothing is joined into a command line here.
+pub fn codex_add_args(bridge: &str) -> Vec<String> {
+    ["mcp", "add", SERVER_KEY, "--", bridge, "stdio", MARKER_ARG]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+pub fn codex_remove_args() -> Vec<String> {
+    ["mcp", "remove", SERVER_KEY]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// The command line shown in "Show what will change".
+pub fn codex_add_display(bridge: &str) -> String {
+    format!("codex mcp add {SERVER_KEY} -- \"{bridge}\" stdio {MARKER_ARG}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

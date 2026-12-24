@@ -13,7 +13,7 @@ callers compile.
 | `Engine::open(data_root)` | File library under `data_root` (`msd_types::paths`: `corpus.sqlite`, `catalog.sqlite`, `sources\`). Starts the background embed worker. Uses `models().embedder()` / `models().reranker()`. |
 | `Engine::open_with(data_root, EngineOptions)` | Same, with injected model sources, worker on/off and floor parameters (tests, eval). |
 | `Engine::new()` / `Engine::new_with(options)` | In-memory library; nothing touches the disk. |
-| `warm_up()` | Cold-start warm-up (ULTRAPLAN 3.15): reads chunk rows, the FTS index and transcripts once on a separate read-only connection so the OS file cache holds them; searches keep working meanwhile. `open_with` already runs it on a background thread when `embed_worker` is on (the app, `--headless`); call it directly only in benches or tools. Returns bytes read. |
+| `warm_up()` | Cold-start warm-up (ULTRAPLAN 3.15): reads `corpus.sqlite` (and its WAL) once, front to back in 1 MiB blocks (up to 2 GiB), so the OS file cache holds it; searches keep working meanwhile (24 Dec: a b-tree walk was thousands of seeks on the HDD). `open_with` already runs it on a background thread when `embed_worker` is on (the app, `--headless`); call it directly only in benches or tools. Returns bytes read. |
 
 `EngineOptions { embedder: EmbedderSource, reranker: RerankerSource, embed_worker: bool, floor: FloorParams }`.
 `EmbedderSource` is `Arc<dyn Fn() -> Option<Arc<dyn Embedder>> + Send + Sync>`; the default reads
@@ -57,7 +57,7 @@ host rules as `apps/web/src/lib/seek-url.ts`; `reader`: `mutescroll-desktop://op
 | `get_passage(chunk_id, PassageWindow)` | `Result<Passage, String>`: whole segments around the chunk, ±`context_seconds` (default 45) within `token_budget` (default 600 estimated tokens). Stale id → `Err("This passage id is no longer valid. Run search again.")`. Use for MCP `fetch`. |
 | `retrieve_for_answer(question, &AnswerScope)` | `Result<AnswerContext, String>`: numbered `AnswerSource`s (windows of one transcript merged when they overlap or sit within 30 s), `confidence`, `refuse` (true at `none`: refuse without calling the model), `closest` (up to 3, for "Show closest passages anyway"; never send them to the model). A short follow-up (≤ 6 content words, or a deictic word) is searched with `previous_question` prepended (`retrieval_query`). |
 | `all_chunks(transcript_id)` | `Result<Vec<Passage>, String>`: every chunk in order with its own lines (summaries, D34). |
-| `pause_embedding(bool)` | Pause the embed worker while an answer streams. |
+| `pause_embedding(reason)` | `PauseReason::{Answer, SafeMode, Battery, User}`; `pause_embedding(true/false)` still works and means `Answer`. Embedding runs only when no reason is left (`resume_embedding(reason)`, `embedding_pause_reasons()`, `embedding_paused()`, `EngineStats.pause_reasons`). |
 
 `AnswerScope { libraries, transcript_id, shared_only, previous_question, max_sources (6), window: PassageWindow, max_per_transcript (Some(3)) }`.
 `Passage.text` and `AnswerSource.text` are `[mm:ss] Speaker N: text` lines, verbatim; `quote` holds
@@ -111,6 +111,37 @@ segments of a text format so exact times and uncertain spans arrive); `updated` 
 new text: re-indexed in place, memberships kept); `rejected` with `reason`. Identity is
 `job:<id>` → `url:<canonical link>` → `hash:<normalized text sha256>`, and a different identity with
 the same text hash is the same transcript (a renamed TXT and the JSON of one job).
+
+## Wave 3 additions (24 Dec 2026)
+
+- **Index size**: corpus schema v3 stores the full vector as int8 with one scale (the 256-d
+  prefilter prefix is derived when vectors load) and stores chunk text as `''` when it equals
+  its segments joined by one space (`msd_index::sqlite::CHUNK_TEXT_SQL` rebuilds it). v1/v2
+  files migrate in one transaction on open (f16 → int8, MinHash filled).
+- **Near-duplicates** (3.11): MinHash 128 over word 5-shingles, LSH 32 × 4 (`minhash_band`).
+  Jaccard ≥ 0.95 with durations within 2 s merges automatically (no merge across different job
+  ids or links); 0.85–0.95 imports and sets `ImportItem.near_duplicate`. `merge_duplicate(keep,
+  drop)` and `keep_both(a, b)` answer the prompt. `rebuild_from_sources` never merges.
+- **Diversity**: SimHash/content-key collapse, then MMR λ 0.75 on the 256-d prefixes (score =
+  cross-encoder when it ran, else RRF; hits without vectors are never penalized), then the
+  per-transcript cap with the explicit-mention raise.
+- **Query cache** (3.7): memory LRU plus the persisted `query_cache` table (LRU 2,000, key
+  sha256(model ‖ prompt_v ‖ normalized query), value the vector; no query text). Cleared on
+  import, delete, rebuild and shadow swap. `query_cache_len()` → (memory, disk).
+- **FTS deadline** (3.6): 1.5 s for the first search after start, 250 ms after; the keyword
+  list is what was scanned and `SearchResponse.keyword_partial` says so.
+- **Shadow re-embed** (3.7): a new embedder id writes into `chunk_vec_shadow` while the old
+  vectors stay live; when the shadow covers every chunk it swaps in one transaction. If the two
+  ids share a vector space (`embed_queue::same_vector_space`: same model, other quantization or
+  file hash) searches stay `hybrid` on the old vectors meanwhile; otherwise they use the
+  shadow as it fills. `EngineStats.reembedding/reembed_done/reembed_total`,
+  `SearchResponse.reembedding`.
+- **Integrity** (7.7): `integrity::{mark_running, mark_clean_exit, quick_check, recover,
+  finish_recovery}`; see the module docs.
+- **Kinds** (R3-M3): `kinds::{IMPORT_REASON_KINDS, LIBRARY_ERROR_KINDS, import_reason_kind,
+  library_error_kind, kind_text, localize_import_reason, localize_library_error}`;
+  `ImportItem.reason_kind`.
+- **Restore** (R1-05): `backup::read_backup_staged` streams entries to files; restores use it.
 
 ## Contract notes for other lanes
 

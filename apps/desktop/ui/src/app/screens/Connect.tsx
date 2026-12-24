@@ -15,7 +15,8 @@ import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Switch } from "@astryxdesign/core/Switch";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
-import { fill, useCopy, type Copy } from "../../copy";
+import { catalogs, fill, useCopy, type Copy } from "../../copy";
+import { kindText } from "../../copy/kinds";
 import type { AssistantsState, ConnectionLogEntry, ConnectPreview, ConnectResult } from "../../ipc/bindings";
 import {
   toAssistantsState,
@@ -59,6 +60,28 @@ function CodeWithCopy({ code, language, label }: { code: string; language?: stri
       </HStack>
     </VStack>
   );
+}
+
+/**
+ * A Connect or Undo outcome in the UI language (R3-M3): the UI's own sentence for the core's
+ * `message_kind`; the core's English text only in the English UI, for an outcome without a kind.
+ */
+export function connectMessage(result: ConnectResult | null | undefined, copy: Copy, name: string): string | null {
+  if (!result) {
+    return null;
+  }
+  const text = kindText(copy, "connect", result.message_kind, { name, path: result.message_path ?? name });
+  if (text) {
+    return text;
+  }
+  return copy === catalogs.el ? null : result.message;
+}
+
+/** "Show what will change": how Connect reaches the assistant, from the core's method id. */
+export function connectHow(method: string | null | undefined, copy: Copy, name: string): string {
+  const key = `connectHow_${method ?? ""}` as keyof Copy;
+  const template = typeof copy[key] === "string" ? (copy[key] as string) : copy.connectChangeSummary;
+  return fill(template, { name });
 }
 
 export function assistantName(id: string, copy: Copy): string {
@@ -452,7 +475,7 @@ export function Connect() {
               {showPreview && preview ? (
                 <VStack gap={2}>
                   <Text as="p" color="secondary">
-                    {preview.summary || fill(copy.connectChangeSummary, { name })}
+                    {preview.method ? connectHow(preview.method, copy, name) : preview.summary || fill(copy.connectChangeSummary, { name })}
                   </Text>
                   {preview.path ? <Text type="code">{preview.path}</Text> : null}
                   {preview.snippet ? <CodeWithCopy code={preview.snippet} label={copy.connectCopyCode} /> : null}
@@ -475,14 +498,14 @@ export function Connect() {
                 <Banner
                   status="success"
                   title={fill(copy.connectDone, { name })}
-                  description={result.message ?? (result.needs_restart ? fill(copy.connectRestart, { name }) : undefined)}
+                  description={connectMessage(result, copy, name) ?? (result.needs_restart ? fill(copy.connectRestart, { name }) : undefined)}
                 />
               ) : null}
               {phase === "failed" ? (
                 <Banner
                   status="error"
                   title={fill(copy.connectFailed, { name })}
-                  description={result?.message ?? undefined}
+                  description={connectMessage(result, copy, name) ?? undefined}
                 />
               ) : null}
             </VStack>
@@ -699,7 +722,7 @@ export function Connect() {
         isOpen={confirmReplace}
         onOpenChange={setConfirmReplace}
         title={fill(copy.connectReplaceTitle, { name })}
-        description={result?.message ?? fill(copy.connectReplaceBody, { name })}
+        description={connectMessage(result, copy, name) ?? fill(copy.connectReplaceBody, { name })}
         actionLabel={copy.connectReplace}
         cancelLabel={copy.connectCancel}
         onAction={() => {

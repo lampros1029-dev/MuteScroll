@@ -4,12 +4,17 @@
 //! (`msd_types::api::ComponentProgress`). Every command returns quickly; downloads run on the
 //! manager's own thread. While a download runs, the app counts as busy (closing the window
 //! hides it to the tray, headless mode does not exit).
+//!
+//! On a metered connection (plan 7.6) a download waits (`status: "waiting"`,
+//! `error_kind: "metered"`) until `components_allow_metered` ("Download now") or an unmetered
+//! connection; Settings' `ask_on_metered` turns the question off. `components_network` tells the
+//! UI what the connection costs before anything downloads.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use msd_components::{Manager, Manifest, NetConfig, ProxySetting, STARTER_ID};
-use msd_types::api::{ComponentProgress, ComponentState};
+use msd_components::{Manager, Manifest, NetConfig, NetCost, ProxySetting, STARTER_ID};
+use msd_types::api::{ComponentProgress, ComponentState, NetworkState};
 use msd_types::paths;
 use tauri::{AppHandle, Emitter, Manager as _};
 use tauri_plugin_dialog::DialogExt;
@@ -28,13 +33,31 @@ pub fn manager() -> &'static Arc<Manager> {
     MANAGER.get_or_init(|| {
         let root = data_root();
         let dir = paths::components_dir_in(root, models_dir_override().as_deref());
-        Manager::new(Manifest::compiled(), dir, net_config())
+        let manager = Manager::new(Manifest::compiled(), dir, net_config());
+        manager.set_cost_probe(Some(Arc::new(connection_cost)));
+        // The app's own key, or a debug build's throw-away test key (testseam).
+        manager.set_models_root_key(Some(crate::testseam::app_key()));
+        manager
     })
 }
 
-/// Proxy, download limit and offline mode from Settings.
+/// What Windows says the connection costs (`INetworkCostManager`, no admin rights). A debug
+/// build's test seam (`MSD_TEST_SEAMS`, `net_cost`) answers first.
+pub fn connection_cost() -> NetCost {
+    if let Some(cost) = crate::testseam::net_cost() {
+        return cost;
+    }
+    msd_hw::net::connection_cost_flags()
+        .map(NetCost::from_nlm_flags)
+        .unwrap_or(NetCost::Unknown)
+}
+
+/// Proxy, download limit, offline mode and the metered-connection question from Settings.
 pub fn net_config() -> NetConfig {
-    net_config_from(&current_settings())
+    NetConfig {
+        ask_on_metered: crate::commands::settings::host_prefs().ask_on_metered,
+        ..net_config_from(&current_settings())
+    }
 }
 
 pub fn net_config_from(settings: &AppSettings) -> NetConfig {
@@ -113,6 +136,49 @@ pub fn refresh_net_with(went_offline: bool, went_online: bool) {
     }
 }
 
+/// After Settings changed the runtime's own settings (group RT): background embedding on
+/// battery, and the metered-connection question (turning it off starts what waited for it).
+pub fn apply_host_prefs(
+    before: &crate::commands::settings::HostPrefs,
+    after: &crate::commands::settings::HostPrefs,
+) {
+    msd_runtime::host::set_embed_on_battery(after.embed_on_battery);
+    if before.ask_on_metered != after.ask_on_metered {
+        if let Some(manager) = MANAGER.get() {
+            manager.set_net(net_config());
+            if !after.ask_on_metered {
+                manager.start_metered_rows();
+            }
+        }
+    }
+}
+
+/// Connect the runtime's host protection to the app (idempotent): background embedding pauses
+/// on battery through the engine's reason-aware pause (`PauseReason::Battery`), and the saved
+/// "embed on battery" setting applies. The app calls this once at start, after the runtime
+/// starts; the first components command calls it too.
+pub fn install_runtime_hooks() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        msd_runtime::host::set_embed_on_battery(
+            crate::commands::settings::host_prefs().embed_on_battery,
+        );
+        msd_runtime::host::set_battery_pause_hook(Some(Arc::new(|pause: bool| {
+            let engine = crate::setup::engine();
+            let Ok(engine) = engine.lock() else {
+                return;
+            };
+            if pause {
+                engine.pause_embedding(msd_engine::PauseReason::Battery);
+                tracing::info!("background embedding paused: on battery");
+            } else {
+                engine.resume_embedding(msd_engine::PauseReason::Battery);
+                tracing::info!("background embedding resumed: on AC power");
+            }
+        })));
+    });
+}
+
 fn el() -> bool {
     current_settings().language == "el"
 }
@@ -160,6 +226,7 @@ fn busy_slot() -> &'static Mutex<Option<BusyGuard>> {
 fn attach(app: &AppHandle) -> &'static Arc<Manager> {
     static ATTACHED: OnceLock<()> = OnceLock::new();
     let manager = manager();
+    install_runtime_hooks();
     ATTACHED.get_or_init(|| {
         let app = app.clone();
         manager.set_listener(Some(Arc::new(move |event: &ComponentProgress| {
@@ -267,6 +334,38 @@ pub fn components_cancel(app: AppHandle, id: Option<String>) -> Result<Component
         return Ok(search_row());
     }
     attach(&app).cancel(&id)
+}
+
+/// "Download now" on a metered connection: downloads may use it until the connection is
+/// unmetered again (or the app restarts). Starts every row that waited for that.
+#[tauri::command]
+pub fn components_allow_metered(app: AppHandle) -> Result<Vec<ComponentState>, String> {
+    let manager = attach(&app);
+    manager.set_net(net_config());
+    let mut rows = vec![search_row()];
+    rows.extend(manager.allow_metered());
+    Ok(rows)
+}
+
+/// What the connection costs now, before anything downloads (the onboarding card and the
+/// Components panel say so on a metered connection).
+#[tauri::command(async)]
+pub fn components_network(app: AppHandle) -> Result<NetworkState, String> {
+    let manager = attach(&app);
+    Ok(network_state(
+        manager.connection_cost(),
+        net_config().ask_on_metered,
+        manager.metered_allowed(),
+    ))
+}
+
+pub fn network_state(cost: NetCost, ask_on_metered: bool, metered_allowed: bool) -> NetworkState {
+    NetworkState {
+        cost: cost.key().to_string(),
+        ask_on_metered,
+        metered_allowed,
+        downloads_wait: cost == NetCost::Metered && ask_on_metered && !metered_allowed,
+    }
 }
 
 /// Re-hash a downloaded file against its pinned SHA-256 (several seconds per GB).
@@ -500,6 +599,21 @@ mod tests {
             check_not_nested(current, std::path::Path::new(r"D:\msd-tmp\final"), false).is_err()
         );
         assert!(check_not_nested(current, std::path::Path::new(r"E:\models"), false).is_ok());
+    }
+
+    #[test]
+    fn network_state_says_when_downloads_wait() {
+        let metered = network_state(NetCost::Metered, true, false);
+        assert_eq!(metered.cost, "metered");
+        assert!(metered.downloads_wait);
+        assert!(!network_state(NetCost::Metered, true, true).downloads_wait);
+        assert!(!network_state(NetCost::Metered, false, false).downloads_wait);
+        assert!(!network_state(NetCost::Unmetered, true, false).downloads_wait);
+        assert_eq!(network_state(NetCost::Unknown, true, false).cost, "unknown");
+        // Reading the real connection never fails.
+        let _ = connection_cost();
+        // The setting's default asks.
+        assert!(NetConfig::default().ask_on_metered);
     }
 
     #[test]

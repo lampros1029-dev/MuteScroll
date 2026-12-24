@@ -42,3 +42,20 @@ tauri-plugin-opener = { workspace = true }
 tauri-plugin-single-instance = { workspace = true }
 tauri-plugin-deep-link = { workspace = true }
 tauri-plugin-updater = { workspace = true }
+# Group SH (wave 3): signed manifest, rollout bucket, update feed and start self-test. All are
+# already in Cargo.lock through tauri-plugin-updater, msd-components and wry (no new downloads).
+minisign-verify = "=0.3.2"
+semver = "=1.0.28"
+getrandom = "=0.3.4"
+sha2 = { workspace = true }
+reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "rustls-no-provider", "system-proxy"] }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
+
+[dev-dependencies]
+# Throw-away manifest keys made in memory at test time (never the product key, D16).
+manifest-sign = { path = "../tools/manifest-sign" }
+# Small SQLite catalogs in the Repair tests (already in Cargo.lock through msd-engine).
+rusqlite = { workspace = true }

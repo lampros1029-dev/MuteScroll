@@ -449,7 +449,7 @@ fn answer_inner(
     done.badges.extend(verify_answer(&done.text, &packed, lang));
     // Quote and open each cited source at the line the answer used, not the window's start.
     if done.status != "refused" {
-        crate::focus::focus_cited(&done.text, &mut done.sources, &done.cited);
+        crate::focus::focus_cited_for(&req.question, &done.text, &mut done.sources, &done.cited);
     }
     if low_confidence && done.status == "answered" {
         done.badges

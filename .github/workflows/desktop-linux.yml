@@ -1,0 +1,121 @@
+name: Desktop Linux (parsers and fuzz)
+
+# MuteScroll Desktop only (R3-M7). Linux builds of the transcript parsers and text normalization,
+# and cargo-fuzz over them (apps/desktop/fuzz, its own cargo workspace). Path-filtered like
+# Desktop CI, so web/API changes never run this.
+# Push to desktop/**: 60 s per target. Nightly schedule: 10 minutes per target on
+# desktop/integration. GitHub runs schedules only from the default branch's copy of this file,
+# so the nightly run starts once this workflow is on main (operator gate R3-B9).
+on:
+  push:
+    branches: ["desktop/**"]
+    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml", ".gitattributes"]
+  pull_request:
+    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml", ".gitattributes"]
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Fuzz seconds per target"
+        required: false
+        default: "60"
+
+concurrency:
+  group: desktop-linux-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_FUZZ_VERSION: "0.13.2"
+
+jobs:
+  parsers:
+    name: Parsers build and test on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/desktop
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/apps/desktop/target
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'desktop/integration' || '' }}
+      - name: Drop the Windows dev-PC cargo config (target-dir C:\msd-target, Windows rustflags)
+        run: rm -f .cargo/config.toml
+      - name: Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop -> target
+          key: linux-parsers
+      - name: msd-ingest, msd-normalize and msd-types build and pass their tests on Linux
+        run: cargo test --locked -p msd-types -p msd-normalize -p msd-ingest
+      - name: Fuzz harnesses over the seed fixtures (stable, no libFuzzer)
+        run: |
+          # The fuzz workspace takes the main lock's versions; cargo adds only libfuzzer-sys's own.
+          cp Cargo.lock fuzz/Cargo.lock
+          cargo test --manifest-path fuzz/Cargo.toml --lib --no-default-features
+
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: parsers
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ingest_bytes, txt, markdown_api, markdown_copy, srt, vtt, json, docx, normalize]
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'desktop/integration' || '' }}
+      - name: Drop the Windows dev-PC cargo config
+        run: rm -f .cargo/config.toml
+      - name: Nightly toolchain (cargo-fuzz needs -Zsanitizer)
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly --version
+      - name: Cache cargo-fuzz
+        id: fuzz-bin
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ env.CARGO_FUZZ_VERSION }}-${{ runner.os }}
+      - name: Install cargo-fuzz ${{ env.CARGO_FUZZ_VERSION }}
+        if: steps.fuzz-bin.outputs.cache-hit != 'true'
+        run: cargo +nightly install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Seed corpus from the msd-ingest fixtures
+        run: |
+          cp Cargo.lock fuzz/Cargo.lock
+          node fuzz/seed-corpus.mjs --out "$RUNNER_TEMP/corpus"
+      - name: Fuzz
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && '600' || inputs.seconds || '60' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifacts/${{ matrix.target }}"
+          cargo +nightly fuzz run --fuzz-dir fuzz ${{ matrix.target }} "$RUNNER_TEMP/corpus/${{ matrix.target }}" -- \
+            -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048 -max_len=262144 -timeout=30 \
+            -artifact_prefix="$RUNNER_TEMP/artifacts/${{ matrix.target }}/"
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: ${{ runner.temp }}/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 14

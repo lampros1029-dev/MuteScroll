@@ -19,10 +19,18 @@ const CONTEXT_LINES: usize = 1;
 /// Focus every cited source on its best-matching line. Sources the answer does not cite, and
 /// sources where no line shares a word with the citing sentences, are left as they are.
 pub fn focus_cited(answer: &str, sources: &mut [AnswerSource], cited: &[u32]) {
+    focus_cited_for("", answer, sources, cited);
+}
+
+/// [`focus_cited`], with the question's words counted twice as much as the answer's. When an
+/// answer cites one long passage for several sentences, "Open at" then goes to the line that
+/// answers the question, not to the line a later sentence paraphrased (answer eval, 24 Dec:
+/// "monthly churn 3.5%" opened at the next line, about cancellations).
+pub fn focus_cited_for(question: &str, answer: &str, sources: &mut [AnswerSource], cited: &[u32]) {
     for source in sources.iter_mut().filter(|s| cited.contains(&s.n)) {
         let claim = citing_text(answer, source.n as usize);
         if !claim.trim().is_empty() {
-            focus_source(source, &claim);
+            focus_source(source, &claim, question);
         }
     }
 }
@@ -68,7 +76,7 @@ fn sentences(text: &str) -> Vec<&str> {
 }
 
 /// Content words (stemmed) and numbers of a text, normalized (accents, case).
-fn words(text: &str, language: Option<&str>) -> Vec<String> {
+pub(crate) fn words(text: &str, language: Option<&str>) -> Vec<String> {
     tokens(&normalize_text(text, language))
         .into_iter()
         .filter(|t| t.chars().any(|c| c.is_ascii_digit()) || t.chars().count() >= 3)
@@ -173,7 +181,7 @@ fn with_seconds(link: &str, seconds: u64) -> String {
     out
 }
 
-fn focus_source(source: &mut AnswerSource, claim: &str) {
+fn focus_source(source: &mut AnswerSource, claim: &str, question: &str) {
     let language = source.language.clone();
     let lines: Vec<&str> = source
         .text
@@ -187,20 +195,28 @@ fn focus_source(source: &mut AnswerSource, claim: &str) {
     if wanted.is_empty() {
         return;
     }
+    let mut asked = words(question, language.as_deref());
+    asked.dedup();
+    let weight = |w: &String| {
+        if w.chars().any(|c| c.is_ascii_digit()) {
+            3
+        } else {
+            1
+        }
+    };
     let mut best: Option<(usize, usize)> = None;
     for (index, line) in lines.iter().enumerate() {
         let have = words(spoken(line), language.as_deref());
         let score: usize = wanted
             .iter()
             .filter(|w| have.contains(w))
-            .map(|w| {
-                if w.chars().any(|c| c.is_ascii_digit()) {
-                    3
-                } else {
-                    1
-                }
-            })
-            .sum();
+            .map(weight)
+            .sum::<usize>()
+            + 2 * asked
+                .iter()
+                .filter(|w| have.contains(w))
+                .map(weight)
+                .sum::<usize>();
         if score > 0 && best.is_none_or(|(_, top)| score > top) {
             best = Some((index, score));
         }
@@ -309,6 +325,27 @@ mod tests {
         );
         assert_eq!(sources[1].timestamp, "[00:52]");
         assert_eq!(sources[0].timestamp, "[01:05]");
+    }
+
+    #[test]
+    fn the_question_picks_the_line_when_one_source_backs_several_sentences() {
+        let answer =
+            "The dough is kept at 75% hydration and ten grams of salt go in after the rest [1].";
+        let mut plain = vec![source(1, WINDOW)];
+        focus_cited(answer, &mut plain, &[1]);
+        assert_eq!(plain[0].timestamp, "[00:38]");
+        let mut asked = vec![source(1, WINDOW)];
+        focus_cited_for(
+            "How much salt goes in after the rest?",
+            answer,
+            &mut asked,
+            &[1],
+        );
+        assert_eq!(asked[0].timestamp, "[00:52]");
+        // A question in another language changes nothing.
+        let mut greek = vec![source(1, WINDOW)];
+        focus_cited_for("Πόσο αλάτι μπαίνει;", answer, &mut greek, &[1]);
+        assert_eq!(greek[0].timestamp, "[00:38]");
     }
 
     #[test]

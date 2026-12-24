@@ -41,7 +41,16 @@ pub struct DiagBundleInput<'a> {
     pub logs_dir: &'a Path,
     /// How many of the newest log files to include (the plan says 3).
     pub max_logs: usize,
+    /// The user ticked "Include crash files (a crash file may contain text from my transcripts)":
+    /// the newest local minidumps (`crash-*.dmp`) go in as they are. Off by default.
+    pub include_crash_dumps: bool,
 }
+
+/// Largest dump that goes into the zip.
+const MAX_DUMP_BYTES: u64 = 64 * 1024 * 1024;
+/// Other local files in `logs\` that go in (redacted): the runtime's start-check log and its
+/// GPU incident list (group RT).
+const EXTRA_LOG_FILES: [&str; 2] = ["runtime.log", "gpu-incidents.json"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagBundle {
@@ -135,6 +144,46 @@ pub fn write_diagnostics_zip(
                 redactor.redact(&text).as_bytes(),
                 &mut entries,
             )?;
+        }
+        for extra in EXTRA_LOG_FILES {
+            let path = input.logs_dir.join(extra);
+            if !path.is_file() {
+                continue;
+            }
+            let text = read_tail(&path, MAX_LOG_BYTES)?;
+            let redacted: String = text
+                .lines()
+                .map(|line| redactor.redact(line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            add(
+                &mut zip,
+                options,
+                &format!("logs/{extra}"),
+                redacted.as_bytes(),
+                &mut entries,
+            )?;
+        }
+        if input.include_crash_dumps {
+            // Binary files cannot be redacted; they go in only after the user's explicit yes.
+            for dump in crate::crashdump::dump_files(input.logs_dir) {
+                let size = fs::metadata(&dump).map(|m| m.len()).unwrap_or(0);
+                if size == 0 || size > MAX_DUMP_BYTES {
+                    continue;
+                }
+                let name = dump
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "crash.dmp".into());
+                let bytes = fs::read(&dump).map_err(|err| err.to_string())?;
+                add(
+                    &mut zip,
+                    options,
+                    &format!("crashes/{name}"),
+                    &bytes,
+                    &mut entries,
+                )?;
+            }
         }
         let mut file = zip.finish().map_err(|err| err.to_string())?;
         file.flush().map_err(|err| err.to_string())?;
@@ -251,12 +300,19 @@ mod tests {
             .unwrap();
         }
         fs::write(logs.join("crash-5.txt"), "panic text: \"secret words\"").unwrap();
+        fs::write(logs.join("crash-5.dmp"), b"MDMP dump bytes").unwrap();
+        fs::write(
+            logs.join("gpu-incidents.json"),
+            r#"[{"cause":"device_lost","gpu_name":"GPU of C:\Users\Ada"}]"#,
+        )
+        .unwrap();
         let redactor = Redactor::new(Some(r"C:\Users\Ada"), Some("Ada"));
         let input = DiagBundleInput {
             app_version: "0.1.0",
             report: json!({ "question": "What did Ada say?", "transcripts": 3 }),
             logs_dir: &logs,
             max_logs: 3,
+            include_crash_dumps: false,
         };
         let bundle = write_diagnostics_zip(&root.join("diagnostics"), &input, &redactor).unwrap();
         assert!(bundle.path.exists());
@@ -274,7 +330,8 @@ mod tests {
                 "logs/app.2026-12-02.log",
                 "logs/app.2026-12-03.log",
                 "logs/app.2026-12-04.log",
-                "crashes/crash-5.txt"
+                "crashes/crash-5.txt",
+                "logs/gpu-incidents.json"
             ]
         );
         let mut archive = zip::ZipArchive::new(fs::File::open(&bundle.path).unwrap()).unwrap();
@@ -289,6 +346,18 @@ mod tests {
         assert!(!all.contains("abc"));
         assert!(!all.contains("secret words"));
         assert!(!all.contains("What did"));
+        // Minidumps stay out unless the user ticked the box.
+        assert!(!all.contains("MDMP"));
+        let with_dumps = DiagBundleInput {
+            include_crash_dumps: true,
+            ..input
+        };
+        let bundle =
+            write_diagnostics_zip(&root.join("diagnostics"), &with_dumps, &redactor).unwrap();
+        assert!(bundle
+            .entries
+            .iter()
+            .any(|e| e.starts_with("crashes/crash-5.dmp")));
         let _ = fs::remove_dir_all(root);
     }
 }

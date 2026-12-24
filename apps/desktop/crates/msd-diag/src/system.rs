@@ -82,8 +82,61 @@ pub fn today_iso() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Wait until process `pid` has ended, at most `timeout`. True when it is gone (or never
+/// existed); false when it still runs after the wait.
+pub fn wait_for_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        if pid == std::process::id() {
+            return false;
+        }
+        // SAFETY: OpenProcess only takes a pid; a null handle means it is gone or not ours.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return true;
+        }
+        let ms = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: `handle` is a valid process handle with SYNCHRONIZE access, closed once.
+        let rc = unsafe { WaitForSingleObject(handle, ms) };
+        unsafe { CloseHandle(handle) };
+        rc == WAIT_OBJECT_0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, timeout);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn waits_for_a_process_to_end() {
+        use std::time::Duration;
+        assert!(!super::wait_for_exit(
+            std::process::id(),
+            Duration::from_millis(10)
+        ));
+        // A pid that is not running is gone at once.
+        assert!(super::wait_for_exit(
+            u32::MAX - 3,
+            Duration::from_millis(10)
+        ));
+        #[cfg(windows)]
+        {
+            let mut child = std::process::Command::new(std::env::var("ComSpec").unwrap())
+                .args(["/d", "/c", "exit 0"])
+                .spawn()
+                .unwrap();
+            assert!(super::wait_for_exit(child.id(), Duration::from_secs(10)));
+            let _ = child.wait();
+        }
+    }
+
     use super::*;
 
     #[test]

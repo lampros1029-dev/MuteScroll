@@ -31,12 +31,13 @@ export const mutescrollTheme = defineTheme({
     "--color-text-accent": ["#b3361b", "#ff8a5c"],
     "--color-on-accent": ["#fffaf4", "#1d1b16"],
     "--color-accent-muted": ["rgba(179,54,27,0.12)", "rgba(255,138,92,0.16)"],
-    // Warm status colours (6.1): ink-blue info, olive success, ochre warning; red stays the
-    // accent's brick for errors. Pairs are checked in contrast.test.ts.
-    "--color-info": ["#3d5a73", "#8fb0c9"],
-    "--color-info-muted": ["#e2e4df", "#1f2730"],
-    "--color-on-info-muted": ["#253747", "#c3d5e4"],
-    "--color-text-info": ["#33506a", "#b3cbdc"],
+    // Warm status colours (6.1): info is the paper's own sunk tone with ink text (no cool
+    // blue-slate, UX3-16), olive success, ochre warning; red stays the accent's brick for
+    // errors. Pairs are checked in contrast.test.ts.
+    "--color-info": ["#4b473d", "#bdb7a8"],
+    "--color-info-muted": ["#ece6d9", "#221f19"],
+    "--color-on-info-muted": ["#1d1b16", "#ece7dc"],
+    "--color-text-info": ["#4b473d", "#bdb7a8"],
     "--color-success": ["#4f6b2e", "#9cbc6e"],
     "--color-success-muted": ["#e4e8d2", "#222a19"],
     "--color-on-success-muted": ["#2e4117", "#c9dba9"],

@@ -340,12 +340,18 @@ impl<'a> EmbedPause<'a> {
         }
     }
 
-    /// The pause for `engine`, with this process's safe-mode switch.
+    /// The pause for `engine`, with this process's safe-mode switch. It uses the engine's
+    /// reason-aware pause (`PauseReason::Answer`), so it never lifts a pause for another reason
+    /// (safe mode, battery, the user).
     pub fn for_engine(engine: &'a Mutex<Engine>) -> Self {
         let key = engine as *const Mutex<Engine> as usize;
         Self::begin(key, crate::setup::mode().safe_mode, move |paused| {
             if let Ok(guard) = engine.lock() {
-                guard.pause_embedding(paused);
+                if paused {
+                    guard.pause_embedding(msd_engine::PauseReason::Answer);
+                } else {
+                    guard.resume_embedding(msd_engine::PauseReason::Answer);
+                }
             }
         })
     }
@@ -617,32 +623,6 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
     }
     sink.emit(EVENT_DONE, to_value(&done));
     done
-}
-
-/// For the desktop MCP `ask` tool (lane L4): a blocking local answer over shared libraries,
-/// without events and without saving a chat. `chatbot` is an id or a name.
-#[allow(dead_code)] // Called from `mcp_host.rs` once lane L4 wires the local `ask` tool.
-pub fn ask_for_assistant(question: &str, chatbot: Option<&str>, library: Option<&str>) -> ChatDone {
-    let env = AskEnv {
-        engine: engine(),
-        catalog: catalog(),
-        model: msd_types::models().chat(),
-        gate: GenerationGate::global(),
-        limits: None,
-    };
-    run_ask(
-        &env,
-        AskArgs {
-            question: question.to_string(),
-            chatbot: chatbot.map(str::to_string),
-            library: library.map(str::to_string),
-            request_id: new_request_id(),
-            shared_only: true,
-            persist: false,
-            ..AskArgs::default()
-        },
-        &NoSink,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1253,11 +1233,13 @@ mod tests {
             limits: None,
         };
         let key = &engine as *const Mutex<Engine> as usize;
-        struct Watch {
+        type Seen = (bool, usize, Vec<msd_engine::PauseReason>);
+        struct Watch<'e> {
             key: usize,
-            seen: Mutex<Option<(bool, usize)>>,
+            engine: &'e Mutex<Engine>,
+            seen: Mutex<Option<Seen>>,
         }
-        impl ChatSink for Watch {
+        impl ChatSink for Watch<'_> {
             fn emit(&self, event: &str, _: serde_json::Value) {
                 if event == EVENT_DELTA {
                     let mut seen = self.seen.lock().unwrap();
@@ -1268,27 +1250,56 @@ mod tests {
                             .get(&self.key)
                             .copied()
                             .unwrap_or(0);
-                        *seen = Some((crate::headless::keeps_running_in_tray(), paused));
+                        let reasons = self.engine.lock().unwrap().embedding_pause_reasons();
+                        *seen = Some((crate::headless::keeps_running_in_tray(), paused, reasons));
                     }
                 }
             }
         }
         let watch = Watch {
             key,
+            engine: &engine,
             seen: Mutex::new(None),
         };
         let done = run_ask(&env, args("What is the price per seat?", "busy-1"), &watch);
         assert_eq!(done.status, "answered", "{done:?}");
-        let (busy, paused) = watch.seen.lock().unwrap().expect("text streamed");
+        let (busy, paused, reasons) = watch.seen.lock().unwrap().take().expect("text streamed");
         assert!(
             busy,
             "closing the window hides it to the tray while it streams"
         );
         assert_eq!(paused, 1, "embedding is paused while it streams");
+        assert_eq!(
+            reasons,
+            vec![msd_engine::PauseReason::Answer],
+            "with the engine's answer reason"
+        );
         assert!(
             !pause_counts().lock().unwrap().contains_key(&key),
             "and resumed afterwards"
         );
+        assert!(
+            !engine
+                .lock()
+                .unwrap()
+                .embedding_pause_reasons()
+                .contains(&msd_engine::PauseReason::Answer),
+            "the answer reason is gone once it ends"
+        );
+    }
+
+    #[test]
+    fn an_answer_never_lifts_a_pause_for_another_reason() {
+        let (engine, _, _) = setup(None);
+        engine
+            .lock()
+            .unwrap()
+            .pause_embedding(msd_engine::PauseReason::Battery);
+        let answering = EmbedPause::for_engine(&engine);
+        drop(answering);
+        let reasons = engine.lock().unwrap().embedding_pause_reasons();
+        assert_eq!(reasons, vec![msd_engine::PauseReason::Battery]);
+        assert!(engine.lock().unwrap().embedding_paused());
     }
 
     #[test]

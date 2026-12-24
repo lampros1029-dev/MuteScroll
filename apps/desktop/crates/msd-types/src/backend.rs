@@ -107,6 +107,22 @@ pub trait ChatModel: Send + Sync {
             on_delta(piece)
         })
     }
+
+    /// [`ChatModel::stream_until`] that also calls `on_started` once, when the request reaches
+    /// the model: after a model load and after any earlier generation it waited for. A caller
+    /// counts its first-token limit from there, so a question asked while the model loads is not
+    /// timed out by the load. The default calls `on_started` at once.
+    fn stream_until_started(
+        &self,
+        messages: &[ChatMessage],
+        params: &GenParams,
+        cancelled: &dyn Fn() -> bool,
+        on_started: &mut dyn FnMut(),
+        on_delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<GenOutcome, String> {
+        on_started();
+        self.stream_until(messages, params, cancelled, on_delta)
+    }
 }
 
 /// Process-wide slots filled by the runtime when components are ready.

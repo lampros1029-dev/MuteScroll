@@ -21,6 +21,7 @@ pub mod focus;
 pub mod intent;
 pub mod label;
 pub mod lang;
+pub mod numbers;
 pub mod pack;
 pub mod profile;
 pub mod prompt;

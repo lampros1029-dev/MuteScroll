@@ -64,6 +64,39 @@ pub struct LaunchPlan {
     pub pooling: Option<String>,
     /// Physical batch override (small on integrated GPUs so a submission stays under the TDR limit).
     pub ubatch: Option<u32>,
+    /// Logical batch (`-b`) for chat; `None` keeps llama-server's 2048. llama-server notices a
+    /// Stop only between logical batches, so the processor uses a smaller one (see
+    /// [`CPU_CHAT_BATCH`]).
+    pub batch: Option<u32>,
+}
+
+/// llama-server's default logical batch (`-b`).
+pub const DEFAULT_BATCH: u32 = 2048;
+
+/// Logical batch for chat on the processor before its prompt speed is known. A Stop before the
+/// first token frees the slot only after the batch being read; at a laptop CPU's prompt speed a
+/// 2,048-token batch can pass the 30 s limit after which the server is restarted (and the model
+/// reloaded), and even 512 tokens took 2.9 s at 177 tokens/s (R3-N6). 256 keeps one batch near
+/// the 1.5 s step at that speed.
+pub const CPU_CHAT_BATCH: u32 = 256;
+
+/// How long one prompt batch may take on the processor, so a Stop returns within the plan's 2 s.
+pub const CPU_BATCH_TARGET_SECS: f64 = 1.5;
+
+/// The logical batch a role uses on a device (`None`: llama-server's default).
+pub fn chat_batch(role: ServerRole, device: &Device) -> Option<u32> {
+    (role == ServerRole::Chat && !device.is_gpu()).then_some(CPU_CHAT_BATCH)
+}
+
+/// The processor's chat batch sized from its measured prompt speed (tokens/s): the most tokens
+/// one batch reads in [`CPU_BATCH_TARGET_SECS`], in steps of 64, from 128 to 512 (larger batches
+/// gain nothing on a CPU and slow a Stop down). Unknown speed: [`CPU_CHAT_BATCH`].
+pub fn cpu_chat_batch_for(prompt_tps: f64) -> u32 {
+    if !prompt_tps.is_finite() || prompt_tps <= 1.0 {
+        return CPU_CHAT_BATCH;
+    }
+    let tokens = (prompt_tps * CPU_BATCH_TARGET_SECS / 64.0).floor() as u32 * 64;
+    tokens.clamp(128, 512)
 }
 
 impl LaunchPlan {
@@ -83,6 +116,9 @@ impl LaunchPlan {
                 push(&mut a, "--reasoning-budget", "0".into());
                 a.push("--no-mmproj".into());
                 a.push("--cache-prompt".into());
+                if let Some(b) = self.batch {
+                    push(&mut a, "-b", b.to_string());
+                }
             }
             ServerRole::Embed | ServerRole::EmbedBulk => {
                 a.push("--embeddings".into());
@@ -184,6 +220,7 @@ mod tests {
             api_key: random_key(),
             pooling: None,
             ubatch: None,
+            batch: None,
         }
     }
 
@@ -205,11 +242,48 @@ mod tests {
         assert!(args.contains(&"--no-mmproj".to_string()));
         assert!(args.contains(&"--no-webui".to_string()));
         assert!(!args.contains(&"--embeddings".to_string()));
+        assert_eq!(value(&args, "-b"), None, "the GPU keeps the default batch");
         assert!(loopback_only(value(&args, "--host").unwrap()));
         assert!(!loopback_only("0.0.0.0"));
         assert_eq!(spawn_program(), "llama-server.exe");
         assert!(create_no_window());
         assert_eq!(spawn_args(&p), args);
+    }
+
+    #[test]
+    fn chat_on_the_processor_reads_the_prompt_in_smaller_batches() {
+        let mut p = plan(ServerRole::Chat, Device::Cpu);
+        p.batch = chat_batch(p.role, &p.device);
+        assert_eq!(value(&p.args(), "-b"), Some("256"));
+        assert_eq!(
+            chat_batch(ServerRole::Chat, &Device::Gpu("Vulkan0".into())),
+            None
+        );
+        assert_eq!(chat_batch(ServerRole::Embed, &Device::Cpu), None);
+    }
+
+    #[test]
+    fn the_processor_batch_follows_its_prompt_speed_so_a_stop_returns_in_time() {
+        // Measured on this PC's CPU: 177 tokens/s; 512 tokens took 2.9 s (R3-N6).
+        assert_eq!(cpu_chat_batch_for(176.7), 256);
+        for tps in [30.0, 80.0, 176.7, 250.0, 400.0, 1000.0] {
+            let batch = cpu_chat_batch_for(tps);
+            assert!((128..=512).contains(&batch), "{tps}: {batch}");
+            assert_eq!(batch % 64, 0);
+            if batch > 128 {
+                assert!(
+                    f64::from(batch) / tps <= CPU_BATCH_TARGET_SECS,
+                    "{tps}: {batch}"
+                );
+            }
+        }
+        assert_eq!(
+            cpu_chat_batch_for(30.0),
+            128,
+            "a slow CPU gets the smallest batch"
+        );
+        assert_eq!(cpu_chat_batch_for(1000.0), 512);
+        assert_eq!(cpu_chat_batch_for(f64::NAN), CPU_CHAT_BATCH);
     }
 
     #[test]

@@ -15,3 +15,5 @@ serde_json = { workspace = true }
 # The real-model test (ignored by default) runs through the runtime's own supervisor and client.
 msd-runtime = { path = "../msd-runtime" }
 msd-hw = { path = "../msd-hw" }
+# The answer smoke eval (ignored by default) retrieves through the product's own engine.
+msd-engine = { path = "../msd-engine" }

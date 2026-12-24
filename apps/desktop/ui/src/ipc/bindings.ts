@@ -65,6 +65,19 @@ export type ImportItem = {
   transcript: Transcript | null;
   reason: string | null;
   passages: number | null;
+  /** Group EN: stable kind of a rejection (`k_importReason_<kind>` in the copy catalogs). */
+  reason_kind?: string | null;
+  /** Group EN: the file looks like a transcript already in the library ("Merge them?"). */
+  near_duplicate?: NearDuplicate | null;
+  /** The core replaced an existing transcript with this richer copy (verdict `upgraded`). */
+  upgraded?: boolean;
+};
+
+/** Group EN (`msd_types::api::NearDuplicate`): MinHash similarity 0.85–1.0. */
+export type NearDuplicate = {
+  transcript_id: string;
+  title: string;
+  similarity: number;
 };
 
 export type ImportReport = {
@@ -278,7 +291,12 @@ export type ConnectPreview = {
 
 export type ConnectResult = {
   ok: boolean;
+  /** The core's English text; the UI shows `k_connect_<message_kind>` in its own language. */
   message: string | null;
+  /** What happened, as a stable id (`restart`, `removed`, `read_only`, ...; R3-M3). */
+  message_kind?: string | null;
+  /** The file `message_kind` names (`read_only`, `foreign_entry`). */
+  message_path?: string | null;
   snippet: string | null;
   needs_restart: boolean;
   /** An entry named `mutescroll-library` exists that this app did not write (lane L4). */
@@ -303,6 +321,8 @@ export type SelfTestResult = {
 export type DiagReport = {
   ok: boolean;
   notes: string[];
+  /** Full path of the diagnostics zip `diag_create` wrote (stays on this PC). */
+  path?: string | null;
 };
 
 export type Settings = {
@@ -328,6 +348,12 @@ export type Settings = {
   onboarded?: boolean;
   /** Onboarding step to resume at, 0 to 2. */
   onboarding_step?: number;
+  /** Group SH: "Check for updates automatically" (on by default, D21). */
+  update_checks?: boolean;
+  /** Group RT: ask before downloading on a metered connection (default on). */
+  ask_on_metered?: boolean;
+  /** Group RT: keep background embedding on battery (default off). */
+  embed_on_battery?: boolean;
 };
 
 /** `backup_restore` / `repair_restore_backup` result (msd-types `RestoreOutcome`). */
@@ -433,6 +459,22 @@ export const OPTIONAL_COMMANDS = [
   "runtime_status",
   /** Lane L5: the screen the app was opened for ("connect" after the approval notice), once. */
   "app_take_screen",
+  /** Group SH (wave 3): the start self-test, one-time notices, updates and the new Repair actions. */
+  "app_self_test",
+  "app_notices",
+  "update_status",
+  "update_check",
+  "update_install",
+  "repair_remove_models",
+  "repair_move_data",
+  "repair_move_result",
+  "repair_reinstall_previous",
+  /** Group RT: "Download now" on a metered connection, and the connection's cost. */
+  "components_allow_metered",
+  "components_network",
+  /** Group EN: the near-duplicate prompt. */
+  "import_merge_duplicate",
+  "import_keep_both",
 ] as const;
 
 export type OptionalCommandName = (typeof OPTIONAL_COMMANDS)[number];
@@ -451,6 +493,8 @@ export const EVENTS = {
   assistantsPending: "assistants://pending",
   importProgress: "import://progress",
   componentsProgress: "components://progress",
+  /** Group SH: the update status changed (payload `UpdateStatus`). */
+  appUpdate: "app://update",
 } as const;
 
 export type EventName = (typeof EVENTS)[keyof typeof EVENTS];
@@ -502,6 +546,8 @@ export type GpuInfo = {
   dedicated_vram_mb: number;
   budget_mb?: number | null;
   usage_mb?: number | null;
+  /** Group RT: the DXGI driver version (a.b.c.d). */
+  driver_version?: string | null;
   discrete: boolean;
   software: boolean;
 };
@@ -538,4 +584,88 @@ export type RuntimeStatus = {
   chat_model?: string | null;
   embed_model?: string | null;
   message?: string | null;
+  /** Stable kind of `message` (`low_memory`, `missing_vc_runtime`, …); the UI shows `k_runtime_<kind>`. */
+  message_kind?: string | null;
+};
+
+/** Group SH: `update_status` / `update_check` / `update_install` and the `app://update` event. */
+export type UpdateStatus = {
+  enabled: boolean;
+  /** `unsigned_build` (D16), `offline`, `safe_mode`, `switched_off`. */
+  off_reason: string | null;
+  /** `idle`, `checking`, `up_to_date`, `not_yet`, `downloading`, `ready`, `installing`, `error`. */
+  state: string;
+  current_version: string;
+  /** Unix milliseconds of the last check. */
+  last_check_at: number | null;
+  version: string | null;
+  notes_url: string | null;
+  progress: number | null;
+  /** The running version is blocked by the signed manifest: "This version has a known problem". */
+  blocked: boolean;
+  error_kind: string | null;
+  /** What holds "Install now" back: `answer`, `import`, `download`, `backup`. */
+  waits_for: string | null;
+  previous_version: string | null;
+};
+
+/** Group SH (`msd_diag::selftest::StartCheck`): one start check; `kind` is set when it failed. */
+export type StartCheck = {
+  id: string;
+  ok: boolean;
+  kind?: string | null;
+  detail?: string | null;
+  late?: boolean;
+  ms: number;
+};
+
+/** Group SH: `app_self_test` (plan 7.7). */
+export type StartReport = {
+  ok: boolean;
+  checks: StartCheck[];
+  webview2_version?: string | null;
+  elapsed_ms: number;
+};
+
+/** Group SH: the last data-folder move (`repair_move_result`, `app_notices.data_move`). */
+export type MoveResult = {
+  ok: boolean;
+  kind?: string | null;
+  from: string;
+  to: string;
+  files: number;
+  bytes: number;
+  left_behind?: number;
+  at: number;
+};
+
+export type IntegrityNotice = {
+  /** `corpus_rebuilding`, `catalog_restored`, `catalog_fresh`. */
+  kind: string;
+  backup_date: string | null;
+};
+
+/** Group SH: `app_notices`, read once when the app frame opens. */
+export type AppNotices = {
+  integrity: IntegrityNotice | null;
+  data_move: MoveResult | null;
+};
+
+/** Group SH: `repair_remove_models`, `repair_move_data`, `repair_reinstall_previous`. */
+export type RepairOutcome = {
+  ok: boolean;
+  cancelled?: boolean;
+  kind?: string | null;
+  detail?: string | null;
+  bytes?: number | null;
+  /** Remove models: the roles removed (`embed`, `chat`, `rerank`), named by the UI. */
+  roles?: string[];
+};
+
+/** Group RT: `components_network`. */
+export type NetworkState = {
+  cost: "metered" | "unmetered" | "unknown";
+  ask_on_metered: boolean;
+  metered_allowed: boolean;
+  downloads_wait: boolean;
 };

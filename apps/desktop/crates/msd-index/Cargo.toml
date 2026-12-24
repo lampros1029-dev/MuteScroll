@@ -8,7 +8,8 @@ publish.workspace = true
 [dependencies]
 msd-types = { path = "../msd-types" }
 msd-normalize = { path = "../msd-normalize" }
-rusqlite = { workspace = true }
+# hooks: sqlite3_progress_handler for the FTS deadline (ULTRAPLAN 3.6); no new crates.
+rusqlite = { workspace = true, features = ["hooks"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

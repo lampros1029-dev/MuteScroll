@@ -17,8 +17,9 @@ pub use chunk::chunk_transcript;
 pub use fts::{query_terms, QueryTerms};
 pub use schema::{DEFAULT_LIBRARY_ID, DEFAULT_LIBRARY_NAME};
 pub use sqlite::{
-    library_name_norm, ChunkFilter, ChunkRow, CorpusCounts, FtsHit, LibraryRow, PendingChunk,
-    SqliteStore, TranscriptRow, UpsertOutcome, UpsertVerdict, VectorRow,
+    library_name_norm, query_cache_key, query_cache_key_with, ChunkFilter, ChunkRow, CorpusCounts,
+    FtsHit, LibraryRow, NearDuplicateRow, PendingChunk, SqliteStore, TranscriptRow, UpsertOutcome,
+    UpsertVerdict, VectorPlan, VectorRow, FTS_DEADLINE, FTS_FIRST_DEADLINE,
 };
 pub use store::{MemoryStore, StoredTranscript};
 pub use vectors::{document_prompt, encode_text, query_prompt, QuantizedEmbedding};

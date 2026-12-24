@@ -4,11 +4,17 @@
 
 mod bridge_update;
 mod commands;
+mod core_kinds;
 mod core_text;
+mod datamove;
 mod headless;
+mod manifest;
+mod manifest_state;
 mod mcp_host;
 mod safemode;
 mod setup;
+mod startcheck;
+mod testseam;
 mod tray;
 mod update;
 
@@ -90,6 +96,20 @@ fn main() {
             commands::import::import_choose,
             commands::system::runtime_status,
             commands::system::app_take_screen,
+            commands::system::app_self_test,
+            commands::update::update_status,
+            commands::update::update_check,
+            commands::update::update_install,
+            commands::repair::repair_remove_models,
+            commands::repair::repair_move_data,
+            commands::repair::repair_move_result,
+            commands::repair::repair_reinstall_previous,
+            commands::system::app_notices,
+            // Wave 3, groups RT and EN (registered by SH, the main.rs owner).
+            commands::components::components_allow_metered,
+            commands::components::components_network,
+            commands::import::import_merge_duplicate,
+            commands::import::import_keep_both,
         ])
         .build(tauri::generate_context!())
         .expect("error while starting MuteScroll Desktop");

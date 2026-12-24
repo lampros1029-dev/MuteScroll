@@ -7,11 +7,13 @@
 //! CPU crashes → search only. Search never depends on the chat server.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::host;
 use crate::http;
-use crate::launch::{free_port, random_key, Device, LaunchPlan, ServerRole};
+use crate::launch::{chat_batch, free_port, random_key, Device, LaunchPlan, ServerRole};
 use crate::memory::{self, Guard};
 use crate::server::{ServerProcess, SpawnSpec, StartError};
 
@@ -192,6 +194,27 @@ pub struct Endpoint {
     pub api_key: String,
     pub generation: u64,
     pub device: Device,
+    /// Logical batch the server reads prompts in (a Stop is noticed between batches).
+    pub batch: u32,
+}
+
+impl Endpoint {
+    fn of(proc: &ServerProcess, generation: u64) -> Self {
+        Self {
+            port: proc.port,
+            api_key: proc.api_key.clone(),
+            generation,
+            device: proc.device.clone(),
+            batch: proc.batch,
+        }
+    }
+}
+
+/// One model load that callers may stop waiting for ([`ManagedServer::ensure_running_until`]).
+#[derive(Default)]
+struct LoadTicket {
+    result: Mutex<Option<Result<Endpoint, String>>>,
+    done: Condvar,
 }
 
 struct State {
@@ -221,6 +244,16 @@ pub struct ManagedServer {
     state: Mutex<State>,
     start_lock: Mutex<()>,
     ram_probe: Mutex<Option<RamProbe>>,
+    /// AC or battery (tests replace the real probe).
+    power_probe: Mutex<Option<host::PowerProbe>>,
+    /// The load a stopped question left running, so the next question waits for it.
+    loading: Mutex<Option<Arc<LoadTicket>>>,
+    /// Bumped by [`ManagedServer::stop`]: a load that started before ends at once.
+    stop_epoch: AtomicU64,
+    /// Logical batch for the next start instead of the device default (measurements).
+    batch_override: Mutex<Option<u32>>,
+    /// The processor's chat batch from its measured prompt speed (`cpu_chat_batch_for`).
+    cpu_chat_batch: Mutex<Option<u32>>,
 }
 
 impl ManagedServer {
@@ -250,7 +283,198 @@ impl ManagedServer {
             }),
             start_lock: Mutex::new(()),
             ram_probe: Mutex::new(None),
+            power_probe: Mutex::new(None),
+            loading: Mutex::new(None),
+            stop_epoch: AtomicU64::new(0),
+            batch_override: Mutex::new(None),
+            cpu_chat_batch: Mutex::new(None),
         })
+    }
+
+    /// The processor's chat batch for the next start, sized from its prompt speed (R3-N6).
+    pub fn set_cpu_chat_batch(&self, batch: Option<u32>) {
+        if let Ok(mut slot) = self.cpu_chat_batch.lock() {
+            *slot = batch;
+        }
+    }
+
+    /// The `-b` a start on `device` uses: an override, else the measured processor batch, else
+    /// the device default.
+    pub fn batch_for(&self, device: &Device) -> Option<u32> {
+        let forced = self.batch_override.lock().ok().and_then(|b| *b);
+        let measured = self.cpu_chat_batch.lock().ok().and_then(|b| *b);
+        forced.or_else(|| {
+            chat_batch(self.cfg.role, device).map(|default| measured.unwrap_or(default))
+        })
+    }
+
+    /// Use this logical batch (`-b`) from the next start on instead of the device default
+    /// (measurements compare batch sizes); `None` restores the default.
+    pub fn set_batch_override(&self, batch: Option<u32>) {
+        if let Ok(mut slot) = self.batch_override.lock() {
+            *slot = batch;
+        }
+    }
+
+    /// The running server's endpoint without starting anything.
+    fn live_endpoint(&self) -> Option<Endpoint> {
+        let mut guard = self.lock();
+        let st = &mut *guard;
+        let generation = st.generation;
+        let proc = st.proc.as_mut()?;
+        if !proc.is_alive() {
+            return None;
+        }
+        let ep = Endpoint::of(proc, generation);
+        st.last_used = Instant::now();
+        Some(ep)
+    }
+
+    /// Like [`ManagedServer::ensure_running`], but `cancelled` (polled every
+    /// [`http::CANCEL_POLL`]) gives control back while the model loads: `Ok(None)`.
+    ///
+    /// The load itself keeps going on its own thread, and the next question uses it (or waits
+    /// for it) instead of starting over: loading is the slow part (5 to 60 s, minutes on a slow
+    /// laptop), the memory is already committed, and Stop means "stop this answer", not "unload
+    /// the model". An unused model still unloads after the idle time, and [`ManagedServer::stop`]
+    /// (shutdown, remove, move) ends the load at once.
+    pub fn ensure_running_until(
+        self: &Arc<Self>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Endpoint>, String> {
+        if let Some(ep) = self.live_endpoint() {
+            return Ok(Some(ep));
+        }
+        let ticket = {
+            let mut slot = self.loading.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                Some(t) => Arc::clone(t),
+                None => {
+                    let ticket = Arc::new(LoadTicket::default());
+                    let me = Arc::clone(self);
+                    let mine = Arc::clone(&ticket);
+                    let spawned = std::thread::Builder::new()
+                        .name("msd-runtime-load".into())
+                        .spawn(move || {
+                            let result = me.ensure_running();
+                            if let Ok(mut r) = mine.result.lock() {
+                                *r = Some(result);
+                            }
+                            mine.done.notify_all();
+                            let mut slot = me.loading.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.as_ref().is_some_and(|t| Arc::ptr_eq(t, &mine)) {
+                                *slot = None;
+                            }
+                        });
+                    if spawned.is_err() {
+                        drop(slot);
+                        return self.ensure_running().map(Some);
+                    }
+                    *slot = Some(Arc::clone(&ticket));
+                    ticket
+                }
+            }
+        };
+        let mut result = ticket.result.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(r) = result.as_ref() {
+                return r.clone().map(Some);
+            }
+            if cancelled() {
+                return Ok(None);
+            }
+            result = match ticket.done.wait_timeout(result, http::CANCEL_POLL) {
+                Ok((r, _)) => r,
+                Err(e) => e.into_inner().0,
+            };
+        }
+    }
+
+    /// A load is running on its own thread (a question stopped while it loaded).
+    pub fn loading(&self) -> bool {
+        self.loading
+            .lock()
+            .map(|slot| slot.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Replace the power-source probe (tests), or restore the real one with `None`.
+    pub fn set_power_probe(&self, probe: Option<host::PowerProbe>) {
+        if let Ok(mut slot) = self.power_probe.lock() {
+            *slot = probe;
+        }
+    }
+
+    fn ac_power(&self) -> Option<bool> {
+        let probe = self.power_probe.lock().ok().and_then(|p| p.clone());
+        match probe {
+            Some(probe) => probe(),
+            None => host::on_ac_power(),
+        }
+    }
+
+    fn stopped_since(&self, epoch: u64) -> bool {
+        self.stop_epoch.load(Ordering::SeqCst) != epoch
+    }
+
+    /// Sleep `secs`, waking early when [`ManagedServer::stop`] is called. False when stopped.
+    fn backoff(&self, secs: u64, epoch: u64) -> bool {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until {
+            if self.stopped_since(epoch) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        !self.stopped_since(epoch)
+    }
+
+    /// The load was stopped on purpose: no crash is counted.
+    fn stopped_load(&self) -> String {
+        let mut st = self.lock();
+        st.status = ServerStatus::Stopped;
+        st.message = None;
+        crate::server::STOPPED.to_string()
+    }
+
+    /// Record a GPU incident (vendor, device, driver and the display driver resets of the last
+    /// few minutes) on a thread of its own, so the restart does not wait for the event log.
+    fn note_gpu_incident(&self, cause: &'static str) {
+        let gpu = self.lock().gpu_name.clone();
+        self.spawn_incident(gpu, cause);
+    }
+
+    fn note_gpu_incident_locked(&self, st: &State, cause: &'static str) {
+        self.spawn_incident(st.gpu_name.clone(), cause);
+    }
+
+    fn spawn_incident(&self, gpu: Option<String>, cause: &'static str) {
+        let logs = self.cfg.logs_dir.clone();
+        let _ = std::thread::Builder::new()
+            .name("msd-gpu-incident".into())
+            .spawn(move || {
+                host::record_gpu_incident(&logs, cause, gpu.as_deref());
+            });
+    }
+
+    /// Background servers drop to idle priority while the person types (plan 4.3). Does
+    /// nothing for in-app answers, which keep normal priority.
+    pub fn set_background_priority(&self, priority: host::Priority) {
+        if !self.cfg.background {
+            return;
+        }
+        let mut st = self.lock();
+        if let Some(proc) = st.proc.as_mut() {
+            if proc.is_alive() {
+                let _ = proc.set_priority(priority);
+            }
+        }
+    }
+
+    /// Priority class and EcoQoS of the running process (tests, diagnostics).
+    pub fn process_qos(&self) -> Option<(Option<host::Priority>, Option<bool>)> {
+        let st = self.lock();
+        st.proc.as_ref().map(|p| (p.priority(), p.eco_qos()))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -261,25 +485,29 @@ impl ManagedServer {
     /// the model loads.
     pub fn ensure_running(&self) -> Result<Endpoint, String> {
         let _one_start = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = self.stop_epoch.load(Ordering::SeqCst);
         let mut backoff = 0;
+        let mut incident = None;
         {
             let mut guard = self.lock();
             let st = &mut *guard;
             if let Some(proc) = st.proc.as_mut() {
                 if proc.is_alive() {
-                    let ep = Endpoint {
-                        port: proc.port,
-                        api_key: proc.api_key.clone(),
-                        generation: st.generation,
-                        device: proc.device.clone(),
-                    };
+                    let ep = Endpoint::of(proc, st.generation);
                     st.last_used = Instant::now();
                     return Ok(ep);
                 }
                 // It died since the last use.
                 let lost = proc.tail.device_lost();
+                if proc.device.is_gpu() {
+                    incident = Some(if lost { "device_lost" } else { "gpu_crash" });
+                }
                 st.proc = None;
-                backoff = self.apply_crash(st, lost)?;
+                let crash = self.apply_crash(st, lost);
+                if let Some(cause) = incident {
+                    self.note_gpu_incident_locked(st, cause);
+                }
+                backoff = crash?;
             }
             if st.status == ServerStatus::SearchOnly {
                 return Err(st.message.clone().unwrap_or_else(|| {
@@ -289,11 +517,14 @@ impl ManagedServer {
             backoff = backoff.max(std::mem::take(&mut st.pending_backoff));
             st.status = ServerStatus::Starting;
         }
-        if backoff > 0 {
-            std::thread::sleep(Duration::from_secs(backoff));
+        if backoff > 0 && !self.backoff(backoff, epoch) {
+            return Err(self.stopped_load());
         }
         let mut last_error = String::new();
         for _ in 0..4 {
+            if self.stopped_since(epoch) {
+                return Err(self.stopped_load());
+            }
             let device = self.lock().device.clone();
             let device = match self.guard(&device) {
                 Ok(d) => d,
@@ -304,24 +535,26 @@ impl ManagedServer {
                     return Err(message);
                 }
             };
-            match self.spawn_on(&device) {
+            match self.spawn_on(&device, epoch) {
                 Ok(proc) => {
                     let mut st = self.lock();
+                    if self.stopped_since(epoch) {
+                        // Stopped just as it became healthy.
+                        drop(st);
+                        drop(proc);
+                        return Err(self.stopped_load());
+                    }
                     st.policy.on_healthy();
                     st.generation += 1;
                     st.device = device.clone();
                     st.status = ServerStatus::Ready;
                     st.message = None;
                     st.last_used = Instant::now();
-                    let ep = Endpoint {
-                        port: proc.port,
-                        api_key: proc.api_key.clone(),
-                        generation: st.generation,
-                        device,
-                    };
+                    let ep = Endpoint::of(&proc, st.generation);
                     st.proc = Some(proc);
                     return Ok(ep);
                 }
+                Err(StartError::Stopped) => return Err(self.stopped_load()),
                 Err(StartError::Exited {
                     port_in_use: true, ..
                 }) => continue,
@@ -343,13 +576,22 @@ impl ManagedServer {
                     let gpu_load_failed = device.is_gpu()
                         && matches!(e, StartError::Exited { .. } | StartError::Timeout(_));
                     let ram_ok = !gpu_load_failed || self.ram_ok_for_cpu();
+                    if device.is_gpu() {
+                        self.note_gpu_incident(if e.gpu_lost() {
+                            "device_lost"
+                        } else {
+                            "gpu_load_failed"
+                        });
+                    }
                     let mut st = self.lock();
                     let wait = self.apply_crash(&mut st, e.gpu_lost() || gpu_load_failed)?;
                     if gpu_load_failed && st.forced_cpu {
                         st.remember_cpu = ram_ok;
                     }
                     drop(st);
-                    std::thread::sleep(Duration::from_secs(wait));
+                    if !self.backoff(wait, epoch) {
+                        return Err(self.stopped_load());
+                    }
                 }
             }
         }
@@ -453,18 +695,20 @@ impl ManagedServer {
         }
     }
 
-    fn spawn_on(&self, device: &Device) -> Result<ServerProcess, StartError> {
+    fn spawn_on(&self, device: &Device, epoch: u64) -> Result<ServerProcess, StartError> {
         let port = free_port().map_err(|e| StartError::Io(e.to_string()))?;
         let plan = LaunchPlan {
             role: self.cfg.role,
             model_file: String::new(),
             ctx: self.cfg.ctx,
-            threads: self.cfg.threads,
+            // On battery a server that starts gets max(2, threads / 2) (plan 4.3).
+            threads: host::threads_for(self.cfg.threads, self.ac_power()),
             device: device.clone(),
             port,
             api_key: random_key(),
             pooling: self.cfg.pooling.clone(),
             ubatch: None,
+            batch: self.batch_for(device),
         };
         let mut proc = ServerProcess::spawn(SpawnSpec {
             exe: &self.cfg.exe,
@@ -473,7 +717,7 @@ impl ManagedServer {
             plan,
             background: self.cfg.background,
         })?;
-        proc.wait_healthy(self.cfg.health_timeout)?;
+        proc.wait_healthy_until(self.cfg.health_timeout, &|| self.stopped_since(epoch))?;
         Ok(proc)
     }
 
@@ -529,8 +773,9 @@ impl ManagedServer {
         st.status = ServerStatus::Stopped;
     }
 
-    /// Stop and forget (idle unload, shutdown).
+    /// Stop and forget (idle unload, shutdown, remove, move). A load in progress ends at once.
     pub fn stop(&self) {
+        self.stop_epoch.fetch_add(1, Ordering::SeqCst);
         self.restart();
     }
 

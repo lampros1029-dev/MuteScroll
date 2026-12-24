@@ -7,7 +7,12 @@
 //!   benchmark (stored in `state\bench.json`) chose the GPU, and loads at start; on T1/T2 it
 //!   loads on the first question. It unloads after 10 min (T1) or 30 min (T2/T3) idle.
 //! - The runtime is the installer's copy in `<app folder>\runtime\llama-<tag>` when its server
-//!   files check out, else the downloaded one in the components folder.
+//!   files check out, else the downloaded one in the components folder. The installer's copy is
+//!   hashed in full once per app version (after an install or an update) and size-checked at
+//!   other starts; a downloaded copy, which may live on another drive, is hashed at every start.
+//! - Before any server starts, the start check (plan 7.7, [`crate::startcheck`]) reads the
+//!   import tables and runs `llama-server --version`.
+//! - A host thread keeps background servers polite (plan 4.3, [`crate::host`]).
 //! - Search never waits for any of this: empty slots mean BM25-only search.
 
 use std::io::Read;
@@ -29,7 +34,9 @@ use msd_types::paths;
 
 use crate::chat::LlamaChat;
 use crate::embed::LlamaEmbedder;
+use crate::host;
 use crate::launch::{Device, ServerRole};
+use crate::startcheck::{self, StartCheck};
 use crate::supervisor::{ManagedServer, ServerConfig, ServerStatus};
 
 struct Runtime {
@@ -61,6 +68,29 @@ pub const HEADLESS_ENV: &str = "MSD_HEADLESS";
 
 fn env_on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v == "1")
+}
+
+/// An extra GPU denylist check (the signed manifest's `gpu_denylist`, set by the app); the
+/// compiled-in [`msd_hw::GPU_DENYLIST`] always applies too.
+pub type GpuDenyCheck = Arc<dyn Fn(&msd_types::api::GpuInfo) -> bool + Send + Sync>;
+
+static GPU_DENY: Mutex<Option<GpuDenyCheck>> = Mutex::new(None);
+
+/// Set (or clear) the extra GPU denylist check. Call before `start_models`; the tier is chosen
+/// once per runtime start.
+pub fn set_gpu_deny_check(check: Option<GpuDenyCheck>) {
+    if let Ok(mut slot) = GPU_DENY.lock() {
+        *slot = check;
+    }
+}
+
+/// The adapter is on the compiled-in denylist or the extra check denies it.
+pub fn gpu_denied(gpu: &msd_types::api::GpuInfo) -> bool {
+    if msd_hw::denylist::denied_by(gpu, msd_hw::GPU_DENYLIST).is_some() {
+        return true;
+    }
+    let extra = GPU_DENY.lock().ok().and_then(|c| c.clone());
+    extra.is_some_and(|check| check(gpu))
 }
 
 /// Headless mode (MCP bridge) never loads the chat model (plan 2.1). Call before `start_models`.
@@ -112,8 +142,37 @@ pub fn start_models_with(
         .name("msd-runtime".into())
         .spawn(move || run(worker))
         .map_err(|e| format!("could not start the runtime thread: {e}"))?;
+    let watcher = Arc::clone(&rt);
+    // Best effort: without it background work keeps its start-time priority.
+    let _ = std::thread::Builder::new()
+        .name("msd-host".into())
+        .spawn(move || host_loop(watcher));
     *guard = Some(rt);
     Ok(())
+}
+
+/// Plan 4.3 on a live PC: every second, background servers drop to idle priority while the
+/// person types and go back to below-normal after; every 10 s the power source is checked and
+/// background embedding pauses on battery (unless Settings allows it).
+fn host_loop(rt: Arc<Runtime>) {
+    let mut last_priority = None;
+    let mut tick = 0u32;
+    while !stopped(&rt) {
+        let priority = host::background_priority(host::since_last_input());
+        let embed = rt.embed.lock().ok().and_then(|e| e.clone());
+        if let Some(server) = embed {
+            // Apply on a change, and every 30 s for a server that restarted meanwhile.
+            if last_priority != Some(priority) || tick.is_multiple_of(30) {
+                server.set_background_priority(priority);
+                last_priority = Some(priority);
+            }
+        }
+        if tick.is_multiple_of(10) {
+            host::battery_tick(host::on_ac_power());
+        }
+        tick = tick.wrapping_add(1);
+        sleep_unless_stopped(&rt, Duration::from_secs(1));
+    }
 }
 
 /// Stop every runtime process and empty the model slots. Safe to call more than once.
@@ -178,6 +237,42 @@ pub fn status() -> RuntimeStatus {
 /// Message for "the answer engine is still downloading" (no runtime file yet).
 pub const STILL_DOWNLOADING: &str = "The answer engine is still downloading.";
 
+/// The start check found the Microsoft Visual C++ runtime missing (a clean PC with a runtime
+/// that has no VC++ DLLs next to it). Repair does not fix this: it re-downloads llama.cpp's own
+/// zip, which has no VC++ DLLs.
+pub const MISSING_VC_RUNTIME: &str = "The answer engine needs the Microsoft Visual C++ runtime, which is not on this PC. Reinstall MuteScroll Desktop (its installer includes it), or install the Microsoft Visual C++ Redistributable (x64) from Microsoft's download page, then restart the app. Search keeps working.";
+
+/// The start check's `--version` run exited with an unexpected code.
+pub const START_CHECK_FAILED: &str = "The answer engine did not pass its start check. Download the answer engine again under Components, or reinstall MuteScroll Desktop. Search keeps working.";
+
+/// The signed manifest blocks the answer engine or one of its models (plan 7.5).
+pub const COMPONENT_BLOCKED: &str = "A component of the answer engine has a known problem, so MuteScroll Desktop does not use it. The next app update brings a fixed one. Search by exact words keeps working.";
+
+/// Take the server out of `slot` and stop it. True when one was there.
+fn take_and_stop(slot: &Mutex<Option<Arc<ManagedServer>>>) -> bool {
+    let server = slot.lock().ok().and_then(|mut s| s.take());
+    match server {
+        Some(server) => {
+            server.stop();
+            true
+        }
+        None => false,
+    }
+}
+
+/// The runtime message for a failed start check (`None`: it passed).
+pub fn start_check_message(check: &StartCheck) -> Option<String> {
+    use crate::server::StartError;
+    match check {
+        StartCheck::Ok(_) => None,
+        StartCheck::MissingVcRuntime(_) => Some(MISSING_VC_RUNTIME.into()),
+        StartCheck::MissingDll(d) => Some(StartError::MissingDll(d.clone()).user_message()),
+        StartCheck::Blocked(d) => Some(StartError::Blocked(d.clone()).user_message()),
+        StartCheck::NotInstalled => Some(StartError::NotInstalled.user_message()),
+        StartCheck::Failed(_) => Some(START_CHECK_FAILED.into()),
+    }
+}
+
 /// Kind of a runtime message (see [`RuntimeStatus::message_kind`]); the messages are written in
 /// this crate (server.rs, supervisor.rs, here), so the mapping is tested against each of them.
 pub fn message_kind(message: &str) -> &'static str {
@@ -190,6 +285,14 @@ pub fn message_kind(message: &str) -> &'static str {
         "blocked"
     } else if starts("The answer engine is missing a Windows component") {
         "missing_dll"
+    } else if message == MISSING_VC_RUNTIME {
+        "missing_vc_runtime"
+    } else if message == START_CHECK_FAILED {
+        "start_failed"
+    } else if message == COMPONENT_BLOCKED {
+        "component_blocked"
+    } else if message == crate::server::STOPPED {
+        "stopped"
     } else if starts("The answer engine is not installed yet") {
         "not_installed"
     } else if starts("The answer engine stopped while loading") {
@@ -248,18 +351,139 @@ pub fn chat_model_id(c: &Component) -> String {
         .unwrap_or_else(|| c.file.trim_end_matches(".gguf").to_string())
 }
 
-/// A runtime copy outside the app folder (the downloaded one in the components folder, which
-/// may live on another drive) has every server file hashed once before it is started. A copy
-/// that fails is not started; it is checked again a minute later (Repair may have replaced it).
+/// Which runtime copy may start.
+///
+/// - The installer's copy in the app folder: every server file is hashed once per app version
+///   (plan 7.7: full SHA-256 after an install or update, recorded in `state\runtime-verified.json`);
+///   at other starts the size check of [`server_files::runtime_executable_in`] is enough. A copy
+///   that fails is recorded as damaged, so the downloaded copy is used instead.
+/// - A copy outside the app folder (the downloaded one in the components folder, which may live
+///   on another drive) has every server file hashed once per session before it is started.
+///
+/// A copy that fails is not started; it is checked again a minute later (Repair may have
+/// replaced it).
 #[derive(Default)]
 struct RuntimeCheck {
     verified: Option<PathBuf>,
     failed: Option<(PathBuf, Instant)>,
 }
 
+/// This build's version: a change means an app update, which re-hashes the installer's copy.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const VERIFIED_MARKER: &str = "runtime-verified.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct VerifiedMarker {
+    app_version: String,
+    dir: String,
+}
+
+fn marker_for(dir: &Path) -> VerifiedMarker {
+    VerifiedMarker {
+        app_version: APP_VERSION.to_string(),
+        dir: dir.display().to_string(),
+    }
+}
+
+/// The installer's copy in `dir` passed a full hash check under this app version.
+fn verified_marker_matches(state_dir: &Path, dir: &Path) -> bool {
+    std::fs::read_to_string(state_dir.join(VERIFIED_MARKER))
+        .ok()
+        .and_then(|t| serde_json::from_str::<VerifiedMarker>(&t).ok())
+        .is_some_and(|m| m == marker_for(dir))
+}
+
+fn write_verified_marker(state_dir: &Path, dir: &Path) {
+    if std::fs::create_dir_all(state_dir).is_ok() {
+        if let Ok(text) = serde_json::to_string_pretty(&marker_for(dir)) {
+            let _ = std::fs::write(state_dir.join(VERIFIED_MARKER), text);
+        }
+    }
+}
+
+/// The start check's result for one runtime executable, cached for the session; a failure is
+/// checked again a minute later (the person may have installed the VC++ redistributable).
+#[derive(Default)]
+struct StartGate {
+    passed: Option<PathBuf>,
+    failed: Option<(PathBuf, Instant, String)>,
+}
+
+impl StartGate {
+    /// `Ok` when `exe` may start; `Err(message)` while its start check fails.
+    fn allow(
+        &mut self,
+        exe: &Path,
+        logs: &Path,
+        check: &dyn Fn(&Path) -> StartCheck,
+    ) -> Result<(), String> {
+        if self.passed.as_deref() == Some(exe) {
+            return Ok(());
+        }
+        if let Some((path, at, message)) = &self.failed {
+            if path == exe && at.elapsed() < Duration::from_secs(60) {
+                return Err(message.clone());
+            }
+        }
+        let started = Instant::now();
+        let verdict = check(exe);
+        log_line(
+            logs,
+            &format!(
+                "start check of {} took {} ms: {verdict:?}",
+                exe.display(),
+                started.elapsed().as_millis()
+            ),
+        );
+        match start_check_message(&verdict) {
+            None => {
+                self.passed = Some(exe.to_path_buf());
+                self.failed = None;
+                Ok(())
+            }
+            Some(message) => {
+                self.failed = Some((exe.to_path_buf(), Instant::now(), message.clone()));
+                Err(message)
+            }
+        }
+    }
+}
+
+/// One line in `logs\runtime.log` (start checks; capped at 1 MB, then a fresh file).
+fn log_line(logs: &Path, line: &str) {
+    use std::io::Write;
+    if std::fs::create_dir_all(logs).is_err() {
+        return;
+    }
+    let path = logs.join("runtime.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "{secs} {line}");
+    }
+}
+
 /// Message shown while the downloaded runtime fails its hash check.
 pub const RUNTIME_DAMAGED: &str =
     "Some answer engine files are damaged. Open Components and choose Repair.";
+
+/// Where the runtime check keeps its marker, and where it records a damaged installer copy.
+struct CheckPlaces<'a> {
+    /// `<data root>\state` (`None`: hash the installer's copy at every start).
+    state_dir: Option<&'a Path>,
+    /// The components folder (`None`: a damaged installer copy is not recorded).
+    layout: Option<&'a Layout>,
+}
 
 impl RuntimeCheck {
     fn allow(
@@ -267,12 +491,10 @@ impl RuntimeCheck {
         c: &Component,
         exe: &Path,
         app_dir: Option<&Path>,
+        places: &CheckPlaces<'_>,
         keep_going: &dyn Fn() -> bool,
     ) -> Option<PathBuf> {
-        let installed = app_dir
-            .and_then(|app| server_files::installed_dir(c, app))
-            .is_some_and(|dir| exe.starts_with(dir));
-        if installed || self.verified.as_deref() == Some(exe) {
+        if self.verified.as_deref() == Some(exe) {
             return Some(exe.to_path_buf());
         }
         if let Some((path, at)) = &self.failed {
@@ -280,15 +502,32 @@ impl RuntimeCheck {
                 return None;
             }
         }
+        let installed = app_dir
+            .and_then(|app| server_files::installed_dir(c, app))
+            .filter(|dir| exe.starts_with(dir));
+        if let (Some(dir), Some(state)) = (&installed, places.state_dir) {
+            if verified_marker_matches(state, dir) {
+                self.failed = None;
+                self.verified = Some(exe.to_path_buf());
+                return Some(exe.to_path_buf());
+            }
+        }
         let dir = exe.parent()?;
         match server_files::verify_dir(dir, c, keep_going) {
             Ok(()) => {
+                if let (Some(dir), Some(state)) = (&installed, places.state_dir) {
+                    write_verified_marker(state, dir);
+                }
                 self.failed = None;
                 self.verified = Some(exe.to_path_buf());
                 Some(exe.to_path_buf())
             }
             Err(_) if !keep_going() => None,
-            Err(_) => {
+            Err(bad) => {
+                if let (Some(dir), Some(layout)) = (&installed, places.layout) {
+                    // The downloaded copy is used instead, and Repair can fetch one.
+                    server_files::record_damage(layout, dir, &bad);
+                }
                 self.failed = Some((exe.to_path_buf(), Instant::now()));
                 None
             }
@@ -316,7 +555,7 @@ fn sleep_unless_stopped(rt: &Runtime, total: Duration) {
 fn run(rt: Arc<Runtime>) {
     let hw = msd_hw::probe();
     let history = tier::load_history(&rt.data_root);
-    let (choice, next) = tier::choose_tier(&hw, &history, false);
+    let (choice, next) = tier::choose_tier_by(&hw, &history, false, &gpu_denied);
     let _ = tier::save_history(&rt.data_root, &next);
     if let Ok(mut t) = rt.tier.lock() {
         *t = Some(choice.clone());
@@ -335,23 +574,67 @@ fn run(rt: Arc<Runtime>) {
     }
 
     let mut runtime_check = RuntimeCheck::default();
+    let mut start_gate = StartGate::default();
+    let state_dir = tier::state_dir(&rt.data_root);
 
     while !stopped(&rt) {
-        let exe = manifest.by_role(Role::Runtime).and_then(|c| {
-            let exe = server_files::runtime_executable_in(c, &layout, app_dir.as_deref())?;
-            runtime_check.allow(c, &exe, app_dir.as_deref(), &|| !stopped(&rt))
-        });
+        let places = CheckPlaces {
+            state_dir: Some(&state_dir),
+            layout: Some(&layout),
+        };
+        // A component the signed manifest blocks is not started, and a running one stops
+        // (plan 7.5). Nothing is blocked while the manifest key is the operator's pending step.
+        let blocked = |role: Role| {
+            manifest
+                .by_role(role)
+                .is_some_and(|c| msd_components::remote::is_blocked(&c.id))
+        };
+        let runtime_blocked = blocked(Role::Runtime);
+        let (embed_blocked, chat_blocked) = (
+            runtime_blocked || blocked(Role::Embed),
+            runtime_blocked || blocked(Role::Chat),
+        );
+        if embed_blocked && take_and_stop(&rt.embed) {
+            models().set_embedder(None);
+        }
+        if chat_blocked && take_and_stop(&rt.chat) {
+            models().set_chat(None);
+        }
+        let exe = manifest
+            .by_role(Role::Runtime)
+            .filter(|_| !runtime_blocked)
+            .and_then(|c| {
+                let exe = server_files::runtime_executable_in(c, &layout, app_dir.as_deref())?;
+                runtime_check.allow(c, &exe, app_dir.as_deref(), &places, &|| !stopped(&rt))
+            });
         if runtime_check.failed.is_some() {
             set_message(&rt, Some(RUNTIME_DAMAGED.into()));
         }
+        // Plan 7.7: the import tables and `--version` before anything starts.
+        let exe = match exe {
+            Some(exe) if !stopped(&rt) => {
+                match start_gate.allow(&exe, &logs, &startcheck::check_runtime) {
+                    Ok(()) => Some(exe),
+                    Err(message) => {
+                        set_message(&rt, Some(message));
+                        sleep_unless_stopped(&rt, Duration::from_secs(5));
+                        continue;
+                    }
+                }
+            }
+            other => other,
+        };
         let embed_c = manifest
             .by_role(Role::Embed)
-            .filter(|c| quick_ready(c, &layout));
+            .filter(|c| !embed_blocked && quick_ready(c, &layout));
         let chat_c = manifest
             .by_role(Role::Chat)
-            .filter(|c| quick_ready(c, &layout));
+            .filter(|c| !chat_blocked && quick_ready(c, &layout));
         if exe.is_none() && runtime_check.failed.is_none() {
             set_message(&rt, Some(STILL_DOWNLOADING.into()));
+        }
+        if embed_blocked || chat_blocked {
+            set_message(&rt, Some(COMPONENT_BLOCKED.into()));
         }
 
         // Embeddings: resident on the CPU.
@@ -430,6 +713,7 @@ fn run(rt: Arc<Runtime>) {
                     chat_model_id(c),
                     choice.tier.chat_ctx(),
                 ));
+                seed_prompt_speeds(&chat, &rt.data_root, &chat_model_id(c));
                 if plan.benchmark.is_some() {
                     rt.benchmarking.store(true, Ordering::SeqCst);
                 }
@@ -490,6 +774,27 @@ fn run(rt: Arc<Runtime>) {
             }
         }
         sleep_unless_stopped(&rt, Duration::from_secs(5));
+    }
+}
+
+/// The stored benchmark's prompt speeds (per device) start the slot-free window after a Stop
+/// before this session measures its own.
+fn seed_prompt_speeds(chat: &LlamaChat, data_root: &Path, model_id: &str) {
+    let Some(file) = bench::load(data_root) else {
+        return;
+    };
+    for r in file.results.iter().filter(|r| r.model_id == model_id) {
+        let device = if r.device == "gpu" {
+            Device::Gpu(r.runtime_device.clone())
+        } else {
+            Device::Cpu
+        };
+        chat.seed_prompt_speed(&device, f64::from(r.pp_tps));
+        if !device.is_gpu() {
+            // One prompt batch about 1.5 s on this processor, so a Stop returns in time (R3-N6).
+            chat.server()
+                .set_cpu_chat_batch(Some(crate::launch::cpu_chat_batch_for(f64::from(r.pp_tps))));
+        }
     }
 }
 
@@ -790,6 +1095,10 @@ mod tests {
             (crate::supervisor::CRASHED.to_string(), "crashed"),
             (STILL_DOWNLOADING.to_string(), "downloading"),
             (RUNTIME_DAMAGED.to_string(), "damaged"),
+            (MISSING_VC_RUNTIME.to_string(), "missing_vc_runtime"),
+            (START_CHECK_FAILED.to_string(), "start_failed"),
+            (COMPONENT_BLOCKED.to_string(), "component_blocked"),
+            (StartError::Stopped.user_message(), "stopped"),
             ("Something new".to_string(), "other"),
         ];
         for (message, kind) in cases {
@@ -809,26 +1118,97 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // A swapped server: right names, wrong bytes.
         std::fs::write(dir.join(&exe_name), b"not the pinned server").unwrap();
+        let none = CheckPlaces {
+            state_dir: None,
+            layout: None,
+        };
         let mut check = RuntimeCheck::default();
-        assert_eq!(check.allow(&c, &dir.join(&exe_name), None, &|| true), None);
+        assert_eq!(
+            check.allow(&c, &dir.join(&exe_name), None, &none, &|| true),
+            None
+        );
         assert!(check.failed.is_some());
         // Within a minute it is not hashed again.
-        assert_eq!(check.allow(&c, &dir.join(&exe_name), None, &|| true), None);
-        // The installer's copy in the app folder is trusted without hashing here.
+        assert_eq!(
+            check.allow(&c, &dir.join(&exe_name), None, &none, &|| true),
+            None
+        );
+        // The installer's copy in the app folder is trusted on the marker of this app version;
+        // without it (an install or an update) it is hashed, and a bad one is recorded.
         let app = dir.join("app");
         let installed = server_files::installed_dir(&c, &app).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join(&exe_name), b"not the pinned server").unwrap();
+        let state = dir.join("state");
+        let layout = Layout::new(dir.join("components"));
+        let places = CheckPlaces {
+            state_dir: Some(&state),
+            layout: Some(&layout),
+        };
+        let mut fresh = RuntimeCheck::default();
+        assert_eq!(
+            fresh.allow(&c, &installed.join(&exe_name), Some(&app), &places, &|| {
+                true
+            }),
+            None
+        );
+        // The damage note makes the app use the downloaded copy (and Verify offers a download).
+        assert!(layout
+            .root
+            .join("runtime")
+            .join(".installed-copy-damaged.json")
+            .is_file());
+        // The marker of this version: trusted without hashing (sizes were checked before).
+        write_verified_marker(&state, &installed);
         let mut trusted = RuntimeCheck::default();
         assert!(trusted
-            .allow(&c, &installed.join(&exe_name), Some(&app), &|| true)
+            .allow(&c, &installed.join(&exe_name), Some(&app), &places, &|| {
+                true
+            })
             .is_some());
-        // The real pinned build passes (when this PC has it).
+        // An update changes the version in the marker: hashed again.
+        let old = VerifiedMarker {
+            app_version: "0.0.0-old".into(),
+            dir: installed.display().to_string(),
+        };
+        std::fs::write(
+            state.join(VERIFIED_MARKER),
+            serde_json::to_string(&old).unwrap(),
+        )
+        .unwrap();
+        assert!(!verified_marker_matches(&state, &installed));
+        let mut updated = RuntimeCheck::default();
+        assert_eq!(
+            updated.allow(&c, &installed.join(&exe_name), Some(&app), &places, &|| {
+                true
+            }),
+            None
+        );
+        // The real pinned build passes (when this PC has it), and as an installer copy it
+        // leaves this version's marker.
         let real = Path::new(r"D:\msd-dev-data\components\runtime\llama-b13465");
         if real.join(&exe_name).is_file() {
             let mut ok = RuntimeCheck::default();
             assert!(ok
-                .allow(&c, &real.join(&exe_name), None, &|| true)
+                .allow(&c, &real.join(&exe_name), None, &none, &|| true)
                 .is_some());
             assert!(ok.failed.is_none());
+            let as_app = real.parent().unwrap().parent().unwrap();
+            let real_state = dir.join("real-state");
+            let mut first = RuntimeCheck::default();
+            assert!(first
+                .allow(
+                    &c,
+                    &real.join(&exe_name),
+                    Some(as_app),
+                    &CheckPlaces {
+                        state_dir: Some(&real_state),
+                        layout: None
+                    },
+                    &|| true
+                )
+                .is_some());
+            assert!(verified_marker_matches(&real_state, real));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -877,6 +1257,21 @@ mod tests {
         let embed = m.by_role(Role::Embed).unwrap();
         assert_eq!(embed_model_id(embed), "embeddinggemma-2-Q8_0-2188ac1d");
         assert_eq!(chat_model_id(m.by_role(Role::Chat).unwrap()), "Qwen3.5-2B");
+    }
+
+    #[test]
+    fn the_extra_gpu_denylist_joins_the_compiled_one() {
+        let gpu = msd_types::api::GpuInfo {
+            name: "Test GPU".into(),
+            vendor_id: 0x1234,
+            discrete: true,
+            ..Default::default()
+        };
+        assert!(!gpu_denied(&gpu));
+        set_gpu_deny_check(Some(Arc::new(|g| g.vendor_id == 0x1234)));
+        assert!(gpu_denied(&gpu));
+        set_gpu_deny_check(None);
+        assert!(!gpu_denied(&gpu));
     }
 
     #[test]

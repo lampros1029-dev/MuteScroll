@@ -74,6 +74,11 @@ pub fn running(kind: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// The kinds of work running now (one entry per piece of work).
+pub fn running_kinds() -> Vec<&'static str> {
+    KINDS.lock().map(|kinds| kinds.clone()).unwrap_or_default()
+}
+
 /// True while downloads or answers run (the cases where closing the window hides it).
 pub fn keeps_running_in_tray() -> bool {
     KINDS

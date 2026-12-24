@@ -4,7 +4,10 @@
 #
 #   pwsh -NoProfile -File scripts/release/build-installer.ps1 [-TargetDir D:\msd-targets\package]
 #        [-Stage D:\msd-tmp\package\stage] [-RuntimeZip <zip> | -RuntimeDir <dir>]
-#        [-BundleOnly -CargoArtifacts <cargo json messages>]
+#        [-BundleOnly -CargoArtifacts <cargo json messages>] [-Version <x.y.z>] [-UseMsvc]
+#
+# -UseMsvc builds with the Visual Studio toolchain already on PATH (GitHub's windows-2025 runner,
+# .github/workflows/desktop-installer.yml) instead of the dev PC's LLVM + xwin environment.
 #
 # -BundleOnly packages the app and bridge already built in the target dir (`tauri bundle`, no UI or
 # cargo build). Used when another crate in the shared tree is mid-edit: the release binaries from
@@ -22,12 +25,19 @@ param(
   # the local installer has no VC++ DLLs and needs the VC++ runtime on the PC (release builds pass it).
   [string]$VcRedistDir = "",
   [switch]$BundleOnly,
-  [string[]]$CargoArtifacts = @()
+  [string[]]$CargoArtifacts = @(),
+  [string]$Version = "",
+  [switch]$UseMsvc
 )
+if ($Version -and $Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw "-Version must look like 1.2.3 or 1.2.3-beta.1" }
 $ErrorActionPreference = "Stop"
 $desktop = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $desktop
-. (Join-Path $desktop "scripts\dev-env-xwin.ps1") -TargetDir $TargetDir
+if ($UseMsvc) {
+  $env:CARGO_TARGET_DIR = $TargetDir
+} else {
+  . (Join-Path $desktop "scripts\dev-env-xwin.ps1") -TargetDir $TargetDir
+}
 if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = "3" }
 New-Item -ItemType Directory -Force $Stage | Out-Null
 
@@ -63,6 +73,12 @@ if ($RuntimeDir) { $prepare += @("--runtime-dir", $RuntimeDir) }
 if ($VcRedistDir) { $prepare += @("--vc-redist-dir", $VcRedistDir, "--require-runtime") }
 Invoke-Step "prepare bundle" { node @prepare }
 
+if ($Version) {
+  # The overlay is merged over src-tauri/tauri.conf.json by `tauri bundle/build --config`.
+  node -e "const fs=require('fs');const f=process.argv[1];const o=JSON.parse(fs.readFileSync(f,'utf8'));o.version=process.argv[2];fs.writeFileSync(f,JSON.stringify(o,null,2)+'\n')" "$Stage\tauri.release.json" $Version
+  if ($LASTEXITCODE -ne 0) { throw "could not set the version in $Stage\tauri.release.json" }
+  Write-Host "    installer version set to $Version in the stage overlay"
+}
 $overlay = Get-Content "$Stage\tauri.release.json" -Raw | ConvertFrom-Json
 $runtimeStage = $overlay.bundle.resources.PSObject.Properties | Where-Object { $_.Value -like "runtime/*" } | Select-Object -First 1
 $notices = @("scripts/release/third-party-notices.mjs", "--out", "$Stage\THIRD_PARTY_NOTICES.txt")
@@ -76,9 +92,9 @@ if ($BundleOnly) {
   Invoke-Step "tauri build (NSIS)" { npx --prefix ui tauri build --bundles nsis --config "$Stage\tauri.release.json" }
 }
 
-$setup = Get-ChildItem (Join-Path $TargetDir "release\bundle\nsis") -Filter "*-setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if (-not $setup) { throw "no installer under $TargetDir\release\bundle\nsis" }
-$version = node -e "import('./scripts/release/lib.mjs').then(m => console.log(m.appVersion()))"
+$version = if ($Version) { $Version } else { node -e "import('./scripts/release/lib.mjs').then(m => console.log(m.appVersion()))" }
+$setup = Get-ChildItem (Join-Path $TargetDir "release\bundle\nsis") -Filter "*_$($version)_*-setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $setup) { throw "no $version installer under $TargetDir\release\bundle\nsis" }
 # Release-style assets: the installer renamed without spaces, THIRD_PARTY_NOTICES.txt, SHA256SUMS
 # (and latest.json only when an updater signature exists, which needs the operator's keys, D16).
 Invoke-Step "release assets" {

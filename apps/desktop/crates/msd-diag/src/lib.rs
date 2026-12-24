@@ -1,9 +1,11 @@
 //! Local diagnostics. Nothing uploads and nothing opens mail (D20 override).
 
 pub mod bundle;
+pub mod crashdump;
 pub mod location;
 pub mod logs;
 pub mod redact;
+pub mod reg;
 pub mod safemode;
 pub mod selftest;
 pub mod system;

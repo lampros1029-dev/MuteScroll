@@ -6,11 +6,20 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 const JOURNAL: &str = "startups.json";
 const KEEP: usize = 3;
+/// A start that is not healthy this many seconds after launch counts as failed (plan 7.5).
+pub const HEALTHY_WITHIN_SECS: u64 = 60;
+
+/// The journal folder the crash handlers write to (set once by the app at launch).
+static CRASH_JOURNAL: OnceLock<PathBuf> = OnceLock::new();
+/// This run's crash was recorded already.
+static CRASH_RECORDED: AtomicBool = AtomicBool::new(false);
 
 pub fn should_enter_safe_mode(failed_starts_in_last_three: u8, flag: bool) -> bool {
     flag || failed_starts_in_last_three >= 2
@@ -122,6 +131,55 @@ pub fn mark_started(state_dir: &Path) {
     write(state_dir, &journal);
 }
 
+/// Call when this start missed [`HEALTHY_WITHIN_SECS`]: it counts as failed now, not only at
+/// the next launch.
+pub fn mark_failed(state_dir: &Path) {
+    let mut journal = read(state_dir);
+    if !journal.pending {
+        return;
+    }
+    journal.pending = false;
+    push(&mut journal.history, "failed");
+    write(state_dir, &journal);
+}
+
+/// This run crashed (a native crash or a Rust panic): its start counts as failed, also when it
+/// had been counted as good already.
+pub fn mark_crashed(state_dir: &Path) {
+    let mut journal = read(state_dir);
+    if journal.pending {
+        journal.pending = false;
+        push(&mut journal.history, "failed");
+    } else if let Some(last) = journal.history.last_mut() {
+        *last = "failed".to_string();
+    } else {
+        push(&mut journal.history, "failed");
+    }
+    write(state_dir, &journal);
+}
+
+/// Where [`record_crash`] writes (the app's `state` folder). Set once, at launch.
+pub fn set_crash_journal(state_dir: &Path) {
+    let _ = CRASH_JOURNAL.set(state_dir.to_path_buf());
+}
+
+/// Called by the panic hook and the native crash filter: mark this run's start as failed, once.
+pub fn record_crash() {
+    let Some(dir) = CRASH_JOURNAL.get() else {
+        return;
+    };
+    if CRASH_RECORDED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    mark_crashed(dir);
+}
+
+/// The last outcomes, oldest first (`ok` or `failed`), and whether a start is still running.
+pub fn history(state_dir: &Path) -> (Vec<String>, bool) {
+    let journal = read(state_dir);
+    (journal.history, journal.pending)
+}
+
 /// Call on a clean exit that happened before `mark_started` (for example `--self-test`).
 pub fn mark_clean_exit(state_dir: &Path) {
     let mut journal = read(state_dir);
@@ -173,6 +231,51 @@ mod tests {
         assert!(begin_startup(&dir, true).safe_mode);
         mark_clean_exit(&dir);
         assert!(!begin_startup(&dir, false).previous_failed);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "msd-startup-{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn a_start_that_is_not_healthy_in_time_counts_as_failed_at_once() {
+        let dir = scratch("unhealthy");
+        assert!(!begin_startup(&dir, false).safe_mode);
+        mark_failed(&dir);
+        assert_eq!(history(&dir), (vec!["failed".to_string()], false));
+        // A late "started" after the deadline changes nothing.
+        mark_started(&dir);
+        assert_eq!(history(&dir).0, vec!["failed".to_string()]);
+        // The next start misses the deadline too: the one after it is in safe mode.
+        assert!(!begin_startup(&dir, false).safe_mode);
+        mark_failed(&dir);
+        let third = begin_startup(&dir, false);
+        assert!(third.safe_mode && !third.previous_failed);
+        assert_eq!(third.failed_recent, 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_crash_after_a_good_start_still_counts_as_a_failed_start() {
+        let dir = scratch("crashed");
+        begin_startup(&dir, false);
+        mark_started(&dir);
+        mark_crashed(&dir);
+        assert_eq!(history(&dir), (vec!["failed".to_string()], false));
+        // A crash before "started" is one failure, not two.
+        begin_startup(&dir, false);
+        mark_crashed(&dir);
+        assert_eq!(history(&dir).0, vec!["failed", "failed"]);
+        assert!(begin_startup(&dir, false).safe_mode);
+        // The handlers do nothing until the app names its journal folder.
+        record_crash();
         let _ = fs::remove_dir_all(dir);
     }
 }

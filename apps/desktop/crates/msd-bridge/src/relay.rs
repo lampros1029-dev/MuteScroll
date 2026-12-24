@@ -121,6 +121,7 @@ mod pipe {
     ) -> Result<NamedPipeClient, String> {
         let started = Instant::now();
         let mut launched = false;
+        let mut gate = crate::handover::LaunchGate::new(&crate::config::data_root());
         loop {
             match ClientOptions::new().open(&config.pipe_name) {
                 Ok(client) => {
@@ -131,7 +132,13 @@ mod pipe {
                     // Every instance is busy; the app creates the next one right away.
                 }
                 Err(error) if error.raw_os_error() == Some(2) => {
-                    if !launched && config.launch && started.elapsed() >= launch_after {
+                    // While the installer runs (an update), the app is not started: it would
+                    // hold files the installer replaces. The next pass starts it once setup ends.
+                    // The app's handover marker covers the gap before the installer's mutex.
+                    let may_launch =
+                        gate.may_launch(crate::win::setup_running(), std::time::SystemTime::now());
+                    if !launched && config.launch && started.elapsed() >= launch_after && may_launch
+                    {
                         let Some(exe) = config.app_exe() else {
                             return Err(NOT_INSTALLED_MESSAGE.to_string());
                         };

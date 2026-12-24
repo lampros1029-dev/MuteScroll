@@ -51,6 +51,32 @@ pub fn quantize_scaled(values: &[f32]) -> (Vec<i8>, f32) {
     (quantized, scale)
 }
 
+/// IEEE 754 binary16 bits → f32 (schema v2 stored full vectors as f16; the v3 migration reads
+/// them once to convert to int8).
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x03ff) as u32;
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut e: i32 = 127 - 15 + 1;
+            let mut m = mant;
+            while m & 0x0400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | ((e as u32) << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
 /// Deterministic stand-in encoder used until EmbeddingGemma-2 is on disk.
 pub fn hash_embed(text: &str) -> Vec<f32> {
     let mut values = vec![0.0f32; EMBED_DIMS];

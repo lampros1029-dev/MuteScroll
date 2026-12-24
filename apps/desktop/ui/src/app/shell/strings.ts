@@ -37,6 +37,7 @@ const en = {
   statusFailed: "A download needs attention",
   statusFooter: "Status",
   statusWaiting: "Downloads wait for internet",
+  statusMetered: "Downloads wait for your OK on this metered connection",
   statusOffline: "Offline mode is on",
   statusPausedMeter: "Paused · {pct}%",
   statusImporting: "Adding {done} of {total}",
@@ -127,6 +128,7 @@ const en = {
   homeChatbotGettingReady: "Answers are getting ready · {pct}%. You can search now.",
   homeChatbotNeedsDownload: "Answers need a download. Search works now.",
   homeChatbotPaused: "The answer model download is paused. Search works now.",
+  homeChatbotMetered: "Answers wait for your OK to download on this metered connection. Search works now.",
   homeChatbotVerifying: "Answers are getting ready · checking the downloaded file. You can search now.",
   homeChatbotFailed: "The answer model download stopped. Search works now.",
   homeChatbotStarting: "The answer model is starting on this PC. You can search now.",
@@ -257,7 +259,7 @@ const en = {
   setProxyInvalid: "Use an address that starts with http://, https:// or socks5://, without a user name or password.",
   setPrivacy: "Privacy",
   setPrivacyBody:
-    "What leaves this PC: the update check sends the app version only, and downloads come from the hosts shown in Components. Transcripts, questions and answers stay here.",
+    "What leaves this PC: the update check (mutescroll.xyz, or its copy on github.com) sends the app version only; updates download from github.com, and other downloads come from the hosts shown in Components. Transcripts, questions and answers stay here.",
   setHelpRepair: "Help and repair",
   setOpenRepair: "Open Repair",
   setOpenHelp: "Open Help",
@@ -334,6 +336,7 @@ const el: ShellStrings = {
   statusFailed: "Μια λήψη χρειάζεται προσοχή",
   statusFooter: "Κατάσταση",
   statusWaiting: "Οι λήψεις περιμένουν σύνδεση",
+  statusMetered: "Οι λήψεις περιμένουν την έγκρισή σου σε σύνδεση με χρέωση δεδομένων",
   statusOffline: "Λειτουργία εκτός σύνδεσης",
   statusPausedMeter: "Σε παύση · {pct}%",
   statusImporting: "Προσθήκη {done} από {total}",
@@ -431,6 +434,8 @@ const el: ShellStrings = {
   homeChatbotNeedsDownload: "Οι απαντήσεις χρειάζονται λήψη. Η αναζήτηση λειτουργεί ήδη.",
   homeChatbotPaused:
     "Η λήψη του μοντέλου απαντήσεων είναι σε παύση. Η αναζήτηση λειτουργεί ήδη.",
+  homeChatbotMetered:
+    "Οι απαντήσεις περιμένουν την έγκρισή σου για λήψη σε σύνδεση με χρέωση δεδομένων. Η αναζήτηση λειτουργεί ήδη.",
   homeChatbotVerifying: "Οι απαντήσεις ετοιμάζονται · έλεγχος του αρχείου που κατέβηκε. Μπορείς ήδη να κάνεις αναζήτηση.",
   homeChatbotFailed: "Η λήψη του μοντέλου απαντήσεων σταμάτησε. Η αναζήτηση λειτουργεί ήδη.",
   homeChatbotStarting: "Το μοντέλο απαντήσεων ξεκινά σε αυτόν τον υπολογιστή. Μπορείς ήδη να κάνεις αναζήτηση.",
@@ -573,7 +578,7 @@ const el: ShellStrings = {
     "Χρησιμοποίησε διεύθυνση που ξεκινά με http://, https:// ή socks5://, χωρίς όνομα χρήστη ή κωδικό.",
   setPrivacy: "Απόρρητο",
   setPrivacyBody:
-    "Τι φεύγει από αυτόν τον υπολογιστή: ο έλεγχος ενημερώσεων στέλνει μόνο την έκδοση της εφαρμογής και οι λήψεις έρχονται από τους διακομιστές που φαίνονται στα Στοιχεία. Οι απομαγνητοφωνήσεις, οι ερωτήσεις και οι απαντήσεις μένουν εδώ.",
+    "Τι φεύγει από αυτόν τον υπολογιστή: ο έλεγχος ενημερώσεων (mutescroll.xyz ή το αντίγραφό του στο github.com) στέλνει μόνο την έκδοση της εφαρμογής· οι ενημερώσεις κατεβαίνουν από το github.com και οι άλλες λήψεις έρχονται από τους διακομιστές που φαίνονται στα Στοιχεία. Οι απομαγνητοφωνήσεις, οι ερωτήσεις και οι απαντήσεις μένουν εδώ.",
   setHelpRepair: "Βοήθεια και επισκευή",
   setOpenRepair: "Άνοιγμα επισκευής",
   setOpenHelp: "Άνοιγμα βοήθειας",

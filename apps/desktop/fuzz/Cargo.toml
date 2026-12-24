@@ -1,0 +1,101 @@
+# cargo-fuzz targets for the transcript parsers and text normalization (ULTRAPLAN 9.1, R3-M7).
+# Its own workspace: the main workspace (apps/desktop/Cargo.toml) never builds it.
+#
+#   CI (Linux, nightly):  cargo +nightly fuzz run <target> -- -max_total_time=60
+#   Any PC (stable):      cargo test --no-default-features   (runs every target over the seeds)
+#
+# Targets are listed in fuzz/README.md. Seeds come from crates/msd-ingest/tests/fixtures/exports
+# (scripts: fuzz/seed-corpus.mjs), so no fixture is copied here.
+[package]
+name = "msd-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+# libFuzzer is linked only for `cargo fuzz` (it needs nightly and a C++ compiler); the seed tests
+# build without it.
+default = ["libfuzzer"]
+libfuzzer = ["libfuzzer-sys/link_libfuzzer"]
+
+[dependencies]
+libfuzzer-sys = { version = "=0.4.13", default-features = false }
+msd-ingest = { path = "../crates/msd-ingest" }
+msd-types = { path = "../crates/msd-types" }
+msd-normalize = { path = "../crates/msd-normalize" }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[lib]
+name = "msd_fuzz"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ingest_bytes"
+path = "fuzz_targets/ingest_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "txt"
+path = "fuzz_targets/txt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "markdown_api"
+path = "fuzz_targets/markdown_api.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "markdown_copy"
+path = "fuzz_targets/markdown_copy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "srt"
+path = "fuzz_targets/srt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vtt"
+path = "fuzz_targets/vtt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "docx"
+path = "fuzz_targets/docx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "normalize"
+path = "fuzz_targets/normalize.rs"
+test = false
+doc = false
+bench = false

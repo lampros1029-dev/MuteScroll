@@ -40,3 +40,10 @@ windows-sys = { version = "=0.61.2", features = [
 [dev-dependencies]
 msd-mcp = { path = "../msd-mcp", default-features = false }
 tokio = { version = "=1.54.2", features = ["rt-multi-thread", "process"] }
+
+# The Node spawn test looks for a console window owned by the bridge (EnumWindows).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "=0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+] }

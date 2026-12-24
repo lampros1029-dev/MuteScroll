@@ -18,7 +18,7 @@ import {
 } from "react";
 import type { CommandName } from "../../ipc/bindings";
 import { EVENTS } from "../../ipc/bindings";
-import { errorText, inTauri, invokeCommand, listenEvent } from "../../ipc/client";
+import { errorText, inTauri, invokeCommand, invokeOptional, listenEvent } from "../../ipc/client";
 import {
   applyProgress,
   isBusy,
@@ -57,6 +57,11 @@ type ComponentsState = {
   /** Uses a model file from disk; with `path` null the core opens its own file dialog. */
   importFile: (id: string, path: string | null) => Promise<boolean>;
   clearError: () => void;
+  /** "Wait for Wi-Fi" on a metered connection: remembered until the app closes (UX3-10). */
+  meteredDeferred: boolean;
+  deferMetered: () => void;
+  /** "Download now" on a metered connection: every held row starts (`components_allow_metered`). */
+  allowMetered: () => Promise<void>;
 };
 
 const ComponentsContext = createContext<ComponentsState | null>(null);
@@ -71,6 +76,7 @@ export function ComponentsProvider({ children }: { children: ReactNode }) {
   // preview polls on this, not on event-driven rows, so a progress event
   // never starts a poll that would overwrite it.
   const [listBusy, setListBusy] = useState(false);
+  const [meteredDeferred, setMeteredDeferred] = useState(false);
   const meter = useRef(new ThroughputMeter());
   const rowsRef = useRef<ComponentRow[]>([]);
 
@@ -233,6 +239,16 @@ export function ComponentsProvider({ children }: { children: ReactNode }) {
     [refresh],
   );
 
+  const allowMetered = useCallback(async () => {
+    setMeteredDeferred(false);
+    try {
+      await invokeOptional("components_allow_metered");
+    } catch {
+      // The rows keep waiting; the question stays.
+    }
+    await refresh();
+  }, [refresh]);
+
   const value = useMemo<ComponentsState>(
     () => ({
       rows,
@@ -247,8 +263,11 @@ export function ComponentsProvider({ children }: { children: ReactNode }) {
       moveTo,
       importFile,
       clearError: () => setError(null),
+      meteredDeferred,
+      deferMetered: () => setMeteredDeferred(true),
+      allowMetered,
     }),
-    [rows, loaded, error, refresh, run, startMany, pauseAll, resumeAll, moveTo, importFile],
+    [rows, loaded, error, refresh, run, startMany, pauseAll, resumeAll, moveTo, importFile, meteredDeferred, allowMetered],
   );
 
   return <ComponentsContext.Provider value={value}>{children}</ComponentsContext.Provider>;

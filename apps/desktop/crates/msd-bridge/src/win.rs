@@ -29,6 +29,30 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// The named mutex the MuteScroll Desktop installer holds while it runs (`installer/hooks.nsh`).
+pub const SETUP_MUTEX: &str = "Local\\MuteScrollDesktopSetup";
+
+/// True while a mutex named `name` exists in this session (the installer is running).
+pub fn mutex_exists(name: &str) -> bool {
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name = wide(name);
+    // SAFETY: a NUL-terminated name; the handle, when one is returned, is closed at once.
+    unsafe {
+        let handle = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
+        if handle.is_null() {
+            return false;
+        }
+        CloseHandle(handle);
+        true
+    }
+}
+
+/// The MuteScroll Desktop installer is running: the bridge must not start the app meanwhile,
+/// or the installer finds its files in use (an upgrade while an assistant holds the bridge).
+pub fn setup_running() -> bool {
+    mutex_exists(SETUP_MUTEX)
+}
+
 /// The current user's SID as a string (`S-1-5-21-…`).
 pub fn current_user_sid() -> io::Result<String> {
     // SAFETY: Win32 calls with API-sized buffers; handles and strings are released.
@@ -188,5 +212,35 @@ pub fn attach_parent_console() {
                 SetStdHandle(STD_ERROR_HANDLE, handle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_setup_mutex_is_seen_only_while_it_exists() {
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name = format!("Local\\MuteScrollDesktopSetupTest-{}", std::process::id());
+        assert!(!mutex_exists(&name));
+        let wide_name = wide(&name);
+        // SAFETY: a NUL-terminated name; the handle is closed below.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide_name.as_ptr()) };
+        assert!(!handle.is_null());
+        assert!(mutex_exists(&name));
+        // SAFETY: the handle from CreateMutexW above.
+        unsafe { CloseHandle(handle) };
+        assert!(!mutex_exists(&name));
+        assert_eq!(SETUP_MUTEX, "Local\\MuteScrollDesktopSetup");
+        // The installer creates the same name (installer/hooks.nsh).
+        let hooks = include_str!("../../../installer/hooks.nsh");
+        assert_eq!(
+            hooks
+                .matches(r#"CreateMutexW(p 0, i 0, w "Local\MuteScrollDesktopSetup")"#)
+                .count(),
+            2,
+            "installer and uninstaller hold the setup mutex"
+        );
     }
 }

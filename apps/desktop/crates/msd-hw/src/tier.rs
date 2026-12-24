@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use msd_types::api::GpuInfo;
 use serde::{Deserialize, Serialize};
 
+use crate::denylist::{self, DenyEntry};
 use crate::probe::HardwareProfile;
 
 pub const VRAM_MARGIN_MB: u64 = 1024;
@@ -89,17 +90,60 @@ pub fn free_vram_after_margin_mb(gpu: &GpuInfo) -> u64 {
 
 /// The discrete adapter with the most free VRAM.
 pub fn best_discrete(gpus: &[GpuInfo]) -> Option<(usize, u64)> {
+    best_discrete_allowed(gpus, &[])
+}
+
+/// The discrete adapter with the most free VRAM that `denied` does not list.
+pub fn best_discrete_allowed(gpus: &[GpuInfo], denied: &[DenyEntry]) -> Option<(usize, u64)> {
+    best_discrete_where(gpus, &|g| denylist::denied_by(g, denied).is_some())
+}
+
+/// The discrete adapter with the most free VRAM that `is_denied` lets through.
+pub fn best_discrete_where(
+    gpus: &[GpuInfo],
+    is_denied: &dyn Fn(&GpuInfo) -> bool,
+) -> Option<(usize, u64)> {
     gpus.iter()
         .enumerate()
         .filter(|(_, g)| g.discrete && !g.software)
+        .filter(|(_, g)| !is_denied(g))
         .map(|(i, g)| (i, free_vram_after_margin_mb(g)))
         .max_by_key(|(_, free)| *free)
 }
 
+/// Tier choice with the compiled-in [`denylist::GPU_DENYLIST`].
 pub fn choose_tier(
     hw: &HardwareProfile,
     history: &TierHistory,
     chat_opt_in_without_avx2: bool,
+) -> (TierChoice, TierHistory) {
+    choose_tier_with(
+        hw,
+        history,
+        chat_opt_in_without_avx2,
+        denylist::GPU_DENYLIST,
+    )
+}
+
+/// Tier choice; a discrete adapter on `denied` never gets T3.
+pub fn choose_tier_with(
+    hw: &HardwareProfile,
+    history: &TierHistory,
+    chat_opt_in_without_avx2: bool,
+    denied: &[DenyEntry],
+) -> (TierChoice, TierHistory) {
+    choose_tier_by(hw, history, chat_opt_in_without_avx2, &|g| {
+        denylist::denied_by(g, denied).is_some()
+    })
+}
+
+/// Tier choice; a discrete adapter `is_denied` accepts never gets T3 (the compiled-in list and,
+/// once it exists, the signed manifest's `gpu_denylist`).
+pub fn choose_tier_by(
+    hw: &HardwareProfile,
+    history: &TierHistory,
+    chat_opt_in_without_avx2: bool,
+    is_denied: &dyn Fn(&GpuInfo) -> bool,
 ) -> (TierChoice, TierHistory) {
     let ram_gb = hw.ram_total_mb as f64 / 1024.0;
     let mut next = history.clone();
@@ -120,8 +164,16 @@ pub fn choose_tier(
         let gpu = if hw.emulated || history.force_cpu {
             None
         } else {
-            best_discrete(&hw.gpus)
+            best_discrete_where(&hw.gpus, is_denied)
         };
+        // The best card is on the denylist (and no other card qualifies): say so.
+        let deny_note = gpu.is_none()
+            && !hw.emulated
+            && !history.force_cpu
+            && hw
+                .gpus
+                .iter()
+                .any(|g| g.discrete && !g.software && is_denied(g));
         let was_t3 = history.last_tier == Some(Tier::T3);
         let t3 = match gpu {
             Some((index, free)) if ram_gb >= 7.5 => {
@@ -149,6 +201,11 @@ pub fn choose_tier(
                     hw.gpus[index].name
                 ),
                 gpu: Some(index),
+            },
+            None if deny_note => TierChoice {
+                tier: if ram_gb >= 11.5 { Tier::T2 } else { Tier::T1 },
+                reason: "Answers run on the processor: this graphics card and driver have a known problem with the answer engine. A newer graphics driver may fix it.".into(),
+                gpu: None,
             },
             None if ram_gb >= 11.5 => TierChoice {
                 tier: Tier::T2,
@@ -213,6 +270,7 @@ mod tests {
             usage_mb: Some(usage_mb),
             discrete: true,
             software: false,
+            driver_version: Some("32.0.15.6094".into()),
         }
     }
 
@@ -226,6 +284,7 @@ mod tests {
             usage_mb: Some(100),
             discrete: false,
             software: false,
+            driver_version: Some("31.0.101.2111".into()),
         }
     }
 
@@ -330,6 +389,60 @@ mod tests {
             choose_tier(&arm, &TierHistory::default(), false).0.tier,
             Tier::T2
         );
+    }
+
+    #[test]
+    fn a_denied_card_and_driver_never_get_the_gpu_tier() {
+        let deny = [DenyEntry {
+            vendor_id: 0x10de,
+            device_id: Some(0x21c4),
+            driver_below: Some([32, 0, 15, 7000]),
+            reason: "test",
+        }];
+        let hw = pc(16, true, vec![gtx1660s(600)]);
+        let (choice, _) = choose_tier_with(&hw, &TierHistory::default(), false, &deny);
+        assert_eq!(choice.tier, Tier::T2);
+        assert_eq!(choice.gpu, None);
+        assert!(choice.reason.contains("known problem"), "{}", choice.reason);
+        // A newer driver is fine again.
+        let mut newer = gtx1660s(600);
+        newer.driver_version = Some("32.0.15.7216".into());
+        let (choice, _) = choose_tier_with(
+            &pc(16, true, vec![newer]),
+            &TierHistory::default(),
+            false,
+            &deny,
+        );
+        assert_eq!(choice.tier, Tier::T3);
+        // Another qualifying card is used instead of the denied one.
+        let mut other = gtx1660s(600);
+        other.device_id = 0x2504;
+        let (choice, _) = choose_tier_with(
+            &pc(16, true, vec![gtx1660s(600), other]),
+            &TierHistory::default(),
+            false,
+            &deny,
+        );
+        assert_eq!((choice.tier, choice.gpu), (Tier::T3, Some(1)));
+        // On 8 GB the processor tier is T1.
+        let (choice, _) = choose_tier_with(
+            &pc(8, true, vec![gtx1660s(600)]),
+            &TierHistory::default(),
+            false,
+            &deny,
+        );
+        assert_eq!(choice.tier, Tier::T1);
+        // The shipped list keeps this PC on T3.
+        assert_eq!(
+            choose_tier(&hw, &TierHistory::default(), false).0.tier,
+            Tier::T3
+        );
+        // Any other check (the signed manifest's list) works the same way.
+        let (choice, _) = choose_tier_by(&hw, &TierHistory::default(), false, &|g| {
+            g.vendor_id == 0x10de
+        });
+        assert_eq!(choice.tier, Tier::T2);
+        assert!(choice.reason.contains("known problem"));
     }
 
     #[test]

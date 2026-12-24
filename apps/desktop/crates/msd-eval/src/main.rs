@@ -26,7 +26,8 @@ fn main() {
     let result = match command {
         "run" => run(&args),
         "bench" => run_bench(&args),
-        _ => Err(format!("unknown command {command}; use run or bench")),
+        "cold" => run_cold(&args),
+        _ => Err(format!("unknown command {command}; use run, bench or cold")),
     };
     if let Err(err) = result {
         eprintln!("{err}");
@@ -159,6 +160,21 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(300);
     let report = bench::run(&dir, chunks, queries)?;
+    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    println!("{json}");
+    if let Some(out) = arg(args, "--json") {
+        std::fs::write(&out, &json).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// `msd-eval cold --dir DIR [--json OUT]`: first queries of a fresh process (evict the OS file
+/// cache before running it).
+fn run_cold(args: &[String]) -> Result<(), String> {
+    let dir = arg(args, "--dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(bench::default_dir);
+    let report = bench::cold(&dir, args.iter().any(|a| a == "--warm-first"))?;
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     println!("{json}");
     if let Some(out) = arg(args, "--json") {

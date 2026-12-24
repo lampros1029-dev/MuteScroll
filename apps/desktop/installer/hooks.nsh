@@ -236,6 +236,11 @@ Function MsdOnInit
     Quit
   ${EndIf}
 
+  ; While this installer runs, an assistant's bridge must not start the app again
+  ; (the app would hold files the installer replaces). The mutex lives until the
+  ; installer exits; msd-bridge checks it before it starts the app (win.rs SETUP_MUTEX).
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\MuteScrollDesktopSetup") p .r0'
+
   IfSilent msd_oninit_done
   ${GetParameters} $R0
   ClearErrors
@@ -292,6 +297,8 @@ Function un.MsdOnInit
   Push $1
   Push $2
   Push $3
+  ; Same mutex as the installer: a held bridge does not restart the app mid-uninstall.
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\MuteScrollDesktopSetup") p .r0'
   Call un.MsdResolveDataRoot
   StrCpy $3 0
   IfSilent msd_un_oninit_done

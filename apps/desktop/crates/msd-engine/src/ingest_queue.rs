@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use msd_index::{chunk_transcript, UpsertVerdict};
 use msd_ingest::docx::{looks_like_zip, zip_archive_each};
 use msd_ingest::{ingest_bytes, ingest_paste, IngestOutcome};
-use msd_types::api::ImportItem;
+use msd_types::api::{ImportItem, NearDuplicate, Transcript};
 use msd_types::{CanonicalTranscript, IngestReport};
 
 use crate::engine::Engine;
@@ -38,10 +38,12 @@ pub(crate) fn p95(values: &[u32]) -> u32 {
 }
 
 fn rejected(file: &str, reason: impl Into<String>) -> ImportItem {
+    let reason = reason.into();
     ImportItem {
         file: file.to_string(),
         verdict: "rejected".to_string(),
-        reason: Some(reason.into()),
+        reason_kind: Some(crate::kinds::import_reason_kind(&reason).to_string()),
+        reason: Some(reason),
         ..Default::default()
     }
 }
@@ -277,6 +279,7 @@ impl Engine {
             &serde_json::json!({ "verdict": verdict, "report": report }).to_string(),
         );
         if outcome.verdict != UpsertVerdict::Duplicate {
+            self.invalidate_query_cache();
             self.shared.signal.wake();
         }
         let transcript = self
@@ -292,8 +295,46 @@ impl Engine {
             injection_flag: report.injection_flag,
             transcript,
             reason: None,
+            reason_kind: None,
+            near_duplicate: outcome.near_duplicate.map(|near| NearDuplicate {
+                transcript_id: near.transcript_id,
+                title: near.title,
+                similarity: (near.similarity * 1000.0).round() / 1000.0,
+            }),
         };
         (item, Some(report))
+    }
+
+    /// "Merge them?" answered yes: fold `drop` into `keep` (memberships, missing job id, link
+    /// and creator), then delete `drop` everywhere. Returns `keep` as it is now.
+    pub fn merge_duplicate(&self, keep: &str, drop: &str) -> Result<Transcript, String> {
+        let removed = self.store()?.merge_transcripts(keep, drop)?;
+        self.shared.forget_chunks(&removed);
+        self.shared.refresh_chunk_total();
+        self.remove_source(drop);
+        // The source copy of `keep` carries the merged metadata (a rebuild keeps it).
+        let stored = self.store()?.get(keep)?;
+        if let Some(stored) = stored {
+            let _ = self.write_source(keep, &stored.transcript);
+        }
+        self.invalidate_query_cache();
+        self.transcript(keep)?
+            .ok_or_else(|| "This transcript is no longer in your library.".to_string())
+    }
+
+    /// "Merge them?" answered "Keep both": remember it, change nothing else.
+    pub fn keep_both(&self, a: &str, b: &str) -> Result<bool, String> {
+        if a == b {
+            return Err("Choose two different transcripts to merge.".to_string());
+        }
+        let store = self.store()?;
+        for id in [a, b] {
+            if store.transcript_row(id)?.is_none() {
+                return Err("This transcript is no longer in your library.".to_string());
+            }
+        }
+        store.record_near_decision(a, b, "keep_both")?;
+        Ok(true)
     }
 
     fn log(&self, file: &str, transcript_id: Option<&str>, json: &str) {
@@ -349,10 +390,12 @@ impl Engine {
                 continue;
             };
             let mut store = self.store()?;
-            store.upsert_detailed(transcript, None)?;
+            // Sources were kept apart on purpose: no near-duplicate merge on a rebuild.
+            store.upsert_checked(transcript, None, false)?;
             count += 1;
         }
         self.shared.refresh_chunk_total();
+        self.invalidate_query_cache();
         self.shared.signal.wake();
         Ok(count)
     }

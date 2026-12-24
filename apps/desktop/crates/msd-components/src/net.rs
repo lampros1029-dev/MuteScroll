@@ -32,7 +32,52 @@ pub struct NetConfig {
     pub reserve_bytes: Option<u64>,
     /// Retries of the same URL after a dropped connection, before the next mirror.
     pub retries_per_url: u32,
+    /// Ask before downloading on a metered connection (plan 7.6; Settings, on by default).
+    pub ask_on_metered: bool,
 }
+
+/// What Windows says the current internet connection costs (`NetworkCostType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetCost {
+    /// Unlimited data (most Wi-Fi and wired connections).
+    Unmetered,
+    /// A data limit or a per-byte price (mobile data, a hotspot, a connection the person marked
+    /// as metered in Windows), or roaming, or over the limit.
+    Metered,
+    /// Windows could not say (no connection, or the API failed): treated as unmetered.
+    Unknown,
+}
+
+impl NetCost {
+    pub fn key(self) -> &'static str {
+        match self {
+            NetCost::Unmetered => "unmetered",
+            NetCost::Metered => "metered",
+            NetCost::Unknown => "unknown",
+        }
+    }
+
+    /// From `NLM_CONNECTION_COST` flags (`INetworkCostManager::GetCost`): unrestricted is 0x1,
+    /// fixed 0x2, variable 0x4, over the data limit 0x10000, congested 0x20000, roaming 0x40000,
+    /// approaching the data limit 0x80000.
+    pub fn from_nlm_flags(flags: u32) -> Self {
+        const UNRESTRICTED: u32 = 0x1;
+        const FIXED: u32 = 0x2;
+        const VARIABLE: u32 = 0x4;
+        const OVER_LIMIT: u32 = 0x1_0000;
+        const ROAMING: u32 = 0x4_0000;
+        if flags & (FIXED | VARIABLE | OVER_LIMIT | ROAMING) != 0 {
+            NetCost::Metered
+        } else if flags & UNRESTRICTED != 0 {
+            NetCost::Unmetered
+        } else {
+            NetCost::Unknown
+        }
+    }
+}
+
+/// Reads the connection cost. The app passes `msd_hw::net::connection_cost`; tests pass a fake.
+pub type CostProbe = std::sync::Arc<dyn Fn() -> NetCost + Send + Sync>;
 
 impl Default for NetConfig {
     fn default() -> Self {
@@ -45,6 +90,7 @@ impl Default for NetConfig {
             allow_loopback_http: false,
             reserve_bytes: None,
             retries_per_url: 4,
+            ask_on_metered: true,
         }
     }
 }
@@ -233,6 +279,22 @@ mod tests {
         assert!(url_allowed(&https, &NetConfig::default()));
         let plain = reqwest::Url::parse("http://huggingface.co/x").unwrap();
         assert!(!url_allowed(&plain, &cfg));
+    }
+
+    #[test]
+    fn connection_cost_flags() {
+        assert_eq!(NetCost::from_nlm_flags(0x1), NetCost::Unmetered);
+        assert_eq!(NetCost::from_nlm_flags(0x2), NetCost::Metered);
+        assert_eq!(NetCost::from_nlm_flags(0x4), NetCost::Metered);
+        // Unrestricted but roaming, or over the limit: metered.
+        assert_eq!(NetCost::from_nlm_flags(0x1 | 0x4_0000), NetCost::Metered);
+        assert_eq!(NetCost::from_nlm_flags(0x1 | 0x1_0000), NetCost::Metered);
+        // Congested or approaching the limit alone do not make a connection metered.
+        assert_eq!(NetCost::from_nlm_flags(0x1 | 0x2_0000), NetCost::Unmetered);
+        assert_eq!(NetCost::from_nlm_flags(0x1 | 0x8_0000), NetCost::Unmetered);
+        assert_eq!(NetCost::from_nlm_flags(0), NetCost::Unknown);
+        assert!(NetConfig::default().ask_on_metered);
+        assert_eq!(NetCost::Metered.key(), "metered");
     }
 
     #[test]

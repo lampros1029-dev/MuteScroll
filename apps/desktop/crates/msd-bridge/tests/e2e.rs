@@ -28,15 +28,18 @@ fn unique_pipe(tag: &str) -> String {
 }
 
 fn host(pipe: &str) -> PipeHost {
-    let policy = SharedPolicy::default();
+    host_with_policy(pipe).0
+}
+
+fn host_with_policy(pipe: &str) -> (PipeHost, Arc<SharedPolicy>) {
+    let policy = Arc::new(SharedPolicy::default());
     policy.set_assistants_allowed(true);
     policy.preapprove(&["e2e-client"]);
-    let server = DesktopServer::new(
-        Arc::new(FakeBackend::sample()),
-        Arc::new(policy),
-        "0.1.0-e2e",
-    );
-    PipeHost::start(pipe, server).expect("pipe host starts")
+    let server = DesktopServer::new(Arc::new(FakeBackend::sample()), policy.clone(), "0.1.0-e2e");
+    (
+        PipeHost::start(pipe, server).expect("pipe host starts"),
+        policy,
+    )
 }
 
 struct Bridge {
@@ -106,10 +109,14 @@ impl Bridge {
     }
 
     fn initialize(&mut self) -> Value {
+        self.initialize_as("2025-06-18")
+    }
+
+    fn initialize_as(&mut self, version: &str) -> Value {
         let response = self.request(
             1,
             "initialize",
-            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e-client", "version": "1"}}),
+            json!({"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "e2e-client", "version": "1"}}),
         );
         self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         response
@@ -405,4 +412,304 @@ fn unregister_assistants_removes_only_our_entries() {
     assert!(again.status.success());
     assert!(String::from_utf8_lossy(&again.stdout).contains("no MuteScroll Desktop entries found"));
     let _ = std::fs::remove_dir_all(root);
+}
+
+fn tool_names(tools: &Value) -> Vec<String> {
+    tools
+        .as_array()
+        .expect("a tools array")
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// Ten assistants at once (plan 5.2 and the desktop-mcp gate): ten bridge processes connect to
+/// one app, half on 2025-06-18 and half on 2025-11-25, then all list and search at the same time.
+#[test]
+fn ten_assistants_at_once_through_the_bridge() {
+    let pipe = unique_pipe("ten");
+    let (host, policy) = host_with_policy(&pipe);
+    let barrier = Arc::new(std::sync::Barrier::new(10));
+    let workers: Vec<_> = (0..10)
+        .map(|i| {
+            let pipe = pipe.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let version = if i % 2 == 0 {
+                    "2025-06-18"
+                } else {
+                    "2025-11-25"
+                };
+                let mut bridge = Bridge::spawn(&pipe, true, 5_000);
+                // Every thread reaches the barrier, even when its handshake failed.
+                let init = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    bridge.initialize_as(version)
+                }));
+                barrier.wait();
+                let init = init.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                assert_eq!(init["result"]["protocolVersion"], version, "{init}");
+                let list = bridge.request(2, "tools/list", json!({}));
+                assert_eq!(list["result"]["tools"], tools_list(), "client {i}");
+                let search = bridge.request(
+                    3,
+                    "tools/call",
+                    json!({"name": "search", "arguments": {"query": "pricing"}}),
+                );
+                assert_eq!(search["result"]["isError"], false, "client {i}: {search}");
+                assert_eq!(
+                    search["result"]["structuredContent"]["results"][0]["id"],
+                    "c-pricing-1"
+                );
+                assert!(bridge.close().success(), "client {i} exits cleanly");
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().expect("client thread");
+    }
+    let searches: Vec<_> = policy
+        .log()
+        .into_iter()
+        .filter(|row| row.tool == "search")
+        .collect();
+    assert_eq!(searches.len(), 10, "{searches:?}");
+    assert!(searches.iter().all(|row| row.decision == "allow"));
+    host.stop();
+}
+
+/// Both protocol eras rmcp 3.16 speaks, through the bridge: `initialize` on 2025-11-25 (the
+/// newest version with a handshake) and `server/discover` plus stateless requests on 2026-07-28.
+#[test]
+fn both_protocol_eras_work_through_the_bridge() {
+    let pipe = unique_pipe("eras");
+    let host = host(&pipe);
+    let search = json!({"name": "search", "arguments": {"query": "pricing"}});
+
+    let mut legacy = Bridge::spawn(&pipe, true, 5_000);
+    let init = legacy.initialize_as("2025-11-25");
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25", "{init}");
+    assert_eq!(init["result"]["serverInfo"]["name"], "mutescroll-library");
+    let call = legacy.request(2, "tools/call", search.clone());
+    assert_eq!(call["result"]["isError"], false, "{call}");
+
+    let mut modern = Bridge::spawn(&pipe, true, 5_000);
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "e2e-client", "version": "2"}
+    });
+    let discover = modern.request(1, "server/discover", json!({"_meta": meta}));
+    let versions = discover["result"]["supportedVersions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{discover}"));
+    assert!(versions.contains(&json!("2025-11-25")), "{discover}");
+    assert!(versions.contains(&json!("2026-07-28")), "{discover}");
+    assert_eq!(
+        discover["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "mutescroll-library"
+    );
+    let list = modern.request(2, "tools/list", json!({"_meta": meta}));
+    assert_eq!(
+        tool_names(&list["result"]["tools"]),
+        tool_names(&tools_list()),
+        "{list}"
+    );
+    let mut stateless = search.clone();
+    stateless["_meta"] = meta.clone();
+    let call = modern.request(3, "tools/call", stateless);
+    assert_eq!(call["result"]["isError"], false, "{call}");
+    assert_eq!(
+        call["result"]["structuredContent"]["results"][0]["id"],
+        "c-pricing-1"
+    );
+
+    assert!(legacy.close().success());
+    assert!(modern.close().success());
+    host.stop();
+}
+
+/// What a Node assistant runs (Claude Desktop, Cursor and VS Code are Electron apps). The script
+/// is started without a console, as a GUI app has none, so a console program it starts gets a
+/// console window of its own. The control (node itself, started hidden) must have one; the
+/// bridge, started with `windowsHide: false`, must not.
+const NODE_SPAWN_SCRIPT: &str = r#"'use strict';
+const { spawn } = require('node:child_process');
+const [bridge, pipe, appExe] = process.argv.slice(2);
+const env = { ...process.env, MSD_PIPE_NAME: pipe, MSD_BRIDGE_NO_LAUNCH: '1', MSD_BRIDGE_STARTUP_MS: '5000', MSD_APP_EXE: appExe };
+// One inherited handle keeps libuv from adding CREATE_NO_WINDOW, so the control gets a real
+// (hidden) console window.
+const control = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { windowsHide: true, stdio: ['ignore', 'ignore', 'inherit'] });
+const child = spawn(bridge, ['stdio', '--managed-by=mutescroll-desktop'], { windowsHide: false, stdio: ['pipe', 'pipe', 'ignore'], env });
+let buffer = '';
+child.stdout.setEncoding('utf8');
+child.stdout.on('data', (chunk) => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\n')) >= 0) {
+    const line = buffer.slice(0, end);
+    buffer = buffer.slice(end + 1);
+    const message = JSON.parse(line);
+    if (message.id === 1) {
+      process.stdout.write(JSON.stringify({ bridgePid: child.pid, controlPid: control.pid, init: message }) + '\n');
+    }
+  }
+});
+child.on('exit', (code) => {
+  process.stdout.write(JSON.stringify({ bridgeExit: code }) + '\n');
+  control.kill();
+  process.exit(0);
+});
+child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'e2e-client', version: '1' } } }) + '\n');
+process.stdin.on('data', () => child.stdin.end());
+"#;
+
+fn node_on_path() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("node.exe"))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Top-level console windows (classic conhost, ConPTY and Windows Terminal hosts) with the
+/// process id Windows reports for each.
+fn console_windows() -> Vec<(u32, String)> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId,
+    };
+
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: `lparam` is the `Vec` passed to EnumWindows below, alive for the whole call.
+        let found = unsafe { &mut *(lparam as *mut Vec<(u32, String)>) };
+        let mut class = [0u16; 256];
+        // SAFETY: the buffer length is passed; EnumWindows hands us a valid window handle.
+        let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        let name = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+        if matches!(
+            name.as_str(),
+            "ConsoleWindowClass" | "PseudoConsoleWindow" | "CASCADIA_HOSTING_WINDOW_CLASS"
+        ) {
+            let mut pid = 0u32;
+            // SAFETY: valid handle and out pointer.
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            found.push((pid, name));
+        }
+        1
+    }
+
+    let mut found: Vec<(u32, String)> = Vec::new();
+    // SAFETY: the callback only touches `found`, which outlives the call.
+    unsafe { EnumWindows(Some(visit), &mut found as *mut Vec<(u32, String)> as LPARAM) };
+    found
+}
+
+/// Kills the Node process if the test fails half way (its children then exit on their own:
+/// the bridge when its stdin closes, the control after 30 s).
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[test]
+fn node_spawns_the_bridge_without_a_console_window() {
+    use std::os::windows::process::CommandExt;
+    let Some(node) = node_on_path() else {
+        eprintln!("skipped: node is not on PATH");
+        return;
+    };
+    let pipe = unique_pipe("node");
+    let host = host(&pipe);
+    let dir = msd_clientcfg::testutil::scratch("bridge-node");
+    let script = dir.join("spawn-bridge.cjs");
+    std::fs::write(&script, NODE_SPAWN_SCRIPT).unwrap();
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let mut node = KillOnDrop(
+        Command::new(&node)
+            .arg(&script)
+            .arg(BRIDGE)
+            .arg(&pipe)
+            .arg(std::env::current_exe().unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(DETACHED_PROCESS)
+            .spawn()
+            .expect("node starts"),
+    );
+    let mut stdin = node.0.stdin.take().unwrap();
+    let stdout = node.0.stdout.take().unwrap();
+    let stderr = node.0.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut text);
+        text
+    });
+    let (tx, lines) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let first: Value = match lines.recv_timeout(Duration::from_secs(30)) {
+        Ok(line) => serde_json::from_str(&line).unwrap_or_else(|_| panic!("{line}")),
+        Err(_) => {
+            drop(node);
+            panic!("node did not report the bridge: {}", errors.join().unwrap());
+        }
+    };
+    assert_eq!(
+        first["init"]["result"]["protocolVersion"], "2025-11-25",
+        "{first}"
+    );
+    let bridge_pid = first["bridgePid"].as_u64().unwrap() as u32;
+    let control_pid = first["controlPid"].as_u64().unwrap() as u32;
+
+    let mut windows = Vec::new();
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        windows = console_windows();
+        if windows.iter().any(|(pid, _)| *pid == control_pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Look once more for the bridge after the control showed up.
+    let bridge_windows: Vec<_> = console_windows()
+        .into_iter()
+        .filter(|(pid, _)| *pid == bridge_pid)
+        .collect();
+
+    writeln!(stdin, "done").unwrap();
+    stdin.flush().unwrap();
+    let exit: Value = lines
+        .recv_timeout(Duration::from_secs(15))
+        .map(|line| serde_json::from_str(&line).unwrap())
+        .expect("the bridge exits when its stdin closes");
+    assert_eq!(exit["bridgeExit"], 0, "{exit}");
+    for _ in 0..100 {
+        if matches!(node.0.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    host.stop();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert!(
+        windows.iter().any(|(pid, _)| *pid == control_pid),
+        "the control's hidden console window was not found, so this check cannot see console windows (pid {control_pid}; console windows {windows:?})"
+    );
+    assert!(
+        bridge_windows.is_empty(),
+        "the bridge (pid {bridge_pid}) has a console window: {bridge_windows:?}"
+    );
 }

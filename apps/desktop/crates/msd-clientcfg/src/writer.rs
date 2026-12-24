@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::cli::{
-    claude_add_args, claude_add_display, claude_get_args, claude_remove_args, find_claude,
-    CommandRunner, SystemRunner,
+    claude_add_args, claude_add_display, claude_get_args, claude_remove_args, codex_add_args,
+    codex_add_display, codex_remove_args, find_claude, find_codex, CommandRunner, SystemRunner,
 };
 use crate::detect::{claude_desktop_running, config_path};
 use crate::fileio::{backup, encode, read_config, replace_atomically, sha256_hex, Retry};
@@ -96,9 +96,9 @@ impl ClientId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Method {
-    /// The vendor CLI adds the entry (Claude Code).
+    /// The vendor CLI adds the entry (Claude Code; Codex when its CLI is on PATH).
     Cli,
-    /// We merge our entry into the config file (Codex).
+    /// We merge our entry into the config file (Codex without its CLI).
     FileMerge,
     /// The vendor's install link shows its own consent (Cursor, VS Code).
     Deeplink,
@@ -259,6 +259,15 @@ pub fn plan(client: ClientId, bridge: &str, dirs: &UserDirs) -> Plan {
     match client {
         ClientId::ClaudeCode => {
             let command = claude_add_display(bridge);
+            Plan {
+                method: Method::Cli,
+                entry: command.clone(),
+                command: Some(command),
+                ..base
+            }
+        }
+        ClientId::Codex if find_codex(dirs).is_some() => {
+            let command = codex_add_display(bridge);
             Plan {
                 method: Method::Cli,
                 entry: command.clone(),
@@ -543,6 +552,137 @@ pub fn apply_claude_code(
         client: ClientId::ClaudeCode.as_str().to_string(),
         path: None,
         backup: None,
+        changed: true,
+    })
+}
+
+/// Journal method of a Codex connect made by `codex mcp add`. Undo treats it like a file merge:
+/// the backup comes back (or the file it created goes) while the file still holds the bytes the
+/// CLI wrote; otherwise only our marked entry is removed.
+pub const CODEX_CLI_METHOD: &str = "codex-cli";
+
+/// Connects Codex with its own `codex mcp add` when the Codex CLI is on PATH, else with the
+/// comment-preserving merge of `config.toml`. A CLI that fails (an older Codex without
+/// `mcp add`) or does not leave our entry in the file also falls back to the merge.
+///
+/// The program gets each argument as its own value; no shell builds a command line from
+/// them. `codex.cmd` (npm's shim) is run the way Rust's standard library runs batch files: it
+/// quotes every argument for `cmd.exe`, keeps `%` from expanding, and refuses an argument it
+/// cannot pass safely.
+pub fn apply_codex(
+    bridge: &str,
+    dirs: &UserDirs,
+    data_root: &Path,
+    runner: &dyn CommandRunner,
+    options: &ApplyOptions,
+) -> Result<Applied, CfgError> {
+    let Some(codex) = find_codex(dirs) else {
+        return apply_merge(ClientId::Codex, bridge, dirs, data_root, options);
+    };
+    match apply_codex_cli(&codex, bridge, dirs, data_root, runner, options) {
+        Err(CfgError::Cli(_)) => apply_merge(ClientId::Codex, bridge, dirs, data_root, options),
+        other => other,
+    }
+}
+
+fn apply_codex_cli(
+    codex: &Path,
+    bridge: &str,
+    dirs: &UserDirs,
+    data_root: &Path,
+    runner: &dyn CommandRunner,
+    options: &ApplyOptions,
+) -> Result<Applied, CfgError> {
+    let client = ClientId::Codex;
+    let path = config_path(client, dirs)
+        .ok_or_else(|| CfgError::Unsupported("Codex has no config file.".into()))?;
+    let decoded = read_config(&path)?;
+    let before = decoded.existed.then(|| sha256_hex(&decoded.original));
+    let mut journal = Journal::load(data_root);
+    let previous = journal
+        .for_client(client.as_str())
+        .into_iter()
+        .find(|e| e.path == path.display().to_string());
+    let record = |journal: &mut Journal, connect: Connect<'_>| -> Result<(), CfgError> {
+        let mut entry = journal_entry_for(client, &path, bridge, previous.as_ref(), connect);
+        entry.method = CODEX_CLI_METHOD.into();
+        journal.record(entry);
+        journal.save(data_root)
+    };
+    if decoded.existed && entry_is_current(client, &decoded.text, bridge)? {
+        record(
+            &mut journal,
+            Connect {
+                before: before.as_deref(),
+                written: None,
+                backup: None,
+                created: false,
+            },
+        )?;
+        return Ok(Applied {
+            client: client.as_str().to_string(),
+            path: Some(path.display().to_string()),
+            backup: None,
+            changed: false,
+        });
+    }
+    let existing = if decoded.existed {
+        tomledit::current_entry(&decoded.text)?
+    } else {
+        None
+    };
+    if matches!(existing, Some((_, false))) && !options.replace_foreign {
+        return Err(CfgError::ForeignEntry(client.label().to_string()));
+    }
+    let backup_path = if decoded.existed {
+        Some(backup(
+            &clients_dir(data_root).join(client.as_str()),
+            &decoded.original,
+        )?)
+    } else {
+        None
+    };
+    // On failure the backup is dropped only while the file is still as it was.
+    let fail = |error: CfgError| -> CfgError {
+        let unchanged = fs::read(&path).ok().map(|bytes| sha256_hex(&bytes)) == before;
+        if unchanged {
+            if let Some(backup) = &backup_path {
+                let _ = fs::remove_file(backup);
+            }
+        }
+        error
+    };
+    let run = |args: &[String]| -> Result<(), CfgError> {
+        let output = runner.run(codex, args).map_err(CfgError::Cli)?;
+        if output.success {
+            Ok(())
+        } else {
+            Err(CfgError::Cli(first_line(&output.stderr, &output.stdout)))
+        }
+    };
+    if existing.is_some() {
+        run(&codex_remove_args()).map_err(fail)?;
+    }
+    run(&codex_add_args(bridge)).map_err(fail)?;
+    let check = read_config(&path).map_err(fail)?;
+    if !check.existed || !entry_is_current(client, &check.text, bridge).map_err(fail)? {
+        return Err(fail(CfgError::Cli(
+            "codex mcp add did not keep the entry in config.toml.".into(),
+        )));
+    }
+    record(
+        &mut journal,
+        Connect {
+            before: before.as_deref(),
+            written: Some(sha256_hex(&check.original)),
+            backup: backup_path.as_ref().map(|p| p.display().to_string()),
+            created: !decoded.existed,
+        },
+    )?;
+    Ok(Applied {
+        client: client.as_str().to_string(),
+        path: Some(path.display().to_string()),
+        backup: backup_path.map(|p| p.display().to_string()),
         changed: true,
     })
 }

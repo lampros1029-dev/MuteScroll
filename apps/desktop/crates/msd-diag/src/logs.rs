@@ -257,6 +257,8 @@ pub fn install_panic_hook(logs_dir: PathBuf, version: String) {
             format!("panic on thread {thread} at {location}\n{payload}\n\nBacktrace:\n{backtrace}");
         tracing::error!(target: "crash", "panic at {location}");
         let _ = write_crash_text(&logs_dir, &version, &message, &redactor);
+        // A panic is a crash for the crash-loop counter (plan 7.5).
+        crate::safemode::record_crash();
         previous(info);
     }));
 }

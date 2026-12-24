@@ -118,12 +118,16 @@ fn renamed_titles(engine: &Engine) -> BTreeMap<String, String> {
 }
 
 const MAX_ENTRIES: usize = 200_000;
-/// Restore holds the catalog and every source in memory, so the caps stay well below the RAM of
-/// an 8 GB PC: the catalog (libraries, settings, chats) up to 512 MiB, each source up to 64 MiB
-/// (imports are capped at 50 MB a file) and 2 GiB in all.
+/// Restore streams every entry to a staging file (`read_backup_staged`) and reads one source at
+/// a time, so memory stays at one entry; the caps stay as they were: the catalog (libraries,
+/// settings, chats) up to 512 MiB, each source up to 64 MiB (imports are capped at 50 MB a
+/// file) and 2 GiB in all.
 const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+/// The manifest is read whole into memory: one `{name, size, sha256}` line per entry, about 150
+/// bytes each, so 256 bytes for each of the 200,000 entries allowed is ample (R1-W3-07).
+const MAX_MANIFEST_BYTES: u64 = MAX_ENTRIES as u64 * 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestFile {
@@ -460,7 +464,8 @@ pub fn snapshot_sqlite(src: &Path, dest: &Path) -> Result<(), String> {
         .map_err(|err| format!("The catalog could not be copied: {err}"))
 }
 
-/// The checked contents of a backup zip.
+/// The checked contents of a backup zip, in memory (tests; restores stream entries to files).
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct BackupContents {
     pub manifest: Manifest,
@@ -471,8 +476,95 @@ pub struct BackupContents {
     pub sources: Vec<(String, Vec<u8>)>,
 }
 
-/// Open and check a backup. Nothing on disk changes.
+/// Open and check a backup, entries in memory (tests). Nothing on disk changes. Restores use
+/// [`read_backup_staged`], which keeps one entry in memory at a time.
+#[cfg(test)]
 pub fn read_backup(src: &Path) -> Result<BackupContents, String> {
+    // A counter too: tests run in parallel, and two reads in the same millisecond shared one
+    // staging folder (one read's cleanup removed the other's entries: a flaky "damaged" check).
+    static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stage = std::env::temp_dir().join(format!(
+        "msd-backup-read-{}-{}-{}",
+        std::process::id(),
+        now_ms(),
+        READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let staged = read_backup_staged(src, &stage)?;
+    let read = |path: &Path| fs::read(path).map_err(io_message);
+    let catalog = match &staged.catalog {
+        Some(path) => Some(read(path)?),
+        None => None,
+    };
+    let mut sources = Vec::with_capacity(staged.sources.len());
+    for (name, path) in &staged.sources {
+        sources.push((name.clone(), read(path)?));
+    }
+    Ok(BackupContents {
+        manifest: staged.manifest.clone(),
+        catalog,
+        libraries: staged.libraries.clone(),
+        sources,
+    })
+}
+
+/// A checked backup whose entries were streamed to files in a staging folder (R1-05). The
+/// folder is deleted when this value is dropped.
+#[derive(Debug)]
+pub struct StagedBackup {
+    pub manifest: Manifest,
+    pub catalog: Option<PathBuf>,
+    pub libraries: Option<LibrariesFile>,
+    /// (file name, staged path) for each source.
+    pub sources: Vec<(String, PathBuf)>,
+    dir: PathBuf,
+}
+
+impl StagedBackup {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for StagedBackup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Copies to a file while hashing and counting.
+struct HashingFile {
+    file: fs::File,
+    hasher: Sha256,
+    written: u64,
+}
+
+impl std::io::Write for HashingFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Open and check a backup, streaming each entry to `stage` (created; removed with the
+/// result, or right away on an error). The caps are the same as before: the catalog up to
+/// 512 MiB, each source 64 MiB, 2 GiB in all, 200,000 entries; sizes and SHA-256 are checked
+/// against the manifest as the bytes arrive, so no entry is ever held in memory whole.
+pub fn read_backup_staged(src: &Path, stage: &Path) -> Result<StagedBackup, String> {
+    fs::create_dir_all(stage).map_err(io_message)?;
+    let result = stage_entries(src, stage);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(stage);
+    }
+    result
+}
+
+fn stage_entries(src: &Path, stage: &Path) -> Result<StagedBackup, String> {
     let file = fs::File::open(src).map_err(io_message)?;
     let mut archive = ZipArchive::new(file)
         .map_err(|_| "This file is not a MuteScroll Desktop backup.".to_string())?;
@@ -480,9 +572,11 @@ pub fn read_backup(src: &Path) -> Result<BackupContents, String> {
         return Err("This backup has too many files.".to_string());
     }
     let mut manifest: Option<Manifest> = None;
-    let mut catalog: Option<Vec<u8>> = None;
-    let mut libraries_bytes: Option<Vec<u8>> = None;
-    let mut sources: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut catalog: Option<PathBuf> = None;
+    let mut libraries_path: Option<PathBuf> = None;
+    let mut sources: Vec<(String, PathBuf)> = Vec::new();
+    // (entry name, size, sha256) of every staged entry except the manifest.
+    let mut hashed: Vec<(String, u64, String)> = Vec::new();
     let mut total: u64 = 0;
     let mut seen: Vec<String> = Vec::new();
     for index in 0..archive.len() {
@@ -521,6 +615,7 @@ pub fn read_backup(src: &Path) -> Result<BackupContents, String> {
         let cap = match kind {
             EntryKind::Source => MAX_SOURCE_BYTES,
             EntryKind::Libraries => MAX_LIBRARIES_BYTES,
+            EntryKind::Manifest => MAX_MANIFEST_BYTES,
             _ => MAX_ENTRY_BYTES,
         };
         if declared > cap {
@@ -533,28 +628,48 @@ pub fn read_backup(src: &Path) -> Result<BackupContents, String> {
         if total > MAX_TOTAL_BYTES {
             return Err("This backup is too large to restore.".to_string());
         }
-        let mut bytes = Vec::with_capacity(declared.min(64 * 1024 * 1024) as usize);
-        (&mut entry)
-            .take(declared + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|err| format!("The backup is damaged: {err}"))?;
-        if bytes.len() as u64 != declared {
-            return Err(format!(
-                "A file in the backup is damaged: {}",
-                printable(&name)
-            ));
-        }
-        match kind {
-            EntryKind::Manifest => {
-                let parsed: Manifest = serde_json::from_slice(&bytes)
-                    .map_err(|_| "The backup manifest could not be read.".to_string())?;
-                manifest = Some(parsed);
+        let damaged = || format!("A file in the backup is damaged: {}", printable(&name));
+        if kind == EntryKind::Manifest {
+            // The manifest is small (its own cap, checked above) and read in memory.
+            let mut bytes = Vec::new();
+            (&mut entry)
+                .take(declared + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|err| format!("The backup is damaged: {err}"))?;
+            if bytes.len() as u64 != declared {
+                return Err(damaged());
             }
-            EntryKind::Catalog => catalog = Some(bytes),
-            EntryKind::Libraries => libraries_bytes = Some(bytes),
+            let parsed: Manifest = serde_json::from_slice(&bytes)
+                .map_err(|_| "The backup manifest could not be read.".to_string())?;
+            manifest = Some(parsed);
+            continue;
+        }
+        let staged = stage.join(format!("entry-{index:06}.bin"));
+        let mut out = HashingFile {
+            file: fs::File::create(&staged).map_err(io_message)?,
+            hasher: Sha256::new(),
+            written: 0,
+        };
+        std::io::copy(&mut (&mut entry).take(declared + 1), &mut out)
+            .map_err(|err| format!("The backup is damaged: {err}"))?;
+        std::io::Write::flush(&mut out).map_err(io_message)?;
+        if out.written != declared {
+            return Err(damaged());
+        }
+        let sha: String = out
+            .hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        hashed.push((name.clone(), declared, sha));
+        match kind {
+            EntryKind::Manifest => {}
+            EntryKind::Catalog => catalog = Some(staged),
+            EntryKind::Libraries => libraries_path = Some(staged),
             EntryKind::Source => {
                 let file_name = name.trim_start_matches("sources/").to_string();
-                sources.push((file_name, bytes));
+                sources.push((file_name, staged));
             }
         }
     }
@@ -565,12 +680,7 @@ pub fn read_backup(src: &Path) -> Result<BackupContents, String> {
             if manifest.format != FORMAT {
                 return Err("This file is not a MuteScroll Desktop backup.".to_string());
             }
-            verify_against_manifest(
-                &manifest,
-                catalog.as_deref(),
-                libraries_bytes.as_deref(),
-                &sources,
-            )?;
+            verify_against_manifest(&manifest, &hashed)?;
         }
         _ => {
             return Err(
@@ -579,57 +689,52 @@ pub fn read_backup(src: &Path) -> Result<BackupContents, String> {
             )
         }
     }
-    if let Some(bytes) = &catalog {
-        if !bytes.starts_with(b"SQLite format 3\0") {
+    if let Some(path) = &catalog {
+        let mut head = [0u8; 16];
+        let ok = fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut head))
+            .is_ok();
+        if !ok || &head != b"SQLite format 3\0" {
             return Err("The catalog in this backup is damaged.".to_string());
         }
     }
-    let libraries = match libraries_bytes {
-        Some(bytes) => Some(
-            serde_json::from_slice::<LibrariesFile>(&bytes)
-                .map_err(|_| "The library list in this backup is damaged.".to_string())?,
-        ),
+    let libraries = match libraries_path {
+        Some(path) => {
+            let file = fs::File::open(&path).map_err(io_message)?;
+            Some(
+                serde_json::from_reader::<_, LibrariesFile>(std::io::BufReader::new(file))
+                    .map_err(|_| "The library list in this backup is damaged.".to_string())?,
+            )
+        }
         None => None,
     };
-    Ok(BackupContents {
+    Ok(StagedBackup {
         manifest,
         catalog,
         libraries,
         sources,
+        dir: stage.to_path_buf(),
     })
 }
 
+/// Sizes and hashes measured while streaming must match the manifest, entry for entry.
 fn verify_against_manifest(
     manifest: &Manifest,
-    catalog: Option<&[u8]>,
-    libraries: Option<&[u8]>,
-    sources: &[(String, Vec<u8>)],
+    present: &[(String, u64, String)],
 ) -> Result<(), String> {
-    let mut present: Vec<(String, &[u8])> = sources
-        .iter()
-        .map(|(name, bytes)| (format!("sources/{name}"), bytes.as_slice()))
-        .collect();
-    if let Some(bytes) = catalog {
-        present.push((CATALOG_NAME.to_string(), bytes));
-    }
-    if let Some(bytes) = libraries {
-        present.push((LIBRARIES_NAME.to_string(), bytes));
-    }
     if present.len() != manifest.files.len() {
         return Err("The backup does not match its manifest.".to_string());
     }
-    for (name, bytes) in present {
+    for (name, size, sha) in present {
         let listed = manifest
             .files
             .iter()
-            .find(|file| file.name == name)
+            .find(|file| file.name == *name)
             .ok_or_else(|| "The backup does not match its manifest.".to_string())?;
-        if listed.size != bytes.len() as u64
-            || !listed.sha256.eq_ignore_ascii_case(&sha256_hex(bytes))
-        {
+        if listed.size != *size || !listed.sha256.eq_ignore_ascii_case(sha) {
             return Err(format!(
                 "A file in the backup is damaged: {}",
-                printable(&name)
+                printable(name)
             ));
         }
     }
@@ -720,7 +825,10 @@ pub fn restore_backup_with(
     previous_dir: &Path,
     retry: BusyRetry,
 ) -> Result<RestoreSummary, String> {
-    let contents = read_backup(src)?;
+    // R1-05: entries are streamed to a staging folder next to the previous catalog, then read
+    // back one at a time; the folder goes when `contents` is dropped.
+    let stage = previous_dir.join(format!("restore-stage-{}", now_ms()));
+    let contents = read_backup_staged(src, &stage)?;
     let mut summary = RestoreSummary {
         transcripts: contents.sources.len(),
         imported: 0,
@@ -734,16 +842,20 @@ pub fn restore_backup_with(
         .catalog()
         .map(|catalog| catalog.path().to_path_buf())
         .filter(|path| path.is_file());
-    if let (Some(bytes), Some(live)) = (&contents.catalog, live_catalog) {
-        let (restored, previous) = restore_catalog_with(&live, bytes, previous_dir, retry)?;
+    if let (Some(staged), Some(live)) = (&contents.catalog, live_catalog) {
+        let (restored, previous) = restore_catalog_file(&live, staged, previous_dir, retry)?;
         summary.catalog_restored = restored;
         summary.previous_catalog = previous;
     }
     // Backup transcript id (the source file stem) → id in this library.
     let mut ids: HashMap<String, String> = HashMap::new();
-    for (name, bytes) in &contents.sources {
+    for (name, staged) in &contents.sources {
         let stem = name.trim_end_matches(".json").to_string();
-        let payload = match import_payload(bytes) {
+        let Ok(bytes) = fs::read(staged) else {
+            summary.failed.push(name.clone());
+            continue;
+        };
+        let payload = match import_payload(&bytes) {
             Ok(payload) => payload,
             Err(_) => {
                 summary.failed.push(name.clone());
@@ -917,11 +1029,26 @@ pub fn restore_catalog_with(
     retry: BusyRetry,
 ) -> Result<(bool, Option<PathBuf>), String> {
     fs::create_dir_all(previous_dir).map_err(io_message)?;
+    let staged = previous_dir.join(format!("catalog-restore-{}.partial", now_ms()));
+    fs::write(&staged, bytes).map_err(io_message)?;
+    let result = restore_catalog_file(live, &staged, previous_dir, retry);
+    let _ = fs::remove_file(&staged);
+    result
+}
+
+/// [`restore_catalog_with`] from a staged file (a streamed restore never loads the catalog
+/// into memory). The staged file is checked with `PRAGMA quick_check` first and left in place.
+pub fn restore_catalog_file(
+    live: &Path,
+    staged: &Path,
+    previous_dir: &Path,
+    retry: BusyRetry,
+) -> Result<(bool, Option<PathBuf>), String> {
+    fs::create_dir_all(previous_dir).map_err(io_message)?;
     let ts = now_ms();
     let previous = previous_dir.join(format!("catalog-before-restore-{ts}.sqlite"));
     retry_busy(retry, || snapshot_sqlite(live, &previous))?;
-    let staged = previous_dir.join(format!("catalog-restore-{ts}.partial"));
-    fs::write(&staged, bytes).map_err(io_message)?;
+    let staged = staged.to_path_buf();
     let result = (|| {
         let check = Connection::open(&staged).map_err(|err| err.to_string())?;
         let ok: String = check
@@ -940,7 +1067,6 @@ pub fn restore_catalog_with(
                 .map_err(|err| format!("The catalog could not be restored: {err}"))
         })
     })();
-    let _ = fs::remove_file(&staged);
     result.map(|_| (true, Some(previous)))
 }
 
@@ -994,6 +1120,56 @@ fn io_message(err: std::io::Error) -> String {
     } else {
         err.to_string()
     }
+}
+
+/// Staging a restore or a start-up recovery leaves behind when a crash, a kill or a power loss
+/// cuts it short (`backups\db\restore-stage-*`, `backups\restore-check-*`,
+/// `backups\db\catalog-restore-*.partial`). Run at start, before anything restores (R1-W3-08).
+/// Backups, the kept catalogs and the damaged copies in `backups\corrupt` are never touched.
+pub fn sweep_stale_staging(backups: &Path) -> usize {
+    let db = backups.join("db");
+    let mut removed = 0;
+    for (dir, is_stale) in [
+        (
+            db.as_path(),
+            (|name: &str, is_dir: bool| {
+                (is_dir && name.starts_with("restore-stage-"))
+                    || (!is_dir
+                        && name.starts_with("catalog-restore-")
+                        && name.ends_with(".partial"))
+            }) as fn(&str, bool) -> bool,
+        ),
+        (
+            backups,
+            (|name: &str, is_dir: bool| is_dir && name.starts_with("restore-check-"))
+                as fn(&str, bool) -> bool,
+        ),
+    ] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_stale(&name, kind.is_dir()) {
+                continue;
+            }
+            let gone = if kind.is_dir() {
+                fs::remove_dir_all(entry.path())
+            } else {
+                fs::remove_file(entry.path())
+            };
+            if gone.is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 fn now_ms() -> u64 {
@@ -1071,8 +1247,93 @@ mod tests {
         assert!(segments[1].text.contains("1,250"));
         let response = restored.search("kept the words");
         assert!(!response.results.is_empty());
+        // R1-05: the restore staged its entries next to the previous catalog and cleaned up.
+        let left: Vec<String> = fs::read_dir(fresh.join("backups"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("restore-stage-") || n.ends_with(".partial"))
+            .collect();
+        assert!(left.is_empty(), "staging left behind: {left:?}");
         drop(engine);
         drop(restored);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn staging_left_by_a_crash_is_swept_and_nothing_else() {
+        let root = scratch("sweep");
+        let backups = root.join("backups");
+        let db = backups.join("db");
+        for dir in [
+            db.join("restore-stage-1798000000000"),
+            backups.join("restore-check-1798000000001"),
+            backups.join("corrupt"),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("entry-000001.bin"), b"x").unwrap();
+        }
+        for file in [
+            db.join("catalog-restore-1798000000002.partial"),
+            db.join("catalog-before-restore-1798000000003.sqlite"),
+            backups.join("MuteScroll-backup-2026-12-24.zip"),
+            backups.join("restore-check-notes.txt"),
+        ] {
+            fs::write(&file, b"keep?").unwrap();
+        }
+        assert_eq!(sweep_stale_staging(&backups), 3);
+        assert!(!db.join("restore-stage-1798000000000").exists());
+        assert!(!backups.join("restore-check-1798000000001").exists());
+        assert!(!db.join("catalog-restore-1798000000002.partial").exists());
+        assert!(db
+            .join("catalog-before-restore-1798000000003.sqlite")
+            .is_file());
+        assert!(backups.join("MuteScroll-backup-2026-12-24.zip").is_file());
+        assert!(backups.join("corrupt").join("entry-000001.bin").is_file());
+        assert!(
+            backups.join("restore-check-notes.txt").is_file(),
+            "only folders of that name"
+        );
+        assert_eq!(sweep_stale_staging(&backups), 0);
+        assert_eq!(sweep_stale_staging(&root.join("missing")), 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_staged_read_streams_entries_to_files_and_removes_them() {
+        let root = scratch("staged");
+        let data = root.join("data");
+        let mut engine = Engine::open(&data).unwrap();
+        engine.import_bytes("clip.txt", CLIP).unwrap();
+        engine.import_bytes("two.txt", CLIP_TWO).unwrap();
+        let zip_path = root.join("backup.zip");
+        create_backup(&engine, &zip_path).unwrap();
+        let stage = root.join("stage");
+        let staged = read_backup_staged(&zip_path, &stage).unwrap();
+        assert_eq!(staged.sources.len(), 2);
+        // corpus.sqlite (and its query cache) is rebuilt from the sources, never backed up.
+        assert!(staged.manifest.files.iter().all(|f| f.name == CATALOG_NAME
+            || f.name == LIBRARIES_NAME
+            || f.name.starts_with("sources/")));
+        for (name, path) in &staged.sources {
+            let listed = staged
+                .manifest
+                .files
+                .iter()
+                .find(|f| f.name == format!("sources/{name}"))
+                .unwrap();
+            assert_eq!(fs::metadata(path).unwrap().len(), listed.size);
+            assert!(path.starts_with(&stage));
+        }
+        assert!(staged.catalog.as_ref().unwrap().is_file());
+        drop(staged);
+        assert!(!stage.exists(), "the staging folder goes with the value");
+        // A damaged backup leaves no staging folder behind.
+        let bad = root.join("bad.zip");
+        fs::write(&bad, b"not a zip").unwrap();
+        assert!(read_backup_staged(&bad, &root.join("stage2")).is_err());
+        assert!(!root.join("stage2").exists());
+        drop(engine);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1334,6 +1595,36 @@ mod tests {
         fs::write(&zip_path, &bytes).unwrap();
         let err = read_backup(&zip_path).unwrap_err();
         assert!(err.contains("too large"), "{err}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_manifest_declared_larger_than_its_cap_is_refused_before_it_is_read() {
+        let root = scratch("manifest-cap");
+        let zip_path = root.join("big-manifest.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("manifest.json", br#"{"version":1}"#),
+                (CATALOG_NAME, b"SQLite format 3\0tiny"),
+            ],
+        );
+        let mut bytes = fs::read(&zip_path).unwrap();
+        let needle = b"manifest.json";
+        let record = (0..bytes.len() - 46)
+            .find(|&i| {
+                bytes[i..i + 4] == *b"PK\x01\x02"
+                    && bytes.get(i + 46..i + 46 + needle.len()) == Some(&needle[..])
+            })
+            .unwrap();
+        // Over the manifest cap, far under the catalog's 512 MiB.
+        let size = (MAX_MANIFEST_BYTES as u32 + 1).to_le_bytes();
+        bytes[record + 24..record + 28].copy_from_slice(&size);
+        fs::write(&zip_path, &bytes).unwrap();
+        let stage = root.join("stage");
+        let err = read_backup_staged(&zip_path, &stage).err().unwrap();
+        assert!(err.contains("too large"), "{err}");
+        const { assert!(MAX_MANIFEST_BYTES < MAX_ENTRY_BYTES / 8) };
         let _ = fs::remove_dir_all(root);
     }
 

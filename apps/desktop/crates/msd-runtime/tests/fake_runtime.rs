@@ -607,3 +607,274 @@ fn the_memory_guard_refuses_before_starting_anything() {
     let answer = chat.stream(&ask("Budget?"), &GenParams::default(), &mut |_| true);
     assert_eq!(answer.unwrap_err(), err, "Ask gets the same clear message");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Wave 3: Stop during a model load, host protection, CPU prompt batches, GPU incidents, the
+// start check.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn stop_during_a_model_load_returns_at_once_and_the_load_goes_on_for_the_next_question() {
+    let dir = scratch("lateready");
+    // The fake answers /health with 503 ("loading the model") for 4 s.
+    let server = ManagedServer::new(config(
+        &dir,
+        ServerRole::Chat,
+        "lateready.gguf",
+        Device::Cpu,
+    ));
+    let chat = LlamaChat::new(Arc::clone(&server), "Fake-2B", 4096);
+    let asked = Instant::now();
+    let stop_at = asked + Duration::from_millis(300);
+    let outcome = chat
+        .stream_until(
+            &ask("Budget?"),
+            &GenParams::default(),
+            &|| Instant::now() >= stop_at,
+            &mut |_| true,
+        )
+        .unwrap();
+    let back_after_stop = stop_at.elapsed();
+    assert!(outcome.cancelled);
+    assert!(outcome.text.is_empty());
+    assert!(
+        back_after_stop < Duration::from_millis(500),
+        "Ask got control back {back_after_stop:?} after Stop"
+    );
+    // The load is still going (it started before Stop and the model is not ready yet).
+    assert!(server.loading(), "the load keeps going");
+    assert_eq!(server.status().0, ServerStatus::Starting);
+    // The next question waits for that same load instead of starting another one.
+    let again = chat
+        .stream(&ask("Budget?"), &GenParams::default(), &mut |_| true)
+        .unwrap();
+    assert!(again.text.contains("42,500"), "{}", again.text);
+    assert!(
+        asked.elapsed() < Duration::from_secs(9),
+        "one load, not two: {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(server.generation(), 1, "exactly one load");
+    assert_eq!(starts_in_log(&dir).len(), 1, "{:?}", starts_in_log(&dir));
+    assert!(!server.loading());
+    server.stop();
+}
+
+#[test]
+fn shutdown_during_a_model_load_ends_the_load() {
+    let dir = scratch("lateready-stop");
+    let server = ManagedServer::new(config(
+        &dir,
+        ServerRole::Chat,
+        "lateready-2.gguf",
+        Device::Cpu,
+    ));
+    let chat = LlamaChat::new(Arc::clone(&server), "Fake-2B", 4096);
+    let stop_at = Instant::now() + Duration::from_millis(200);
+    let outcome = chat
+        .stream_until(
+            &ask("Budget?"),
+            &GenParams::default(),
+            &|| Instant::now() >= stop_at,
+            &mut |_| true,
+        )
+        .unwrap();
+    assert!(outcome.cancelled);
+    assert!(server.loading());
+    // Shutdown (or Remove, or Move) while it loads: the load ends at once, nothing is left.
+    let stopped = Instant::now();
+    server.stop();
+    while server.loading() {
+        assert!(
+            stopped.elapsed() < Duration::from_secs(2),
+            "the load did not end"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!server.is_running());
+    assert_eq!(server.pid(), None, "no process was kept");
+    assert_eq!(server.status().0, ServerStatus::Stopped);
+    // Not a crash: the next question loads normally.
+    let again = chat
+        .stream(&ask("Budget?"), &GenParams::default(), &mut |_| true)
+        .unwrap();
+    assert!(again.text.contains("42,500"));
+    assert_eq!(server.generation(), 1);
+    server.stop();
+}
+
+#[test]
+fn background_servers_get_ecoqos_and_answers_keep_normal_priority() {
+    use msd_runtime::host::Priority;
+    let dir = scratch("qos");
+    let embed = ManagedServer::new(config(
+        &dir,
+        ServerRole::Embed,
+        "qos-embed.gguf",
+        Device::Cpu,
+    ));
+    embed.ensure_running().unwrap();
+    let (priority, eco) = embed.process_qos().unwrap();
+    if cfg!(windows) {
+        assert_eq!(priority, Some(Priority::BelowNormal));
+        assert_eq!(eco, Some(true));
+        // While the person types: idle; afterwards below-normal again.
+        embed.set_background_priority(Priority::Idle);
+        assert_eq!(embed.process_qos().unwrap().0, Some(Priority::Idle));
+        embed.set_background_priority(Priority::BelowNormal);
+        assert_eq!(embed.process_qos().unwrap().0, Some(Priority::BelowNormal));
+    }
+    embed.stop();
+
+    let chat = ManagedServer::new(config(&dir, ServerRole::Chat, "qos-chat.gguf", Device::Cpu));
+    chat.ensure_running().unwrap();
+    if cfg!(windows) {
+        assert_eq!(
+            chat.process_qos().unwrap(),
+            (Some(Priority::Normal), Some(false)),
+            "in-app answers keep normal priority"
+        );
+        // Typing never lowers the answer engine.
+        chat.set_background_priority(Priority::Idle);
+        assert_eq!(chat.process_qos().unwrap().0, Some(Priority::Normal));
+    }
+    chat.stop();
+}
+
+#[test]
+fn on_battery_a_starting_server_gets_half_the_threads_and_cpu_chat_reads_small_batches() {
+    let dir = scratch("battery");
+    let mut cfg = config(&dir, ServerRole::Chat, "battery.gguf", Device::Cpu);
+    cfg.threads = 8;
+    let server = ManagedServer::new(cfg);
+    server.set_power_probe(Some(Arc::new(|| Some(false))));
+    let ep = server.ensure_running().unwrap();
+    assert_eq!(
+        ep.batch,
+        msd_runtime::launch::CPU_CHAT_BATCH,
+        "the processor reads the prompt in small batches (256 tokens until its speed is known)"
+    );
+    server.stop();
+    server.set_power_probe(Some(Arc::new(|| Some(true))));
+    server.ensure_running().unwrap();
+    server.stop();
+    let starts = starts_in_log(&dir);
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert!(starts[0].contains(r#""-t", "4""#), "{}", starts[0]);
+    assert!(starts[1].contains(r#""-t", "8""#), "{}", starts[1]);
+    assert!(starts[0].contains(r#""-b", "256""#), "{}", starts[0]);
+
+    // On a GPU the default batch stays (the fake GPU load works on "Vulkan0").
+    let gpu = ManagedServer::new(config(
+        &dir,
+        ServerRole::Chat,
+        "battery-gpu.gguf",
+        Device::Gpu("Vulkan0".into()),
+    ));
+    let ep = gpu.ensure_running().unwrap();
+    assert_eq!(ep.device, Device::Gpu("Vulkan0".into()));
+    assert_eq!(ep.batch, 2048);
+    gpu.stop();
+}
+
+#[test]
+fn a_lost_gpu_is_recorded_as_a_local_incident() {
+    let dir = scratch("incident");
+    let server = ManagedServer::new(config(
+        &dir,
+        ServerRole::Chat,
+        "lost-incident.gguf",
+        Device::Gpu("Vulkan0".into()),
+    ));
+    server.ensure_running().unwrap();
+    let logs = dir.join("logs");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let incidents = loop {
+        let found = msd_runtime::host::read_incidents(&logs);
+        if !found.is_empty() {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "no incident was recorded");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(incidents[0].cause, "device_lost");
+    assert!(
+        incidents[0].event_log_read,
+        "the System log is readable without admin rights"
+    );
+    server.stop();
+}
+
+/// The fake server as `llama-server.exe` in a folder of its own, with a `--version` behaviour.
+fn runtime_copy(name: &str, version: Option<&str>) -> PathBuf {
+    let dir = scratch(name).join("runtime");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("llama-server.exe");
+    std::fs::copy(fake_exe(), &exe).unwrap();
+    if let Some(v) = version {
+        std::fs::write(dir.join("fake-version"), v).unwrap();
+    }
+    exe
+}
+
+#[test]
+fn the_start_check_maps_exit_codes_to_kinds() {
+    use msd_components::pe::{in_system_dir, is_vc_runtime};
+    use msd_runtime::models::{message_kind, start_check_message};
+    use msd_runtime::startcheck::{check, StartCheck};
+    let limit = Duration::from_secs(20);
+    let kind = |c: &StartCheck| start_check_message(c).map(|m| message_kind(&m).to_string());
+
+    let ok = check(&runtime_copy("sc-ok", None), limit, &in_system_dir);
+    assert!(
+        matches!(&ok, StartCheck::Ok(v) if v.contains("version")),
+        "{ok:?}"
+    );
+    assert_eq!(kind(&ok), None);
+
+    let dll = check(
+        &runtime_copy("sc-dll", Some("exit:-1073741515")),
+        limit,
+        &in_system_dir,
+    );
+    assert!(matches!(dll, StartCheck::MissingDll(_)), "{dll:?}");
+    assert_eq!(kind(&dll).as_deref(), Some("missing_dll"));
+
+    let denied = check(
+        &runtime_copy("sc-denied", Some("exit:-1073741790")),
+        limit,
+        &in_system_dir,
+    );
+    assert!(matches!(denied, StartCheck::Blocked(_)), "{denied:?}");
+    assert_eq!(kind(&denied).as_deref(), Some("blocked"));
+
+    let odd = check(
+        &runtime_copy("sc-odd", Some("exit:3")),
+        limit,
+        &in_system_dir,
+    );
+    assert_eq!(odd, StartCheck::Failed(3));
+    assert_eq!(kind(&odd).as_deref(), Some("start_failed"));
+
+    // A busy PC that does not answer in time is not a failure.
+    let slow = check(
+        &runtime_copy("sc-slow", Some("hang")),
+        Duration::from_millis(800),
+        &in_system_dir,
+    );
+    assert!(slow.is_ok(), "{slow:?}");
+
+    // This test binary links the VC++ runtime dynamically when the fake does: on a PC without
+    // it the loader exits 0xC0000135, and the import check names the redistributable.
+    let exe = runtime_copy("sc-vc", Some("exit:-1073741515"));
+    let imports = msd_components::pe::read_imports(&exe).unwrap();
+    if imports.imports.iter().any(|n| is_vc_runtime(n)) {
+        let clean_pc = |n: &str| !is_vc_runtime(n) && in_system_dir(n);
+        let vc = check(&exe, limit, &clean_pc);
+        assert!(matches!(vc, StartCheck::MissingVcRuntime(_)), "{vc:?}");
+        assert_eq!(kind(&vc).as_deref(), Some("missing_vc_runtime"));
+    } else {
+        eprintln!("the fake links the VC++ runtime statically: {imports:?}");
+    }
+    assert!(!check(&exe.with_file_name("missing.exe"), limit, &in_system_dir).is_ok());
+}

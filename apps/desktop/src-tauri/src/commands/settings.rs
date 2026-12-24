@@ -40,6 +40,72 @@ pub struct Settings {
     /// The walkthrough step to come back to.
     #[serde(default)]
     pub onboarding_step: u8,
+    /// Group SH: "Check for updates automatically" (on by default, D21).
+    #[serde(default)]
+    pub update_checks: bool,
+    /// Group RT: ask before downloading on a metered connection (on by default, plan 7.6).
+    #[serde(default = "host_pref_on")]
+    pub ask_on_metered: bool,
+    /// Group RT: keep embedding in the background on battery (off by default, plan 4.3).
+    #[serde(default)]
+    pub embed_on_battery: bool,
+}
+
+fn host_pref_on() -> bool {
+    true
+}
+
+/// Group RT: the runtime's own settings, kept in the same `catalog.sqlite` settings table under
+/// their own keys (`ask_on_metered`, `embed_on_battery`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostPrefs {
+    pub ask_on_metered: bool,
+    pub embed_on_battery: bool,
+}
+
+impl Default for HostPrefs {
+    fn default() -> Self {
+        Self {
+            ask_on_metered: true,
+            embed_on_battery: false,
+        }
+    }
+}
+
+impl HostPrefs {
+    /// From the stored values (`"true"` / `"false"`; missing keys keep the defaults).
+    pub fn from_values(ask_on_metered: Option<&str>, embed_on_battery: Option<&str>) -> Self {
+        let d = Self::default();
+        Self {
+            ask_on_metered: ask_on_metered.map_or(d.ask_on_metered, |v| v != "false"),
+            embed_on_battery: embed_on_battery.map_or(d.embed_on_battery, |v| v == "true"),
+        }
+    }
+}
+
+/// The runtime's settings from `catalog.sqlite` (defaults when the catalog cannot be read).
+pub fn host_prefs() -> HostPrefs {
+    let Some(store) = crate::setup::catalog() else {
+        return HostPrefs::default();
+    };
+    let Ok(guard) = store.lock() else {
+        return HostPrefs::default();
+    };
+    let get = |key: &str| guard.setting(key).ok().flatten();
+    HostPrefs::from_values(
+        get("ask_on_metered").as_deref(),
+        get("embed_on_battery").as_deref(),
+    )
+}
+
+fn store_host_prefs(prefs: &HostPrefs) -> Result<(), String> {
+    let store = crate::setup::catalog()
+        .ok_or_else(|| "Settings could not be saved on this PC.".to_string())?;
+    let guard = store
+        .lock()
+        .map_err(|_| "Settings are busy. Try again.".to_string())?;
+    guard.set_setting("ask_on_metered", &prefs.ask_on_metered.to_string())?;
+    guard.set_setting("embed_on_battery", &prefs.embed_on_battery.to_string())
 }
 
 impl From<&AppSettings> for Settings {
@@ -61,7 +127,19 @@ impl From<&AppSettings> for Settings {
             offline: s.offline,
             onboarded: s.onboarded,
             onboarding_step: s.onboarding_step,
+            update_checks: s.update_checks,
+            ask_on_metered: HostPrefs::default().ask_on_metered,
+            embed_on_battery: HostPrefs::default().embed_on_battery,
         }
+    }
+}
+
+impl Settings {
+    /// Add the runtime's own settings (group RT).
+    pub fn with_host_prefs(mut self, prefs: HostPrefs) -> Self {
+        self.ask_on_metered = prefs.ask_on_metered;
+        self.embed_on_battery = prefs.embed_on_battery;
+        self
     }
 }
 
@@ -90,6 +168,8 @@ pub struct SettingsPatch {
     pub offline: Option<bool>,
     pub onboarded: Option<bool>,
     pub onboarding_step: Option<u8>,
+    /// Group SH: the update-check switch.
+    pub update_checks: Option<bool>,
 }
 
 /// English or Greek, by the language the settings will have.
@@ -185,6 +265,9 @@ pub fn apply_patch(current: &AppSettings, patch: SettingsPatch) -> Result<AppSet
     if let Some(step) = patch.onboarding_step {
         next.onboarding_step = step;
     }
+    if let Some(checks) = patch.update_checks {
+        next.update_checks = checks;
+    }
     Ok(next)
 }
 
@@ -267,7 +350,9 @@ pub fn settings_get() -> Result<Settings, String> {
     let guard = settings()
         .lock()
         .map_err(|_| "Settings are busy. Try again.".to_string())?;
-    Ok(Settings::from(&*guard).with_mode(crate::setup::mode().safe_mode))
+    Ok(Settings::from(&*guard)
+        .with_mode(crate::setup::mode().safe_mode)
+        .with_host_prefs(host_prefs()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -284,6 +369,9 @@ pub fn settings_set(
     offline: Option<bool>,
     onboarded: Option<bool>,
     onboarding_step: Option<u8>,
+    update_checks: Option<bool>,
+    ask_on_metered: Option<bool>,
+    embed_on_battery: Option<bool>,
 ) -> Result<Settings, String> {
     let mut guard = settings()
         .lock()
@@ -302,6 +390,7 @@ pub fn settings_set(
             offline,
             onboarded,
             onboarding_step,
+            update_checks,
         },
     )?;
     if let Err(err) = persist_settings(&next) {
@@ -315,9 +404,24 @@ pub fn settings_set(
         || next.offline != guard.offline;
     let went_offline = next.offline && !guard.offline;
     let went_online = !next.offline && guard.offline;
+    let updates_changed =
+        next.update_checks != guard.update_checks || next.offline != guard.offline;
     *guard = next;
     let result = Settings::from(&*guard).with_mode(crate::setup::mode().safe_mode);
     drop(guard);
+    // Group RT: the metered-connection question and background embedding on battery.
+    let before = host_prefs();
+    let prefs = HostPrefs {
+        ask_on_metered: ask_on_metered.unwrap_or(before.ask_on_metered),
+        embed_on_battery: embed_on_battery.unwrap_or(before.embed_on_battery),
+    };
+    if prefs != before {
+        if let Err(err) = store_host_prefs(&prefs) {
+            tracing::warn!("runtime settings kept for this session only: {err}");
+        }
+        crate::commands::components::apply_host_prefs(&before, &prefs);
+    }
+    let result = result.with_host_prefs(prefs);
     if net_changed {
         // Downloads that start or resume from now on use the new proxy, limit and offline mode.
         crate::commands::components::refresh_net_with(went_offline, went_online);
@@ -328,6 +432,11 @@ pub fn settings_set(
         }
         if theme_changed {
             crate::setup::apply_window_theme(app, &result.theme);
+        }
+        if updates_changed {
+            // The Update section and banner follow the switch and offline mode at once.
+            use tauri::Emitter;
+            let _ = app.emit(crate::update::UPDATE_EVENT, crate::update::status());
         }
     }
     Ok(result)
@@ -354,9 +463,11 @@ mod tests {
                 offline: Some(true),
                 onboarded: Some(true),
                 onboarding_step: Some(2),
+                update_checks: Some(false),
             },
         )
         .unwrap();
+        assert!(!next.update_checks);
         assert_eq!(next.theme, "dark");
         assert_eq!(next.language, "el");
         assert!(next.advanced);
@@ -464,6 +575,28 @@ mod tests {
     }
 
     #[test]
+    fn host_prefs_default_and_parse() {
+        assert_eq!(
+            HostPrefs::default(),
+            HostPrefs {
+                ask_on_metered: true,
+                embed_on_battery: false
+            }
+        );
+        assert_eq!(HostPrefs::from_values(None, None), HostPrefs::default());
+        let set = HostPrefs::from_values(Some("false"), Some("true"));
+        assert!(!set.ask_on_metered && set.embed_on_battery);
+        let json =
+            serde_json::to_value(Settings::from(&AppSettings::default()).with_host_prefs(set))
+                .unwrap();
+        assert_eq!(json["ask_on_metered"], false);
+        assert_eq!(json["embed_on_battery"], true);
+        let plain = serde_json::to_value(Settings::from(&AppSettings::default())).unwrap();
+        assert_eq!(plain["ask_on_metered"], true);
+        assert_eq!(plain["embed_on_battery"], false);
+    }
+
+    #[test]
     fn ui_shape_keeps_theme_and_model() {
         let json = serde_json::to_value(Settings::from(&AppSettings::default())).unwrap();
         assert_eq!(json["theme"], "system");
@@ -477,6 +610,7 @@ mod tests {
         assert_eq!(json["offline"], false);
         assert_eq!(json["onboarded"], false);
         assert_eq!(json["onboarding_step"], 0);
+        assert_eq!(json["update_checks"], true);
         let safe = Settings::from(&AppSettings {
             language: "el".into(),
             ..AppSettings::default()

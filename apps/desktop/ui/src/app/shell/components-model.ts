@@ -3,6 +3,7 @@
  * `crates/msd-types/src/api.rs` (lane L2) and reads every field defensively,
  * so the panel works with today's mock rows and with the real manager.
  */
+import { copyFor } from "../../copy";
 import { formatBytes, formatDuration, formatSpeed, percentOf } from "./format";
 import { fill, type ShellStrings } from "./strings";
 import type { UiLanguage } from "../theme";
@@ -43,22 +44,26 @@ export type ComponentRow = {
 
 export type ErrorKind =
   | "offline"
+  | "metered"
   | "network"
   | "disk_full"
   | "hash_mismatch"
   | "installed_damaged"
   | "source_failed"
   | "io"
+  | "blocked"
   | "other";
 
 const ERROR_KINDS: readonly ErrorKind[] = [
   "offline",
+  "metered",
   "network",
   "disk_full",
   "hash_mismatch",
   "installed_damaged",
   "source_failed",
   "io",
+  "blocked",
   "other",
 ];
 
@@ -276,6 +281,8 @@ export type PanelSummary = {
   anyFailed: boolean;
   anyPaused: boolean;
   anyWaiting: boolean;
+  /** Rows held until the person says yes on a metered connection. */
+  anyMetered: boolean;
   chatReady: boolean;
   embedReady: boolean;
   chatPercent: number | null;
@@ -330,6 +337,7 @@ export function summarize(rows: ComponentRow[]): PanelSummary {
     anyFailed: rows.some((row) => row.status === "failed"),
     anyPaused: rows.some((row) => row.status === "paused"),
     anyWaiting: rows.some((row) => row.status === "waiting"),
+    anyMetered: rows.some((row) => row.status === "waiting" && row.errorKind === "metered"),
     chatReady: runtimeReady && chat.some((row) => row.status === "ready"),
     embedReady: runtimeReady && embed.some((row) => row.status === "ready"),
     chatPercent: chatRow ? chatRow.progress : null,
@@ -416,6 +424,9 @@ export function statusText(row: ComponentRow, s: ShellStrings, language: UiLangu
     case "paused":
       return row.progress > 0 ? `${s.stPaused} · ${row.progress}%` : s.stPaused;
     case "waiting":
+      if (row.errorKind === "metered") {
+        return copyFor(language).meteredWaiting;
+      }
       return row.errorKind === "offline" ? s.stOfflineMode : s.stWaiting;
     case "failed": {
       const reason = errorReason(row, s, language);
@@ -433,6 +444,8 @@ export function errorReason(row: ComponentRow, s: ShellStrings, language: UiLang
   switch (row.errorKind) {
     case "offline":
       return s.compOfflineMode;
+    case "metered":
+      return copyFor(language).k_component_metered;
     case "network":
       return s.errNetwork;
     case "disk_full":
@@ -445,6 +458,8 @@ export function errorReason(row: ComponentRow, s: ShellStrings, language: UiLang
       return s.errSourceFailed;
     case "io":
       return s.errIo;
+    case "blocked":
+      return copyFor(language).k_component_blocked;
     default:
       return language === "en" ? row.error : null;
   }
@@ -470,7 +485,7 @@ export function statusTone(status: ComponentStatus): StatusTone {
   }
 }
 
-export type RowAction = "start" | "pause" | "resume" | "cancel" | "retry" | "move" | "online";
+export type RowAction = "start" | "pause" | "resume" | "cancel" | "retry" | "move" | "online" | "metered";
 
 /** Buttons shown on a row; the menu (verify, remove, folder, source) is separate. */
 export function rowActions(row: ComponentRow): RowAction[] {
@@ -482,8 +497,15 @@ export function rowActions(row: ComponentRow): RowAction[] {
     case "paused":
       return ["resume", "cancel"];
     case "waiting":
+      if (row.errorKind === "metered") {
+        return ["metered", "cancel"];
+      }
       return row.errorKind === "offline" ? ["online", "cancel"] : ["cancel"];
     case "failed":
+      if (row.errorKind === "blocked") {
+        // The signed manifest blocks it: nothing to retry until an app update (plan 7.5).
+        return [];
+      }
       return row.errorKind === "disk_full" || row.errorKind === "io" ? ["move", "retry"] : ["retry"];
     default:
       return [];
@@ -517,6 +539,10 @@ export function answersStatus(
   }
   if (summary.anyPaused && !summary.busy) {
     return { variant: "warning", label: s.statusPaused };
+  }
+  if (summary.anyMetered) {
+    // Online, but held for the person's OK: not "waiting for internet" (UX3-02).
+    return { variant: "warning", label: s.statusMetered };
   }
   if (summary.anyWaiting) {
     return { variant: "warning", label: s.statusWaiting };
@@ -560,4 +586,14 @@ export function modelsFolder(rows: readonly Pick<ComponentRow, "role" | "folder"
     rows.find((row) => row.role !== "runtime" && row.folder)?.folder ??
     null;
   return folder ? folder.replace(/[\\/]models[\\/]?$/i, "") : null;
+}
+
+/** Rows waiting because the connection is metered (group RT's `error_kind` "metered"). */
+export function meteredRows(rows: ComponentRow[]): ComponentRow[] {
+  return rows.filter((row) => row.status === "waiting" && row.errorKind === "metered");
+}
+
+/** Bytes still to download for those rows ("Download 1.6 GB now?"). */
+export function meteredBytes(rows: ComponentRow[]): number {
+  return meteredRows(rows).reduce((sum, row) => sum + Math.max(0, row.total - row.received), 0);
 }

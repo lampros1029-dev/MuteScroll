@@ -19,6 +19,7 @@ members = [
   "crates/msd-bridge",
   "crates/msd-eval",
   "crates/msd-cli",
+  "tools/manifest-sign",
 ]
 
 [workspace.package]

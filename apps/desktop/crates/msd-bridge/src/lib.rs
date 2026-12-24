@@ -7,6 +7,7 @@
 //! - `--unregister-assistants` (the uninstaller removes only our assistant entries)
 
 pub mod config;
+pub mod handover;
 pub mod launch;
 pub mod relay;
 pub mod selftest;

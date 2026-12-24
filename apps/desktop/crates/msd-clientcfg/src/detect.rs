@@ -26,7 +26,7 @@ pub fn codex_home(dirs: &UserDirs) -> PathBuf {
 /// Claude Desktop's config: the MSIX (Store/packaged) location when that package exists,
 /// else the classic `%APPDATA%\Claude` location.
 pub fn claude_desktop_config(dirs: &UserDirs) -> PathBuf {
-    if let Some(package) = claude_msix_package(&dirs.localappdata) {
+    if let Some(package) = claude_msix_package(&dirs.localappdata, &dirs.packages) {
         return package
             .join("LocalCache")
             .join("Roaming")
@@ -38,27 +38,106 @@ pub fn claude_desktop_config(dirs: &UserDirs) -> PathBuf {
         .join("claude_desktop_config.json")
 }
 
-/// `%LOCALAPPDATA%\Packages\<family>` for Claude Desktop, matched on the package folder name
-/// (`Claude_<publisher>` or `AnthropicPBC.Claude_<publisher>`).
-fn claude_msix_package(localappdata: &Path) -> Option<PathBuf> {
-    let packages = localappdata.join("Packages");
-    let mut found: Vec<PathBuf> = std::fs::read_dir(packages)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            (name.starts_with("claude_") || name.starts_with("anthropicpbc.claude_"))
-                && entry
-                    .path()
-                    .join("LocalCache")
-                    .join("Roaming")
-                    .join("Claude")
-                    .is_dir()
-        })
-        .map(|entry| entry.path())
-        .collect();
-    found.sort();
-    found.into_iter().next()
+/// Package families Claude Desktop is known to ship under (`Packages\<family>`).
+pub const CLAUDE_FAMILIES: &[&str] = &["Claude_pzs8sxrjxfjjc"];
+
+fn is_claude_family(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.starts_with("claude_") || name.starts_with("anthropicpbc.claude_")
+}
+
+/// Where the MSIX package of Claude Desktop is looked up (ULTRAPLAN §5.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Packages {
+    /// Windows' packaging API (`GetPackagesByPackageFamily`); when it cannot answer, a package
+    /// folder Claude has written to counts as installed.
+    System,
+    /// Tests: exactly these families are installed for this user.
+    Installed(Vec<String>),
+    /// The packaging API is not available: only the folder scan.
+    FoldersOnly,
+}
+
+impl Packages {
+    /// `Some(true)` installed, `Some(false)` not installed, `None` when nobody can tell.
+    pub fn installed(&self, family: &str) -> Option<bool> {
+        match self {
+            Self::System => system_package_installed(family),
+            Self::Installed(families) => {
+                Some(families.iter().any(|f| f.eq_ignore_ascii_case(family)))
+            }
+            Self::FoldersOnly => None,
+        }
+    }
+}
+
+/// Asks Windows whether any package of `family` is installed for the current user.
+#[cfg(windows)]
+pub fn system_package_installed(family: &str) -> Option<bool> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+    use windows_sys::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily;
+    let wide: Vec<u16> = family.encode_utf16().chain(Some(0)).collect();
+    let mut count = 0u32;
+    let mut length = 0u32;
+    // SAFETY: a NUL-terminated name and zero-sized buffers: the call only reports how many
+    // packages there are (ERROR_INSUFFICIENT_BUFFER when there is at least one).
+    let status = unsafe {
+        GetPackagesByPackageFamily(
+            wide.as_ptr(),
+            &mut count,
+            std::ptr::null_mut(),
+            &mut length,
+            std::ptr::null_mut(),
+        )
+    };
+    match status {
+        ERROR_SUCCESS => Some(count > 0),
+        ERROR_INSUFFICIENT_BUFFER => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn system_package_installed(_family: &str) -> Option<bool> {
+    None
+}
+
+/// `%LOCALAPPDATA%\Packages\<family>` for Claude Desktop. Candidates are the known families
+/// and the package folders named `Claude_<publisher>` or `AnthropicPBC.Claude_<publisher>`; the
+/// packaging API says which one is installed. When it cannot answer, the folder scan decides:
+/// the first candidate whose `LocalCache\Roaming\Claude` folder exists.
+pub fn claude_msix_package(localappdata: &Path, packages: &Packages) -> Option<PathBuf> {
+    let root = localappdata.join("Packages");
+    let mut families: Vec<String> = CLAUDE_FAMILIES.iter().map(|f| f.to_string()).collect();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        let mut scanned: Vec<String> = entries
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| is_claude_family(name))
+            .collect();
+        scanned.sort();
+        for name in scanned {
+            match families.iter().position(|f| f.eq_ignore_ascii_case(&name)) {
+                // Keep the folder's own spelling.
+                Some(at) => families[at] = name,
+                None => families.push(name),
+            }
+        }
+    }
+    families.into_iter().find_map(|family| {
+        let folder = root.join(&family);
+        match packages.installed(&family) {
+            Some(true) => Some(folder),
+            Some(false) => None,
+            None => folder
+                .join("LocalCache")
+                .join("Roaming")
+                .join("Claude")
+                .is_dir()
+                .then_some(folder),
+        }
+    })
 }
 
 pub fn config_path(client: ClientId, dirs: &UserDirs) -> Option<PathBuf> {
@@ -81,7 +160,7 @@ pub fn found(client: ClientId, dirs: &UserDirs) -> bool {
         }
         ClientId::ClaudeDesktop => {
             dirs.appdata.join("Claude").is_dir()
-                || claude_msix_package(&dirs.localappdata).is_some()
+                || claude_msix_package(&dirs.localappdata, &dirs.packages).is_some()
         }
     }
 }
@@ -219,5 +298,83 @@ mod tests {
             Some(root.join("codex-home").join("config.toml"))
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn msix_config(package: &Path) -> PathBuf {
+        package
+            .join("LocalCache")
+            .join("Roaming")
+            .join("Claude")
+            .join("claude_desktop_config.json")
+    }
+
+    #[test]
+    fn the_packaging_api_decides_which_claude_package_is_installed() {
+        let root = crate::testutil::scratch("msix-api");
+        let mut dirs = UserDirs::under(&root);
+        let packages = dirs.localappdata.join("Packages");
+        let classic = dirs
+            .appdata
+            .join("Claude")
+            .join("claude_desktop_config.json");
+        // A leftover folder of an uninstalled package, with Claude's data still in it.
+        let stale = packages.join("AnthropicPBC.Claude_oldoldold0000");
+        std::fs::create_dir_all(stale.join("LocalCache").join("Roaming").join("Claude")).unwrap();
+        // The installed package has not been started yet, so it has no Claude folder yet.
+        let fresh = packages.join("Claude_pzs8sxrjxfjjc");
+        std::fs::create_dir_all(&fresh).unwrap();
+
+        // The API says the known family is installed: its folder, never the stale one.
+        dirs.packages = Packages::Installed(vec!["claude_PZS8SXRJXFJJC".into()]);
+        assert_eq!(claude_desktop_config(&dirs), msix_config(&fresh));
+        assert!(found(ClientId::ClaudeDesktop, &dirs));
+
+        // A family only the folder scan knows, confirmed by the API.
+        dirs.packages = Packages::Installed(vec!["AnthropicPBC.Claude_oldoldold0000".into()]);
+        assert_eq!(claude_desktop_config(&dirs), msix_config(&stale));
+
+        // Nothing installed: the stale folder does not count, the classic path is used.
+        dirs.packages = Packages::Installed(Vec::new());
+        assert_eq!(claude_desktop_config(&dirs), classic);
+        assert!(!found(ClientId::ClaudeDesktop, &dirs));
+
+        // The API cannot answer: the folder scan picks the folder Claude wrote to.
+        dirs.packages = Packages::FoldersOnly;
+        assert_eq!(claude_desktop_config(&dirs), msix_config(&stale));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The real packaging API on this PC: a family that cannot exist is "not installed", and at
+    /// least one of this user's own package folders is "installed". Reads folder names only.
+    #[cfg(windows)]
+    #[test]
+    fn the_real_packaging_api_answers() {
+        assert_eq!(
+            system_package_installed("MuteScroll.NotAPackage_0000000000000"),
+            Some(false)
+        );
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let families: Vec<String> = std::fs::read_dir(PathBuf::from(local).join("Packages"))
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.contains('_') && !name.contains(' '))
+                    .take(40)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if families.is_empty() {
+            eprintln!("skipped: this user has no package folders");
+            return;
+        }
+        assert!(
+            families
+                .iter()
+                .any(|family| system_package_installed(family) == Some(true)),
+            "none of {families:?} is reported installed"
+        );
     }
 }

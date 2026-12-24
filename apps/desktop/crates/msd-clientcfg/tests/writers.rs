@@ -592,3 +592,260 @@ fn links_opened_for_the_assistant_are_journaled_and_cleaned_up() {
     );
     assert!(Journal::load(&env.data).entries.is_empty());
 }
+
+/// A stand-in for the Codex CLI: `mcp add` rewrites `config.toml` the way a serializer would
+/// (comments gone), `mcp remove` drops the entry, `fail_add` makes `mcp add` fail like an older
+/// Codex without the subcommand.
+struct FakeCodex {
+    config: PathBuf,
+    calls: RefCell<Vec<Vec<String>>>,
+    fail_add: bool,
+}
+
+impl FakeCodex {
+    fn new(env: &Env, fail_add: bool) -> Self {
+        Self {
+            config: env.path(ClientId::Codex),
+            calls: RefCell::new(Vec::new()),
+            fail_add,
+        }
+    }
+
+    fn verbs(&self) -> Vec<String> {
+        self.calls
+            .borrow()
+            .iter()
+            .map(|args| args[..2].join(" "))
+            .collect()
+    }
+}
+
+impl CommandRunner for FakeCodex {
+    fn run(&self, _program: &Path, args: &[String]) -> Result<RunOutput, String> {
+        self.calls.borrow_mut().push(args.to_vec());
+        let text = fs::read_to_string(&self.config).unwrap_or_default();
+        let stripped: String = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let done = |stdout: &str| RunOutput {
+            success: true,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        };
+        match args.get(1).map(String::as_str) {
+            Some("add") if self.fail_add => Ok(RunOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: "error: unrecognized subcommand 'add'".into(),
+            }),
+            Some("add") => {
+                let bridge = &args[4];
+                let next = msd_clientcfg::tomledit::set_entry(&stripped, bridge, true).unwrap();
+                fs::create_dir_all(self.config.parent().unwrap()).unwrap();
+                fs::write(&self.config, next).unwrap();
+                Ok(done("Added global MCP server 'mutescroll-library'."))
+            }
+            Some("remove") => {
+                if let Some(next) = msd_clientcfg::tomledit::remove_entry(&text).unwrap() {
+                    fs::write(&self.config, next).unwrap();
+                }
+                Ok(done("Removed global MCP server 'mutescroll-library'."))
+            }
+            _ => Ok(done("")),
+        }
+    }
+}
+
+/// A `codex.cmd` on the fake profile's PATH, so `find_codex` sees a Codex CLI.
+fn codex_on_path(env: &mut Env, script: &str) -> PathBuf {
+    let bin = env.root.join("npm");
+    fs::create_dir_all(&bin).unwrap();
+    let shim = bin.join("codex.cmd");
+    fs::write(&shim, script).unwrap();
+    env.dirs.path = vec![env.root.join("missing"), bin];
+    shim
+}
+
+#[test]
+fn codex_connects_with_its_own_cli_and_undo_restores_the_bytes() {
+    let mut env = Env::new("codex-cli");
+    codex_on_path(&mut env, "@echo off\r\n");
+    let path = env.write(ClientId::Codex, CODEX_FIXTURE.as_bytes());
+    let planned = plan(ClientId::Codex, BRIDGE, &env.dirs);
+    assert_eq!(planned.method, Method::Cli);
+    assert_eq!(
+        planned.command.as_deref(),
+        Some(format!("codex mcp add mutescroll-library -- \"{BRIDGE}\" stdio --managed-by=mutescroll-desktop").as_str())
+    );
+    let codex = FakeCodex::new(&env, false);
+    let applied =
+        msd_clientcfg::apply_codex(BRIDGE, &env.dirs, &env.data, &codex, &options()).unwrap();
+    assert!(applied.changed);
+    assert!(applied.backup.is_some());
+    assert_eq!(codex.verbs(), vec!["mcp add"]);
+    assert_eq!(
+        codex.calls.borrow()[0],
+        [
+            "mcp",
+            "add",
+            "mutescroll-library",
+            "--",
+            BRIDGE,
+            "stdio",
+            "--managed-by=mutescroll-desktop"
+        ]
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[mcp_servers.mutescroll-library]"));
+    assert!(text.contains("[mcp_servers.github]"));
+    let journal = Journal::load(&env.data);
+    assert_eq!(journal.for_client("codex")[0].method, "codex-cli");
+
+    // Connecting again finds the entry in place and runs nothing.
+    let again =
+        msd_clientcfg::apply_codex(BRIDGE, &env.dirs, &env.data, &codex, &options()).unwrap();
+    assert!(!again.changed);
+    assert_eq!(codex.calls.borrow().len(), 1);
+
+    // Undo puts back the exact bytes from before, comments included.
+    let outcome = undo(ClientId::Codex, &env.dirs, &env.data, &SystemRunner).unwrap();
+    assert!(outcome.restored_backup);
+    assert_eq!(fs::read_to_string(&path).unwrap(), CODEX_FIXTURE);
+    assert!(Journal::load(&env.data).entries.is_empty());
+    env.assert_contained();
+}
+
+#[test]
+fn a_codex_cli_without_mcp_add_falls_back_to_the_file_merge() {
+    let mut env = Env::new("codex-cli-old");
+    codex_on_path(&mut env, "@echo off\r\n");
+    let path = env.write(ClientId::Codex, CODEX_FIXTURE.as_bytes());
+    let codex = FakeCodex::new(&env, true);
+    let applied =
+        msd_clientcfg::apply_codex(BRIDGE, &env.dirs, &env.data, &codex, &options()).unwrap();
+    assert!(applied.changed);
+    assert_eq!(codex.verbs(), vec!["mcp add"]);
+    // The careful merge kept the comments; one backup (the merge's), none left by the CLI try.
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# profiles below"));
+    assert!(text.contains("[mcp_servers.mutescroll-library]"));
+    assert_eq!(
+        Journal::load(&env.data).for_client("codex")[0].method,
+        "file"
+    );
+    let backups = fs::read_dir(msd_clientcfg::journal::clients_dir(&env.data).join("codex"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(backups, 1);
+    // No Codex CLI at all: the merge, as before.
+    let mut plain = Env::new("codex-no-cli");
+    plain.dirs.path.clear();
+    assert_eq!(
+        plan(ClientId::Codex, BRIDGE, &plain.dirs).method,
+        Method::FileMerge
+    );
+    let nobody = FakeCodex::new(&plain, false);
+    msd_clientcfg::apply_codex(BRIDGE, &plain.dirs, &plain.data, &nobody, &options()).unwrap();
+    assert!(nobody.calls.borrow().is_empty());
+    assert_eq!(
+        Journal::load(&plain.data).for_client("codex")[0].method,
+        "file"
+    );
+}
+
+#[test]
+fn a_foreign_codex_entry_is_replaced_by_the_cli_only_after_consent() {
+    let mut env = Env::new("codex-cli-foreign");
+    codex_on_path(&mut env, "@echo off\r\n");
+    let path = env.write(
+        ClientId::Codex,
+        b"[mcp_servers.mutescroll-library]\ncommand = \"someone-else.exe\"\n",
+    );
+    let codex = FakeCodex::new(&env, false);
+    let refused = msd_clientcfg::apply_codex(BRIDGE, &env.dirs, &env.data, &codex, &options());
+    assert!(
+        matches!(refused, Err(CfgError::ForeignEntry(_))),
+        "{refused:?}"
+    );
+    assert!(codex.calls.borrow().is_empty());
+    let agreed = ApplyOptions {
+        replace_foreign: true,
+        ..options()
+    };
+    msd_clientcfg::apply_codex(BRIDGE, &env.dirs, &env.data, &codex, &agreed).unwrap();
+    assert_eq!(codex.verbs(), vec!["mcp remove", "mcp add"]);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("someone-else.exe"));
+    assert!(text.contains("--managed-by=mutescroll-desktop"));
+}
+
+/// The real process runner and a `codex.cmd` shim: a bridge path full of `cmd.exe` syntax
+/// reaches Codex as one unchanged argument and runs nothing else.
+#[cfg(windows)]
+#[test]
+fn codex_cli_arguments_are_passed_without_a_shell() {
+    let mut env = Env::new("codex-cli-real");
+    let sentinel = env.root.join("pwned.txt");
+    let bridge = format!(
+        r#"C:\R&D 100%PATH%^ (x)!\b"&echo injected>"{}"#,
+        sentinel.display()
+    );
+    let log = env.root.join("codex-args.txt");
+    let prepared = env.root.join("prepared.toml");
+    fs::write(
+        &prepared,
+        msd_clientcfg::tomledit::set_entry("", &bridge, false).unwrap(),
+    )
+    .unwrap();
+    let config = env.path(ClientId::Codex);
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let mut script = String::from("@echo off\r\n");
+    for n in 1..=8 {
+        script.push_str(&format!(">>\"{}\" echo(%{n}\r\n", log.display()));
+    }
+    script.push_str(&format!(
+        "if \"%~2\"==\"add\" copy /y \"{}\" \"{}\" >nul\r\nexit /b 0\r\n",
+        prepared.display(),
+        config.display()
+    ));
+    codex_on_path(&mut env, &script);
+    let applied =
+        msd_clientcfg::apply_codex(&bridge, &env.dirs, &env.data, &SystemRunner, &options())
+            .unwrap();
+    assert!(applied.changed);
+    assert!(!sentinel.exists(), "the bridge path ran as a command");
+    // `%n` keeps the quotes cmd.exe needs; inside them a quote is doubled. Undone, every
+    // argument is exactly what was passed, and there is no eighth one.
+    let logged = fs::read_to_string(&log).unwrap();
+    let unquote = |line: &str| match line.strip_prefix('"').and_then(|l| l.strip_suffix('"')) {
+        Some(inner) => inner.replace("\"\"", "\""),
+        None => line.to_string(),
+    };
+    let args: Vec<String> = logged.lines().map(unquote).collect();
+    assert_eq!(
+        args,
+        vec![
+            "mcp",
+            "add",
+            "mutescroll-library",
+            "--",
+            bridge.as_str(),
+            "stdio",
+            "--managed-by=mutescroll-desktop",
+            "",
+        ],
+        "{logged}"
+    );
+    assert!(logged.contains("100%PATH%^ (x)!"), "{logged}");
+    assert_eq!(
+        Journal::load(&env.data).for_client("codex")[0].method,
+        "codex-cli"
+    );
+    // Undo deletes the file Codex created, since nobody changed it after.
+    let outcome = undo(ClientId::Codex, &env.dirs, &env.data, &SystemRunner).unwrap();
+    assert!(outcome.deleted_file);
+    assert!(!config.exists());
+    env.assert_contained();
+}

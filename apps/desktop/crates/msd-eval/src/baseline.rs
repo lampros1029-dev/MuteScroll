@@ -133,6 +133,7 @@ impl TrigramBaseline {
         Answer {
             refused: hits.is_empty(),
             hits,
+            dup5: false,
         }
     }
 }

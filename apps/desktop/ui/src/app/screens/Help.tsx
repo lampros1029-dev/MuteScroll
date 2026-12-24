@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Button } from "@astryxdesign/core/Button";
+import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Kbd } from "@astryxdesign/core/Kbd";
 import { List, ListItem } from "@astryxdesign/core/List";
@@ -53,6 +54,8 @@ export function Help({ onRepair }: HelpProps) {
   const [folderNote, setFolderNote] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  /** "Include crash files": off by default; a crash file may hold text from transcripts (D20). */
+  const [withDumps, setWithDumps] = useState(false);
   const articles = articlesFor(language);
   const shown = filterArticles(articles, query);
   const selected = articles.find((article) => article.id === selectedId) ?? null;
@@ -91,13 +94,19 @@ export function Help({ onRepair }: HelpProps) {
         </VStack>
       )}
       <Text as="p">{copy.aboutLicense}</Text>
+      <CheckboxInput
+        label={copy.diagIncludeDumps}
+        description={copy.diagIncludeDumpsBody}
+        value={withDumps}
+        onChange={(checked) => setWithDumps(checked)}
+      />
       <HStack gap={3} wrap="wrap">
         <Button
           label={copy.helpDiag}
           variant="primary"
           size="lg"
           onClick={() => {
-            void invokeCommand<DiagReport>("diag_create")
+            void invokeCommand<DiagReport>("diag_create", { include_crash_dumps: withDumps })
               .then((report) => setNotes(Array.isArray(report?.notes) ? report.notes : []))
               .catch((error) => setNotes([errorText(error) || copy.helpDiagFailed]));
           }}

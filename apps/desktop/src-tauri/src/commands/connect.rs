@@ -13,8 +13,8 @@ use std::path::PathBuf;
 
 use msd_clientcfg::writer::preview_change;
 use msd_clientcfg::{
-    apply_claude_code, apply_merge, find_claude, plan, undo, ApplyOptions, CfgError, ClientId,
-    Method, SystemRunner, UserDirs,
+    apply_claude_code, apply_codex, apply_merge, find_claude, plan, undo, ApplyOptions, CfgError,
+    ClientId, Method, SystemRunner, UserDirs,
 };
 use serde::Serialize;
 
@@ -57,7 +57,12 @@ pub struct ConnectPreview {
 pub struct ConnectOutcome {
     pub ok: bool,
     pub client: String,
+    /// English text (logs, older pages). The UI shows `k_connect_<message_kind>` instead.
     pub message: Option<String>,
+    /// What happened, as a stable id: one of [`CONNECT_KINDS`] (R3-M3).
+    pub message_kind: Option<String>,
+    /// The file the message names (`{path}`), for `read_only` and `foreign_entry`.
+    pub message_path: Option<String>,
     /// Entry to add by hand when the app could not write it.
     pub snippet: Option<String>,
     pub needs_restart: bool,
@@ -68,6 +73,26 @@ pub struct ConnectOutcome {
     pub backup: Option<String>,
     /// Link or file the app opened for the assistant's own install flow.
     pub opened: Option<String>,
+}
+
+/// Every `ConnectOutcome.message_kind`: the outcomes, then [`msd_clientcfg::CFG_ERROR_KINDS`].
+pub const CONNECT_OUTCOME_KINDS: &[&str] = &["restart", "confirm", "removed", "not_connected"];
+
+pub fn connect_kinds() -> Vec<&'static str> {
+    CONNECT_OUTCOME_KINDS
+        .iter()
+        .chain(msd_clientcfg::CFG_ERROR_KINDS)
+        .copied()
+        .collect()
+}
+
+/// `message_kind` for an outcome; every kind is one the UI has text for.
+fn kind(kind: &'static str) -> Option<String> {
+    debug_assert!(
+        connect_kinds().contains(&kind),
+        "{kind} is listed for the UI"
+    );
+    Some(kind.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -176,6 +201,8 @@ fn failure(client: ClientId, error: &CfgError, snippet: Option<String>) -> Conne
         ok: false,
         client: client.as_str().into(),
         message: Some(error.message()),
+        message_kind: kind(error.kind()),
+        message_path: error.path().map(str::to_string),
         snippet,
         needs_restart: false,
         needs_confirm: matches!(error, CfgError::ForeignEntry(_)),
@@ -209,6 +236,8 @@ fn apply(
         ok: true,
         client: client.as_str().into(),
         message: None,
+        message_kind: None,
+        message_path: None,
         snippet: None,
         needs_restart: true,
         needs_confirm: false,
@@ -217,6 +246,25 @@ fn apply(
         opened: None,
     };
     match planned.method {
+        // Codex: its own `codex mcp add` when the CLI is on PATH (falls back to the file merge).
+        _ if client == ClientId::Codex && method != Some("file") => {
+            match apply_codex(&bridge, &dirs, &root, &SystemRunner, &options) {
+                Ok(applied) => {
+                    outcome.path = applied.path;
+                    outcome.backup = applied.backup;
+                }
+                Err(error) => return Ok(failure(client, &error, Some(planned.entry))),
+            }
+        }
+        Method::Cli if client == ClientId::Codex => {
+            match apply_merge(client, &bridge, &dirs, &root, &options) {
+                Ok(applied) => {
+                    outcome.path = applied.path;
+                    outcome.backup = applied.backup;
+                }
+                Err(error) => return Ok(failure(client, &error, Some(planned.entry))),
+            }
+        }
         Method::Cli => {
             let Some(claude) = find_claude(&dirs) else {
                 return Ok(failure(
@@ -280,16 +328,19 @@ fn apply(
         }
     }
     approve(client);
-    outcome.message = Some(match planned.method {
-        Method::Deeplink | Method::Bundle if !file_merge => format!(
+    let confirm = matches!(planned.method, Method::Deeplink | Method::Bundle) && !file_merge;
+    outcome.message = Some(if confirm {
+        format!(
             "Confirm in {}, then try the first question.",
             client.label()
-        ),
-        _ => format!(
+        )
+    } else {
+        format!(
             "Restart {} if it is open, then try the first question.",
             client.label()
-        ),
+        )
     });
+    outcome.message_kind = kind(if confirm { "confirm" } else { "restart" });
     Ok(outcome)
 }
 
@@ -323,23 +374,26 @@ pub async fn connect_remove(client: Option<String>) -> Result<ConnectOutcome, St
             policy.forget(name);
         }
         Ok(match result {
-            Ok(done) => ConnectOutcome {
-                ok: true,
-                client: client.as_str().into(),
-                message: Some(
-                    if done.removed_entry || done.restored_backup || done.deleted_file {
+            Ok(done) => {
+                let removed = done.removed_entry || done.restored_backup || done.deleted_file;
+                ConnectOutcome {
+                    ok: true,
+                    client: client.as_str().into(),
+                    message: Some(if removed {
                         format!("{} no longer reaches your libraries.", client.label())
                     } else {
                         format!("{} had no MuteScroll Desktop entry.", client.label())
-                    },
-                ),
-                snippet: None,
-                needs_restart: true,
-                needs_confirm: false,
-                path: None,
-                backup: None,
-                opened: None,
-            },
+                    }),
+                    message_kind: kind(if removed { "removed" } else { "not_connected" }),
+                    message_path: None,
+                    snippet: None,
+                    needs_restart: true,
+                    needs_confirm: false,
+                    path: None,
+                    backup: None,
+                    opened: None,
+                }
+            }
             Err(error) => failure(client, &error, None),
         })
     })

@@ -23,6 +23,7 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { toSearchResponse, toSegments } from "../../ipc/adapters";
 import type { SearchResponse, Transcript } from "../../ipc/bindings";
 import { inTauri, invokeCommand } from "../../ipc/client";
+import { MeteredPrompt } from "./Components";
 import { useLibrary } from "../library";
 import { setupStarted } from "../shell/components-model";
 import { useComponents } from "../shell/components-store";
@@ -557,6 +558,8 @@ export function Onboarding({ onDone }: OnboardingProps) {
                     </HStack>
                   </VStack>
                 )}
+                {/* Downloads run while transcripts are added: a metered connection asks first (group RT). */}
+                <MeteredPrompt rows={rows} />
                 {hasTranscripts ? (
                   <Banner
                     status="success"

@@ -222,11 +222,25 @@ pub struct Progress {
 /// Part of a per-source reason when the bytes did not hash to the pinned value.
 pub const HASH_MISMATCH: &str = "the file did not match the pinned hash";
 
+/// A row that waits because the connection is metered (plan 7.6): it starts once the person
+/// allows it (`Manager::allow_metered`) or the PC is on an unmetered network.
+pub const METERED_WAIT: &str =
+    "This connection is metered, so the download waits. Allow it, or it starts on an unmetered network.";
+
+/// A component the signed manifest blocks (plan 7.5, [`crate::remote`]): it is not downloaded and
+/// not used. The next app version pins a fixed one.
+pub const BLOCKED: &str =
+    "This version has a known problem, so MuteScroll Desktop does not use it. The next app update brings a fixed one.";
+
 /// Kind of an error message this crate wrote into a row (see [`DownloadError::kind`]), for
 /// messages that are stored as text (`DownloadJob::error`).
 pub fn error_kind_of(message: &str) -> &'static str {
     if message == DownloadError::Offline.user_message() {
         "offline"
+    } else if message == METERED_WAIT {
+        "metered"
+    } else if message == BLOCKED {
+        "blocked"
     } else if message.starts_with("Not enough free space") {
         "disk_full"
     } else if message.contains(HASH_MISMATCH) || message.contains("did not match the pinned hash") {
@@ -264,6 +278,9 @@ pub enum DownloadError {
     /// Every URL failed. One plain reason per URL, in order.
     AllSourcesFailed(Vec<String>),
     Io(String),
+    /// The connection became metered during the download; the part file is kept and the row
+    /// waits ([`METERED_WAIT`]).
+    Metered,
 }
 
 impl DownloadError {
@@ -282,6 +299,7 @@ impl DownloadError {
                 None => "Download failed.".into(),
             },
             DownloadError::Io(msg) => format!("Could not save the file: {msg}"),
+            DownloadError::Metered => METERED_WAIT.into(),
         }
     }
 
@@ -299,6 +317,7 @@ impl DownloadError {
             }
             DownloadError::AllSourcesFailed(_) => "source_failed",
             DownloadError::Io(_) => "io",
+            DownloadError::Metered => "metered",
         }
     }
 
@@ -881,6 +900,7 @@ mod tests {
             DownloadError::AllSourcesFailed(vec![format!("huggingface.co: {HASH_MISMATCH}")]),
             DownloadError::AllSourcesFailed(vec!["github.com: HTTP 404".into()]),
             DownloadError::Io("denied".into()),
+            DownloadError::Metered,
         ];
         let kinds: Vec<&str> = cases.iter().map(|e| e.kind()).collect();
         assert_eq!(
@@ -891,7 +911,8 @@ mod tests {
                 "network",
                 "hash_mismatch",
                 "source_failed",
-                "io"
+                "io",
+                "metered"
             ]
         );
         for error in &cases {
@@ -906,6 +927,7 @@ mod tests {
             "hash_mismatch"
         );
         assert_eq!(error_kind_of("Something else"), "other");
+        assert_eq!(error_kind_of(METERED_WAIT), "metered");
     }
 
     #[test]

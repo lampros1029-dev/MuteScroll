@@ -13,6 +13,7 @@ use msd_types::backend::{ChatMessage, ChatModel, GenOutcome, GenParams};
 use serde::Serialize;
 
 use crate::http;
+use crate::launch::Device;
 use crate::supervisor::{Endpoint, ManagedServer};
 
 /// Measured numbers for one generation.
@@ -45,8 +46,30 @@ const IDLE_AFTER_STOP: Duration = Duration::from_secs(2);
 /// Upper bound for the slot to free after a stop while the prompt is still being read.
 const IDLE_WHILE_READING_MAX: Duration = Duration::from_secs(30);
 
-/// llama-server's default logical batch (`-b`, the chat flags do not change it).
-const PROMPT_BATCH: u32 = 2048;
+/// Prompt speed assumed before one is measured on a device (prompt tokens per second). Low on
+/// purpose: a low guess only waits longer for the slot, a high one restarts the server.
+const GUESS_GPU_PROMPT_TPS: f64 = 300.0;
+const GUESS_CPU_PROMPT_TPS: f64 = 30.0;
+
+/// Prompts shorter than this do not update the measured prompt speed (fixed costs dominate).
+const MIN_MEASURED_PROMPT: u32 = 64;
+
+/// Last measured prompt speed per device (prompt tokens per second).
+#[derive(Debug, Clone, Copy, Default)]
+struct PromptSpeed {
+    cpu: Option<f64>,
+    gpu: Option<f64>,
+}
+
+impl PromptSpeed {
+    fn slot(&mut self, device: &Device) -> &mut Option<f64> {
+        if device.is_gpu() {
+            &mut self.gpu
+        } else {
+            &mut self.cpu
+        }
+    }
+}
 
 /// After the first token, a stream with no new text for this long is treated as stalled.
 const STALL_AFTER_FIRST_TOKEN: Duration = Duration::from_secs(60);
@@ -95,6 +118,8 @@ pub struct LlamaChat {
     warm_generation: Mutex<u64>,
     /// Extra sampling fields (fixed seed, greedy) for benchmarks and evals.
     pub overrides: Mutex<Option<serde_json::Value>>,
+    /// Measured prompt speed per device, for the slot-free window after a Stop.
+    prompt_speed: Mutex<PromptSpeed>,
 }
 
 impl LlamaChat {
@@ -107,7 +132,36 @@ impl LlamaChat {
             last: Mutex::new(Timings::default()),
             warm_generation: Mutex::new(0),
             overrides: Mutex::new(None),
+            prompt_speed: Mutex::new(PromptSpeed::default()),
         }
+    }
+
+    /// Start from a known prompt speed for `device` (for example the stored benchmark), until
+    /// this session measures one.
+    pub fn seed_prompt_speed(&self, device: &Device, tokens_per_second: f64) {
+        if tokens_per_second.is_finite() && tokens_per_second > 1.0 {
+            if let Ok(mut speed) = self.prompt_speed.lock() {
+                let slot = speed.slot(device);
+                if slot.is_none() {
+                    *slot = Some(tokens_per_second);
+                }
+            }
+        }
+    }
+
+    /// The prompt speed the slot-free window uses for `device`.
+    pub fn prompt_speed(&self, device: &Device) -> f64 {
+        let measured = self
+            .prompt_speed
+            .lock()
+            .ok()
+            .and_then(|mut s| *s.slot(device))
+            .filter(|tps| tps.is_finite() && *tps > 1.0);
+        measured.unwrap_or(if device.is_gpu() {
+            GUESS_GPU_PROMPT_TPS
+        } else {
+            GUESS_CPU_PROMPT_TPS
+        })
     }
 
     pub fn server(&self) -> &Arc<ManagedServer> {
@@ -191,11 +245,27 @@ impl LlamaChat {
         cancelled: &dyn Fn() -> bool,
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(GenOutcome, Timings), String> {
+        self.stream_measured_started(messages, params, cancelled, &mut || {}, on_delta)
+    }
+
+    /// [`LlamaChat::stream_measured_until`] that calls `on_started` right before the request is
+    /// sent: after the wait for an earlier generation (the start-up warm-up) and the model load.
+    pub fn stream_measured_started(
+        &self,
+        messages: &[ChatMessage],
+        params: &GenParams,
+        cancelled: &dyn Fn() -> bool,
+        on_started: &mut dyn FnMut(),
+        on_delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(GenOutcome, Timings), String> {
         let started = Instant::now();
         let Some(_one) = self.wait_turn(cancelled) else {
             return Ok(self.finish_cancelled_early(started));
         };
-        let ep = self.server.ensure_running()?;
+        // Stop works while the model loads too; the load goes on for the next question.
+        let Some(ep) = self.server.ensure_running_until(cancelled)? else {
+            return Ok(self.finish_cancelled_early(started));
+        };
         if cancelled() {
             return Ok(self.finish_cancelled_early(started));
         }
@@ -211,6 +281,7 @@ impl LlamaChat {
         };
         let body = self.body(messages, params);
         // The limits count from the request, not from a model load or a wait for the slot.
+        on_started();
         let started = Instant::now();
         let first_token_by = started + limits.first_token.min(limits.total);
         let total_by = started + limits.total;
@@ -346,6 +417,13 @@ impl LlamaChat {
         }
         drop(resp);
         timings.total_ms = started.elapsed().as_millis() as u64;
+        if let (Some(tps), Some(n)) = (timings.prompt_per_second, timings.prompt_tokens) {
+            if n >= MIN_MEASURED_PROMPT && tps.is_finite() && tps > 1.0 {
+                if let Ok(mut speed) = self.prompt_speed.lock() {
+                    *speed.slot(&ep.device) = Some(tps);
+                }
+            }
+        }
         if outcome.cancelled || outcome.truncated || stream_error.is_some() {
             let within = if timings.ttft_ms.is_none() {
                 self.idle_window_while_reading(&ep, messages)
@@ -399,27 +477,27 @@ impl LlamaChat {
     }
 
     /// How long the slot may stay busy after a stop before the first token. llama-server notices
-    /// the closed connection at its next poll (about 1 s) and drops the prompt after the batch
-    /// it is reading (up to 2048 tokens), so this is [`IDLE_AFTER_STOP`] plus one batch at the
-    /// last measured prompt speed, at most [`IDLE_WHILE_READING_MAX`]. Measured on the GTX 1660
-    /// SUPER: a 5,901-token prompt stopped after 300 ms freed its slot after 1.9 s. Waiting is
-    /// far cheaper than a restart, which reloads the model.
+    /// the closed connection at its next poll (about 1 s) and drops the prompt after the logical
+    /// batch it is reading (`ep.batch`: 2,048 tokens on a GPU, 128 to 512 on the processor), so this is
+    /// [`IDLE_AFTER_STOP`] plus one batch at this device's measured prompt speed, at most
+    /// [`IDLE_WHILE_READING_MAX`]. Measured on the GTX 1660 SUPER: a 5,901-token prompt stopped
+    /// after 300 ms freed its slot after 1.9 s. Waiting is far cheaper than a restart, which
+    /// reloads the model.
     fn idle_window_while_reading(&self, ep: &Endpoint, messages: &[ChatMessage]) -> Duration {
         // The chat template adds a few tokens per message.
         let prompt_tokens = messages
             .iter()
             .map(|m| estimate_tokens(&m.content) + 8)
             .sum::<u32>()
-            .min(PROMPT_BATCH);
-        let measured = self
-            .last
-            .lock()
-            .ok()
-            .and_then(|t| t.prompt_per_second)
-            .filter(|tps| tps.is_finite() && *tps > 1.0);
-        let per_second = measured.unwrap_or(if ep.device.is_gpu() { 300.0 } else { 30.0 });
+            .min(ep.batch.max(1));
+        let per_second = self.prompt_speed(&ep.device);
         let batch = Duration::from_secs_f64(f64::from(prompt_tokens) / per_second);
         (IDLE_AFTER_STOP + batch).min(IDLE_WHILE_READING_MAX)
+    }
+
+    /// The slot-free window for a stop before the first token (tests and measurements).
+    pub fn stop_window(&self, ep: &Endpoint, messages: &[ChatMessage]) -> Duration {
+        self.idle_window_while_reading(ep, messages)
     }
 
     /// Wait up to `within` for the slot to go idle; restart the process if it does not.
@@ -537,6 +615,18 @@ impl ChatModel for LlamaChat {
         self.stream_measured_until(messages, params, cancelled, on_delta)
             .map(|(o, _)| o)
     }
+
+    fn stream_until_started(
+        &self,
+        messages: &[ChatMessage],
+        params: &GenParams,
+        cancelled: &dyn Fn() -> bool,
+        on_started: &mut dyn FnMut(),
+        on_delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<GenOutcome, String> {
+        self.stream_measured_started(messages, params, cancelled, on_started, on_delta)
+            .map(|(o, _)| o)
+    }
 }
 
 #[cfg(test)]
@@ -565,11 +655,14 @@ mod tests {
     }
 
     fn endpoint(device: Device) -> Endpoint {
+        let batch = crate::launch::chat_batch(ServerRole::Chat, &device)
+            .unwrap_or(crate::launch::DEFAULT_BATCH);
         Endpoint {
             port: 1,
             api_key: String::new(),
             generation: 1,
             device,
+            batch,
         }
     }
 
@@ -587,7 +680,7 @@ mod tests {
         let cpu = endpoint(Device::Cpu);
         let long = user("word ".repeat(6000));
         let short = user("Budget?".into());
-        // No measurement yet: 300 prompt tokens/s on a GPU, 30 on the CPU, one 2048 batch at most.
+        // No measurement yet: 300 prompt tokens/s on a GPU, one 2,048-token batch at most.
         let w = chat.idle_window_while_reading(&gpu, &long);
         assert!(
             (w.as_secs_f64() - (2.0 + 2048.0 / 300.0)).abs() < 0.01,
@@ -595,17 +688,71 @@ mod tests {
         );
         let w = chat.idle_window_while_reading(&cpu, &short);
         assert!(w < Duration::from_secs(3), "{w:?}");
+        // The processor reads 256-token batches: even the low 30 tokens/s guess stays inside the
+        // 30 s limit, so a Stop never restarts the server just because the PC is slow.
+        let w = chat.idle_window_while_reading(&cpu, &long);
+        assert!(
+            (w.as_secs_f64() - (2.0 + 256.0 / 30.0)).abs() < 0.01,
+            "{w:?}"
+        );
+        assert!(w < IDLE_WHILE_READING_MAX);
+        // A 2,048-token batch at that speed would need the cap.
+        let mut big = endpoint(Device::Cpu);
+        big.batch = 2048;
         assert_eq!(
-            chat.idle_window_while_reading(&cpu, &long),
+            chat.idle_window_while_reading(&big, &long),
             IDLE_WHILE_READING_MAX
         );
-        // The last measured prompt speed is used once there is one.
-        chat.last.lock().unwrap().prompt_per_second = Some(750.0);
+        // The measured speed of each device is used once there is one; the other device keeps
+        // its own.
+        chat.prompt_speed.lock().unwrap().gpu = Some(750.0);
         let w = chat.idle_window_while_reading(&gpu, &long);
         assert!(
             (w.as_secs_f64() - (2.0 + 2048.0 / 750.0)).abs() < 0.01,
             "{w:?}"
         );
+        let w = chat.idle_window_while_reading(&cpu, &long);
+        assert!((w.as_secs_f64() - (2.0 + 256.0 / 30.0)).abs() < 0.01);
+        // A seed (the stored benchmark) counts until a measurement replaces it.
+        chat.seed_prompt_speed(&Device::Cpu, 120.0);
+        assert_eq!(chat.prompt_speed(&Device::Cpu), 120.0);
+        chat.seed_prompt_speed(&Device::Cpu, 5.0);
+        assert_eq!(
+            chat.prompt_speed(&Device::Cpu),
+            120.0,
+            "a seed never replaces"
+        );
+        chat.seed_prompt_speed(&Device::Gpu("Vulkan0".into()), f64::NAN);
+        assert_eq!(chat.prompt_speed(&Device::Gpu("Vulkan0".into())), 750.0);
+    }
+
+    #[test]
+    fn the_next_start_on_the_processor_uses_the_batch_its_speed_allows() {
+        let chat = idle_chat();
+        let server = chat.server();
+        let gpu = Device::Gpu("Vulkan0".into());
+        assert_eq!(
+            server.batch_for(&Device::Cpu),
+            Some(crate::launch::CPU_CHAT_BATCH)
+        );
+        assert_eq!(
+            server.batch_for(&gpu),
+            None,
+            "the GPU keeps llama-server's default"
+        );
+        server.set_cpu_chat_batch(Some(crate::launch::cpu_chat_batch_for(176.7)));
+        assert_eq!(server.batch_for(&Device::Cpu), Some(256));
+        server.set_cpu_chat_batch(Some(128));
+        assert_eq!(server.batch_for(&Device::Cpu), Some(128));
+        assert_eq!(server.batch_for(&gpu), None);
+        server.set_batch_override(Some(1024));
+        assert_eq!(
+            server.batch_for(&Device::Cpu),
+            Some(1024),
+            "a measurement override wins"
+        );
+        server.set_batch_override(None);
+        assert_eq!(server.batch_for(&Device::Cpu), Some(128));
     }
 
     #[test]

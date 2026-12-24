@@ -6,6 +6,7 @@
  * localStorage so a reload behaves like the real app's on-disk library.
  */
 import type {
+  AppNotices,
   ChatbotProfile,
   CommandName,
   ComponentRow,
@@ -16,8 +17,10 @@ import type {
   OptionalCommandName,
   Segment,
   Settings,
+  StartReport,
   SystemProbe,
   Transcript,
+  UpdateStatus,
 } from "./bindings";
 import { COMMANDS, EVENTS, OPTIONAL_COMMANDS } from "./bindings";
 import { stampFromMs } from "./adapters";
@@ -272,6 +275,8 @@ type ImportRow = {
   verdict: string;
   transcript: Record<string, unknown> | null;
   reason: string | null;
+  reason_kind?: string | null;
+  near_duplicate?: { transcript_id: string; title: string; similarity: number } | null;
   segments: number;
   chunks: number;
 };
@@ -314,13 +319,14 @@ function importNames(names: string[], library: string | null): ImportRow[] {
         verdict: "rejected",
         transcript: null,
         reason: "We couldn't read this file. It doesn't look like a MuteScroll export.",
+        reason_kind: "not_transcript",
         segments: 0,
         chunks: 0,
       };
     }
     const jobMatch = /transcript-job_([0-9a-f-]{8,})/i.exec(name);
     const id = jobMatch ? `job-${jobMatch[1].toLowerCase()}` : `file-${slug(name)}`;
-    return upsert(
+    const row = upsert(
       {
         id,
         title: name.replace(EXTENSIONS, ""),
@@ -332,7 +338,19 @@ function importNames(names: string[], library: string | null): ImportRow[] {
       name,
       library,
     );
+    return withNearDuplicate(row);
   });
+}
+
+/** Seed `ms_mock_near_duplicate`: the next import looks like a transcript already here (group EN). */
+function withNearDuplicate(row: ImportRow): ImportRow {
+  const id = typeof row.transcript?.id === "string" ? row.transcript.id : null;
+  const twin = seed(NEAR_DUP_SEED_KEY) === "1" && id ? state.transcripts.find((item) => item.id !== id) : undefined;
+  if (!twin) {
+    return row;
+  }
+  storage()?.removeItem(NEAR_DUP_SEED_KEY);
+  return { ...row, near_duplicate: { transcript_id: twin.id, title: twin.title, similarity: 0.91 } };
 }
 
 function targetLibrary(args: unknown): string | null {
@@ -938,6 +956,84 @@ function defaultSettings(): Settings {
     offline: false,
     onboarded: false,
     onboarding_step: 0,
+    update_checks: true,
+    ask_on_metered: true,
+    embed_on_battery: false,
+  };
+}
+
+/**
+ * Browser-test seeds for group SH (wave 3), each a localStorage key:
+ * `ms_mock_update` = "ready" | "blocked" (an update banner; "blocked" with the fixed version
+ * downloaded) | "blocked_check" (blocked, nothing downloaded yet), `ms_mock_webview2` = an old
+ * WebView2 version, `ms_mock_notice` = "catalog_restored" | "corpus_rebuilding" | "moved",
+ * `ms_mock_metered` = "1" (every download waits on a metered connection, as the core holds them),
+ * `ms_mock_near_duplicate` = "1" (the next import looks like the sample transcript).
+ */
+const UPDATE_SEED_KEY = "ms_mock_update";
+const WEBVIEW2_SEED_KEY = "ms_mock_webview2";
+const NOTICE_SEED_KEY = "ms_mock_notice";
+const METERED_SEED_KEY = "ms_mock_metered";
+const NEAR_DUP_SEED_KEY = "ms_mock_near_duplicate";
+
+function seed(key: string): string | null {
+  return storage()?.getItem(key) ?? null;
+}
+
+let updateChecked: number | null = null;
+
+export function mockUpdateStatus(): UpdateStatus {
+  const which = seed(UPDATE_SEED_KEY);
+  const ready = which === "ready" || which === "blocked";
+  const blocked = which === "blocked" || which === "blocked_check";
+  return {
+    enabled: settings.update_checks !== false,
+    off_reason: settings.offline ? "offline" : settings.update_checks === false ? "switched_off" : null,
+    state: ready ? "ready" : updateChecked ? "up_to_date" : "idle",
+    current_version: "0.1.0",
+    last_check_at: updateChecked,
+    version: ready ? "0.2.0" : null,
+    notes_url: ready ? "https://mutescroll.xyz/desktop" : null,
+    progress: ready ? 100 : null,
+    blocked,
+    error_kind: null,
+    waits_for: null,
+    previous_version: null,
+  };
+}
+
+function mockSelfTest(): StartReport {
+  const old = seed(WEBVIEW2_SEED_KEY);
+  const webview2 = old ?? "159.0.4402.55";
+  return {
+    ok: !old,
+    checks: [
+      { id: "data", ok: true, ms: 1 },
+      { id: "disk", ok: true, ms: 1 },
+      { id: "assistants", ok: true, ms: 1 },
+      old
+        ? { id: "webview2", ok: false, kind: "webview2_old", detail: old, ms: 1 }
+        : { id: "webview2", ok: true, ms: 1 },
+    ],
+    webview2_version: webview2,
+    elapsed_ms: 12,
+  };
+}
+
+function mockNotices(): AppNotices {
+  const which = seed(NOTICE_SEED_KEY);
+  storage()?.removeItem(NOTICE_SEED_KEY);
+  return {
+    integrity:
+      which === "catalog_restored"
+        ? { kind: "catalog_restored", backup_date: "2026-12-20" }
+        : which === "corpus_rebuilding"
+          ? { kind: "corpus_rebuilding", backup_date: null }
+          : null,
+    data_move:
+      which === "moved"
+        ? { ok: true, kind: null, from: "C:\\Users\\you\\AppData\\Local\\MuteScrollDesktop", to: "D:\\MuteScroll data", files: 42, bytes: 1_234_567, left_behind: 0, at: 1 }
+        : null,
   };
 }
 
@@ -975,6 +1071,9 @@ export function applySettingsPatch(current: Settings, args: unknown): Settings {
   if (typeof patch.onboarding_step === "number" && Number.isInteger(patch.onboarding_step)) {
     next.onboarding_step = Math.min(Math.max(0, patch.onboarding_step), 2);
   }
+  if (typeof patch.update_checks === "boolean") next.update_checks = patch.update_checks;
+  if (typeof patch.ask_on_metered === "boolean") next.ask_on_metered = patch.ask_on_metered;
+  if (typeof patch.embed_on_battery === "boolean") next.embed_on_battery = patch.embed_on_battery;
   return next;
 }
 
@@ -1083,7 +1182,23 @@ function jobRow(job: MockJob): ComponentRow {
 }
 
 function snapshotJobs(): ComponentRow[] {
-  return jobs.map(jobRow);
+  const rows = jobs.map(jobRow);
+  // Seed `ms_mock_metered`: like the core (manager.rs `hold_metered`), every download that is not
+  // done waits on a metered connection until the person says yes (UX3-18).
+  if (seed(METERED_SEED_KEY) === "1") {
+    return rows.map((row) =>
+      row.status !== "ready"
+        ? {
+            ...row,
+            status: "waiting",
+            speed_bps: null,
+            error_kind: "metered",
+            error: "Waiting for a connection that is not metered.",
+          }
+        : row,
+    );
+  }
+  return rows;
 }
 
 /** Lane L2's `SystemProbe` for a 16 GB PC with one discrete graphics card. */
@@ -1106,6 +1221,7 @@ const PROBE: SystemProbe = {
       dedicated_vram_mb: 6_144,
       budget_mb: 5_632,
       usage_mb: 512,
+      driver_version: "32.0.15.6094",
       discrete: true,
       software: false,
     },
@@ -1304,7 +1420,7 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
         targetLibrary(args),
       );
       commit();
-      return [row] as T;
+      return [withNearDuplicate(row)] as T;
     }
     case "import_scan_downloads":
       return {
@@ -1662,6 +1778,51 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
     case "repair_safe_mode":
       return { ok: true } as T;
     case "open_external":
+      return true as T;
+    case "app_self_test":
+      return mockSelfTest() as T;
+    case "app_notices":
+      return mockNotices() as T;
+    case "update_status":
+      return mockUpdateStatus() as T;
+    case "update_check":
+      updateChecked = Date.now();
+      return mockUpdateStatus() as T;
+    case "update_install": {
+      // The preview cannot install: it says what an install would wait for.
+      const status = mockUpdateStatus();
+      return { ...status, error_kind: status.state === "ready" ? "other" : "nothing" } as T;
+    }
+    case "repair_remove_models":
+      // Like the core: role kinds, named by the UI in its own language (UX3-06).
+      return { ok: true, detail: "embed,chat", roles: ["embed", "chat"], bytes: 1_700_000_000 } as T;
+    case "repair_move_data":
+      return { ok: true, kind: "restarting", detail: argString(args, "dir") ?? "D:\\MuteScroll data" } as T;
+    case "repair_move_result":
+      return null as T;
+    case "repair_reinstall_previous":
+      return { ok: true, kind: "opened_releases" } as T;
+    case "components_allow_metered":
+      storage()?.removeItem(METERED_SEED_KEY);
+      return mockInvoke<T>("components_list");
+    case "components_network":
+      return {
+        cost: seed(METERED_SEED_KEY) === "1" ? "metered" : "unmetered",
+        ask_on_metered: settings.ask_on_metered !== false,
+        metered_allowed: false,
+        downloads_wait: seed(METERED_SEED_KEY) === "1",
+      } as T;
+    case "import_merge_duplicate": {
+      const keep = argString(args, "keep");
+      const found = state.transcripts.find((item) => item.id === keep) ?? state.transcripts[0];
+      const drop = argString(args, "drop");
+      if (drop && drop !== found?.id) {
+        state.transcripts = state.transcripts.filter((item) => item.id !== drop);
+        commit();
+      }
+      return found as T;
+    }
+    case "import_keep_both":
       return true as T;
     default: {
       const exhaustive: never = command;

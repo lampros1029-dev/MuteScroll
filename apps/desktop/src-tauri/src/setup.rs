@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use msd_diag::LogGuard;
 use msd_engine::Engine;
@@ -19,7 +19,7 @@ use tauri::{
     App, AppHandle, Emitter, Manager, RunEvent, WebviewWindowBuilder, Window, WindowEvent,
 };
 
-use crate::{headless, safemode, tray, update};
+use crate::{datamove, headless, manifest_state, safemode, startcheck, tray, update};
 
 pub const MAIN_WINDOW: &str = "main";
 pub const NAVIGATE_EVENT: &str = "app://navigate";
@@ -39,6 +39,17 @@ pub const DEEP_LINK_SCHEME: &str = "mutescroll-desktop";
 pub const HEADLESS_ENV: &str = "MSD_HEADLESS";
 /// Seconds a start must survive before it counts as good for the safe-mode counter.
 const STARTED_AFTER_SECS: u64 = 15;
+/// The page finished loading (a window start is healthy once this and the services are up).
+static PAGE_LOADED: AtomicBool = AtomicBool::new(false);
+/// The assistant pipe and the library opened (`start_services` finished its first steps).
+static SERVICES_UP: AtomicBool = AtomicBool::new(false);
+/// This process found `DataRoot` in the registry (a moved data folder) and uses it.
+static ROOT_FROM_REGISTRY: AtomicBool = AtomicBool::new(false);
+/// `MSD_DATA_ROOT` was set by whoever started the app (tests, dev runs), not by us.
+static ROOT_FROM_ENV: AtomicBool = AtomicBool::new(false);
+/// This exit hands over to an installer (`--quit-running`, Reinstall previous version, an
+/// update): a downloaded update must not start a second installer on the way out.
+static EXIT_FOR_INSTALLER: AtomicBool = AtomicBool::new(false);
 
 static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
 static ENGINE: OnceLock<Mutex<Engine>> = OnceLock::new();
@@ -55,6 +66,8 @@ static CLOSE_NOTICE_SHOWN: AtomicBool = AtomicBool::new(false);
 /// The window was closed while work ran and only hid itself; it finishes closing afterwards.
 static HIDDEN_FOR_WORK: AtomicBool = AtomicBool::new(false);
 static LOG_GUARD: Mutex<Option<LogGuard>> = Mutex::new(None);
+/// What the integrity check at start did (group EN's `msd_engine::integrity`), for the notice.
+static RECOVERY: Mutex<Option<msd_engine::integrity::Recovery>> = Mutex::new(None);
 
 /// How this process was started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -227,6 +240,13 @@ pub struct AppSettings {
     /// The walkthrough step to come back to (0 is the first).
     #[serde(default)]
     pub onboarding_step: u8,
+    /// "Check for updates automatically" (plan 6.8, D21): on by default.
+    #[serde(default = "default_true")]
+    pub update_checks: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -246,6 +266,7 @@ impl Default for AppSettings {
             offline: false,
             onboarded: false,
             onboarding_step: 0,
+            update_checks: true,
         }
     }
 }
@@ -282,11 +303,12 @@ impl AppSettings {
         next.onboarding_step = get("onboarding_step")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
+        next.update_checks = get("update_checks").is_none_or(|v| v != "false");
         next
     }
 
     fn write_to(&self, store: &CatalogStore) -> Result<(), String> {
-        let pairs: [(&str, String); 14] = [
+        let pairs: [(&str, String); 15] = [
             ("theme", self.theme.clone()),
             ("language", self.language.clone()),
             ("model", self.model.clone()),
@@ -314,6 +336,7 @@ impl AppSettings {
             ("offline", self.offline.to_string()),
             ("onboarded", self.onboarded.to_string()),
             ("onboarding_step", self.onboarding_step.to_string()),
+            ("update_checks", self.update_checks.to_string()),
         ];
         for (key, value) in pairs {
             store.set_setting(key, &value)?;
@@ -372,6 +395,8 @@ pub fn models_dir_override() -> Option<PathBuf> {
 /// (it then hands its arguments to the running copy and exits), so nothing here may count
 /// as a start.
 pub fn boot(_launch: &Launch) {
+    choose_data_root();
+    run_pending_move();
     let root = data_root();
     let _ = std::fs::create_dir_all(root);
     let logs = paths::logs_dir(root);
@@ -383,7 +408,49 @@ pub fn boot(_launch: &Launch) {
         }
         Err(err) => eprintln!("MuteScroll Desktop: logging is off: {err}"),
     }
-    msd_diag::install_panic_hook(logs, env!("CARGO_PKG_VERSION").to_string());
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    msd_diag::install_panic_hook(logs.clone(), version.clone());
+    // Native crashes leave a small local minidump (D20); nothing is ever sent.
+    msd_diag::crashdump::install(logs, version);
+}
+
+/// A moved data folder (Repair → Move data) is recorded as `DataRoot` under the app's registry
+/// key; this process uses it unless `MSD_DATA_ROOT` already names a folder (tests, dev runs).
+fn choose_data_root() {
+    if std::env::var_os(paths::DATA_ROOT_ENV).is_some_and(|v| !v.is_empty()) {
+        ROOT_FROM_ENV.store(true, Ordering::SeqCst);
+        return;
+    }
+    if cfg!(test) {
+        return;
+    }
+    if let Some(moved) = datamove::recorded_root(&crate::testseam::app_key()) {
+        // Outside %LOCALAPPDATA% the folder stays private to this user (R1-W3-01).
+        if let Err(err) = datamove::protect_root(&moved) {
+            eprintln!("MuteScroll Desktop: data folder permissions not changed: {err}");
+        }
+        std::env::set_var(paths::DATA_ROOT_ENV, &moved);
+        ROOT_FROM_REGISTRY.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A data folder move asked for in Repair runs here, before logging or any database opens.
+fn run_pending_move() {
+    if ROOT_FROM_ENV.load(Ordering::SeqCst) || cfg!(test) {
+        // A folder named by MSD_DATA_ROOT is never moved, and the real key is never written.
+        return;
+    }
+    let current = paths::data_root();
+    let next = datamove::run_pending(&current, &crate::testseam::app_key());
+    if next != current {
+        std::env::set_var(paths::DATA_ROOT_ENV, &next);
+        ROOT_FROM_REGISTRY.store(true, Ordering::SeqCst);
+    }
+}
+
+/// `MSD_DATA_ROOT` came from whoever started the app (a dev or test run): Move data is refused.
+pub fn data_root_from_env() -> bool {
+    ROOT_FROM_ENV.load(Ordering::SeqCst)
 }
 
 /// Safe-mode decision for the one running copy (called from `on_setup`, after the
@@ -391,6 +458,10 @@ pub fn boot(_launch: &Launch) {
 fn decide_mode(launch: &Launch) -> Mode {
     // `--safe-mode`, the safe-mode shortcut, or Shift held at launch (a person, not the bridge).
     let asked = launch.safe_mode_flag || (!launch.headless && msd_diag::shift_held());
+    // Crashes from here on count as a failed start (plan 7.5).
+    msd_diag::safemode::set_crash_journal(&state_dir());
+    // This copy runs: an earlier handover to an installer is over.
+    clear_handover_marker(data_root());
     let decision = msd_diag::begin_startup(&state_dir(), asked);
     let mode = Mode {
         headless: launch.headless,
@@ -423,6 +494,16 @@ pub fn on_setup(app: &mut App, launch: Launch) -> Result<(), Box<dyn std::error:
         return Ok(());
     }
     let mode = decide_mode(&launch);
+    // Before the catalog or the corpus opens (the settings read below opens the catalog).
+    check_databases();
+    // Debug builds only: the native E2E harness's probes (no-op without MSD_TEST_SEAMS).
+    crate::testseam::install();
+    // Untitled imports get their title in the UI language at the time of the import (UX3-17).
+    msd_engine::set_greek_titles(|| current_settings().language == "el");
+    // The engine's background embedding thread runs below normal priority with EcoQoS (4.3).
+    msd_engine::set_background_thread_init(Some(|| {
+        msd_runtime::host::lower_current_thread();
+    }));
     if let Some(nav) = launch.navigation.clone() {
         set_pending_navigation(nav);
     }
@@ -437,20 +518,56 @@ pub fn on_setup(app: &mut App, launch: Launch) -> Result<(), Box<dyn std::error:
             notify(&handle, safemode::banner(&language));
         }
     }
+    manifest_state::load_at_start();
     update::register(&handle, mode.safe_mode, current_settings().offline);
+    update::restore_pending(&handle);
+    update::start(handle.clone());
 
     std::thread::Builder::new()
         .name("msd-startup".into())
         .spawn(start_services)?;
 
+    let selftest_handle = handle.clone();
+    std::thread::Builder::new()
+        .name("msd-selftest".into())
+        .spawn(move || {
+            let report = startcheck::run();
+            let old_webview = report
+                .checks
+                .iter()
+                .find(|c| c.kind.as_deref() == Some("webview2_old"));
+            if let Some(check) = old_webview {
+                show_webview2_prompt(&selftest_handle, check.detail.as_deref());
+            }
+        })?;
+
+    // Plan 7.5: a start that is not healthy within 60 s, or that crashes, is a failed start.
     let state = state_dir();
+    let headless_start = mode.headless;
     std::thread::Builder::new()
         .name("msd-started".into())
         .spawn(move || {
-            std::thread::sleep(Duration::from_secs(STARTED_AFTER_SECS));
-            msd_diag::mark_started(&state);
-            STARTED.store(true, Ordering::SeqCst);
-            tracing::info!("start counted as good");
+            let began = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let up = began.elapsed();
+                let healthy = start_is_healthy(
+                    SERVICES_UP.load(Ordering::SeqCst),
+                    PAGE_LOADED.load(Ordering::SeqCst),
+                    headless_start,
+                );
+                if healthy && up >= Duration::from_secs(STARTED_AFTER_SECS) {
+                    msd_diag::mark_started(&state);
+                    STARTED.store(true, Ordering::SeqCst);
+                    tracing::info!("start counted as good");
+                    return;
+                }
+                if !healthy && up >= Duration::from_secs(msd_diag::safemode::HEALTHY_WITHIN_SECS) {
+                    msd_diag::safemode::mark_failed(&state);
+                    tracing::warn!("not healthy within 60 s; this start counts as failed");
+                    return;
+                }
+            }
         })?;
 
     if mode.headless {
@@ -476,6 +593,74 @@ pub fn on_setup(app: &mut App, launch: Launch) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// Plan 7.7: after an unclean exit, `PRAGMA quick_check` on both databases (1.5 s budget). A
+/// damaged file is moved aside and recovered before anything opens it: the catalog from the
+/// newest backup, the corpus rebuilt from `sources\` once the library is open.
+fn check_databases() {
+    use msd_engine::integrity;
+    let root = data_root();
+    // A restore or a recovery cut short by a crash leaves its staging behind (up to 2 GiB).
+    let swept = msd_engine::backup::sweep_stale_staging(&paths::backups_dir(root));
+    if swept > 0 {
+        tracing::info!(swept, "staging left by an earlier restore removed");
+    }
+    let unclean = integrity::mark_running(root);
+    // A file whose first bytes are not SQLite's is damaged whatever the last exit was (a cheap
+    // read of 16 bytes per file; the full quick_check runs only after an unclean exit).
+    let headers_ok = sqlite_header_ok(&msd_types::paths::catalog_db(root))
+        && sqlite_header_ok(&msd_types::paths::corpus_db(root));
+    if !unclean && headers_ok {
+        return;
+    }
+    let report = integrity::quick_check(root, Duration::from_millis(1500));
+    tracing::info!(
+        catalog = report.catalog.as_str(),
+        corpus = report.corpus.as_str(),
+        ms = report.took_ms,
+        "database check after an unclean exit"
+    );
+    if !report.catalog.is_corrupt() && !report.corpus.is_corrupt() {
+        return;
+    }
+    match integrity::recover(root, &report, &[]) {
+        Ok(recovery) => {
+            tracing::warn!(notice = ?recovery.notice_kind, "a damaged database was recovered");
+            if let Ok(mut slot) = RECOVERY.lock() {
+                *slot = Some(recovery);
+            }
+        }
+        Err(err) => tracing::error!("database recovery failed: {err}"),
+    }
+}
+
+/// The file is missing, empty, or starts with SQLite's header (`SQLite format 3\0`).
+pub fn sqlite_header_ok(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return true;
+    };
+    let mut head = [0u8; 16];
+    let mut read = 0;
+    while read < head.len() {
+        match file.read(&mut head[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(_) => return false,
+        }
+    }
+    read == 0 || (read == head.len() && &head == b"SQLite format 3\0")
+}
+
+/// The integrity notice of this start: `corpus_rebuilding`, `catalog_restored` (with the
+/// backup's date) or `catalog_fresh`.
+pub fn integrity_notice() -> Option<(String, Option<String>)> {
+    RECOVERY
+        .lock()
+        .ok()?
+        .as_ref()
+        .and_then(|r| Some((r.notice_kind.clone()?, r.catalog_backup_date.clone())))
+}
+
 /// MCP pipe first (the bridge waits for it), then the library, then the models.
 fn start_services() {
     let root = data_root().to_path_buf();
@@ -486,14 +671,25 @@ fn start_services() {
     if let Ok(guard) = engine().lock() {
         if mode().safe_mode {
             // Safe mode: no background embedding (plan 7.7); keyword search keeps working.
-            guard.pause_embedding(true);
+            guard.pause_embedding(msd_engine::PauseReason::SafeMode);
             tracing::info!("safe mode: background embedding paused");
+        }
+        SERVICES_UP.store(true, Ordering::SeqCst);
+        let recovery = RECOVERY.lock().ok().and_then(|slot| slot.clone());
+        if let Some(recovery) = recovery.filter(|r| r.corpus_rebuild) {
+            // "Rebuilding search for your libraries": keyword search comes back first.
+            match msd_engine::integrity::finish_recovery(&guard, &recovery) {
+                Ok(count) => tracing::info!(count, "search rebuilt after a damaged corpus"),
+                Err(err) => tracing::error!("search rebuild failed: {err}"),
+            }
         }
     }
     match services::start_models(&root) {
         Ok(()) => tracing::info!("model servers starting"),
         Err(err) => tracing::warn!("model servers not started: {err}"),
     }
+    // Battery pause for background embedding and the saved "embed on battery" (group RT).
+    crate::commands::components::install_runtime_hooks();
 }
 
 /// The startup contract with lanes L2 and L4 (see `docs/desktop/LANES-2026-12-23.md`).
@@ -508,6 +704,15 @@ mod services {
     pub fn start_models(root: &std::path::Path) -> Result<(), String> {
         // Headless mode never loads the chat model (plan 2.1).
         msd_runtime::set_chat_enabled(!super::mode().headless);
+        // The signed manifest's GPU denylist joins the compiled-in one at tier choice (7.5).
+        msd_runtime::set_gpu_deny_check(Some(std::sync::Arc::new(
+            |gpu: &msd_types::api::GpuInfo| {
+                crate::manifest_state::gpu_denied(
+                    std::slice::from_ref(gpu),
+                    gpu.driver_version.as_deref(),
+                )
+            },
+        )));
         match super::models_dir_override() {
             Some(moved) => msd_runtime::start_models_in(
                 root,
@@ -628,6 +833,7 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
         .theme(window_theme(&theme))
         .on_page_load(|window, payload| {
             if payload.event() == PageLoadEvent::Finished {
+                PAGE_LOADED.store(true, Ordering::SeqCst);
                 let app = window.app_handle();
                 emit_pending_navigation(app);
                 if pending_screen_is_stale() {
@@ -838,6 +1044,7 @@ pub fn on_second_instance(app: &AppHandle, args: Vec<String>, _cwd: String) {
     headless::touch();
     if launch.quit_running {
         tracing::info!("asked to quit by the installer");
+        EXIT_FOR_INSTALLER.store(true, Ordering::SeqCst);
         app.exit(0);
         return;
     }
@@ -893,16 +1100,87 @@ fn notify_with_id(app: &AppHandle, id: i32, body: &str) {
         .show();
 }
 
-/// Tauri run loop events: stay alive in headless mode, clean up on exit.
-pub fn on_run_event(_app: &AppHandle, event: RunEvent) {
+/// A start is healthy once the services are up and, with a window, the page has loaded.
+pub fn start_is_healthy(services_up: bool, page_loaded: bool, headless: bool) -> bool {
+    services_up && (headless || page_loaded)
+}
+
+/// The native WebView2 prompt (the page itself may not draw on an old runtime).
+fn show_webview2_prompt(app: &AppHandle, version: Option<&str>) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    let (title, body) = startcheck::webview2_prompt(&current_settings().language, version);
+    app.dialog()
+        .message(body)
+        .title(title)
+        .kind(MessageDialogKind::Warning)
+        .show(|_| {});
+}
+
+/// Before this process ends outside Tauri's own exit path (an update installer takes over):
+/// the pipe and the model servers stop and the logs are flushed. The handover marker goes first,
+/// so a bridge that loses the pipe does not start the app before the installer holds its mutex.
+pub fn prepare_for_exit() {
+    EXIT_FOR_INSTALLER.store(true, Ordering::SeqCst);
+    write_handover_marker(data_root());
+    tracing::info!("handing over to the installer");
+    services::stop_pipe();
+    services::stop_models();
+    if !STARTED.load(Ordering::SeqCst) {
+        msd_diag::mark_clean_exit(&state_dir());
+    }
+    msd_engine::integrity::mark_clean_exit(data_root());
+    if let Ok(mut slot) = LOG_GUARD.lock() {
+        slot.take();
+    }
+}
+
+/// `prepare_for_exit` ran: the pipe and the models are stopped and logging is flushed.
+pub fn handed_over() -> bool {
+    EXIT_FOR_INSTALLER.load(Ordering::SeqCst)
+}
+
+/// `state\update-installing` with the time now (read by the bridge, `msd_bridge::handover`).
+pub fn write_handover_marker(root: &Path) {
+    let marker = paths::install_handover_marker(root);
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let _ = std::fs::write(marker, now.to_string());
+}
+
+/// The installer did not take over (or this is the next start): the bridge may start the app.
+pub fn clear_handover_marker(root: &Path) {
+    let _ = std::fs::remove_file(paths::install_handover_marker(root));
+}
+
+/// Tauri run loop events: stay alive in headless mode, install a downloaded update when the
+/// user closes the app, clean up on exit.
+pub fn on_run_event(app: &AppHandle, event: RunEvent) {
     match event {
-        RunEvent::ExitRequested {
-            code: None, api, ..
-        } => {
+        RunEvent::ExitRequested { code, api, .. } => {
             // The last window closed. A headless process keeps serving assistants; work in
             // progress keeps running in the tray.
-            if mode().headless || headless::keeps_running_in_tray() {
+            if code.is_none() && (mode().headless || headless::keeps_running_in_tray()) {
                 api.prevent_exit();
+                return;
+            }
+            // The user closed the app: a downloaded update installs now (plan 7.5), never
+            // during an answer, an import or a download.
+            if !EXIT_FOR_INSTALLER.load(Ordering::SeqCst) && update::install_flags_for_close() {
+                api.prevent_exit();
+                let app = app.clone();
+                let _ = std::thread::Builder::new()
+                    .name("msd-update-install".into())
+                    .spawn(move || {
+                        if let Err(kind) = update::install(&app, false) {
+                            tracing::warn!(kind, "update not installed on close");
+                            app.exit(0);
+                        }
+                    });
             }
         }
         RunEvent::Exit => {
@@ -912,6 +1190,7 @@ pub fn on_run_event(_app: &AppHandle, event: RunEvent) {
             if !STARTED.load(Ordering::SeqCst) {
                 msd_diag::mark_clean_exit(&state_dir());
             }
+            msd_engine::integrity::mark_clean_exit(data_root());
             if let Ok(mut slot) = LOG_GUARD.lock() {
                 slot.take();
             }
@@ -923,6 +1202,34 @@ pub fn on_run_event(_app: &AppHandle, event: RunEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_database_header_is_seen_without_an_unclean_exit() {
+        let dir = std::env::var_os("MSD_TEST_SCRATCH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("msd-header-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("catalog.sqlite");
+        assert!(sqlite_header_ok(&file), "missing is fine (first start)");
+        std::fs::write(&file, b"").unwrap();
+        assert!(sqlite_header_ok(&file), "empty is a new database");
+        let conn = rusqlite_free_header();
+        std::fs::write(&file, conn).unwrap();
+        assert!(sqlite_header_ok(&file));
+        std::fs::write(&file, b"MZ\x90\x00 not a database at all").unwrap();
+        assert!(!sqlite_header_ok(&file));
+        std::fs::write(&file, b"SQLite").unwrap();
+        assert!(!sqlite_header_ok(&file), "cut short");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first page of an empty SQLite database (header only; enough for the check).
+    fn rusqlite_free_header() -> Vec<u8> {
+        let mut page = b"SQLite format 3\0".to_vec();
+        page.resize(4096, 0);
+        page
+    }
 
     #[test]
     fn deep_links_only_navigate() {
@@ -974,6 +1281,17 @@ mod tests {
         // The runtime reads the same switches.
         assert_eq!(HEADLESS_ENV, msd_runtime::models::HEADLESS_ENV);
         assert_eq!(safemode::SAFE_MODE_ENV, msd_runtime::models::SAFE_MODE_ENV);
+    }
+
+    #[test]
+    fn a_start_is_healthy_once_services_and_the_page_are_up() {
+        assert!(start_is_healthy(true, true, false));
+        assert!(!start_is_healthy(true, false, false), "no page yet");
+        assert!(!start_is_healthy(false, true, false));
+        assert!(start_is_healthy(true, false, true), "headless has no page");
+        assert!(!start_is_healthy(false, false, true));
+        assert_eq!(msd_diag::safemode::HEALTHY_WITHIN_SECS, 60);
+        assert!(!data_root_from_env() || std::env::var_os("MSD_DATA_ROOT").is_some());
     }
 
     #[test]
@@ -1135,6 +1453,7 @@ mod tests {
             offline: true,
             onboarded: true,
             onboarding_step: 3,
+            update_checks: false,
         };
         next.write_to(&store).unwrap();
         drop(store);
@@ -1144,6 +1463,7 @@ mod tests {
             proxy_url: None,
             download_limit_bps: None,
             offline: false,
+            update_checks: true,
             ..next
         };
         cleared.write_to(&reopened).unwrap();
@@ -1152,6 +1472,7 @@ mod tests {
         assert_eq!(read.download_limit_bps, None);
         assert!(!read.offline);
         assert!(read.onboarded);
+        assert!(read.update_checks);
         // Settings saved by an older build (no new keys) read as the defaults.
         let old: AppSettings = serde_json::from_str(
             r#"{"theme":"dark","language":"en","model":"starter","advanced":false,
@@ -1162,6 +1483,9 @@ mod tests {
         assert_eq!(old.download_limit_bps, None);
         assert!(!old.offline && !old.onboarded);
         assert_eq!(old.onboarding_step, 0);
+        // Update checks are on unless someone switched them off (D21).
+        assert!(old.update_checks);
+        assert!(AppSettings::default().update_checks);
         drop(reopened);
         let _ = std::fs::remove_dir_all(dir);
     }

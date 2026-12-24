@@ -37,6 +37,32 @@ pub struct BenchReport {
     pub keyword: Latency,
     pub hybrid: Latency,
     pub corpus_bytes: u64,
+    /// Bytes per table and index (SQLite `dbstat`, pages × page size), largest first.
+    #[serde(default)]
+    pub table_bytes: Vec<(String, u64)>,
+}
+
+/// Where the bytes of a corpus file go: `dbstat` page sizes summed per table or index (FTS5
+/// shadow tables such as `chunk_fts_data` are listed on their own), largest first.
+pub fn table_bytes(path: &Path) -> Result<Vec<(String, u64)>, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name ORDER BY 2 DESC")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as u64,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 struct Rng(u64);
@@ -236,10 +262,13 @@ pub fn run(dir: &Path, chunks: u64, queries: usize) -> Result<BenchReport, Strin
         },
     )?;
     let keyword_latency = time_queries(&keyword, &query_set);
+    drop(keyword);
     let corpus_bytes = std::fs::metadata(msd_types::paths::corpus_db(dir))
         .map(|m| m.len())
         .unwrap_or(0);
+    let table_bytes = table_bytes(&msd_types::paths::corpus_db(dir)).unwrap_or_default();
     Ok(BenchReport {
+        table_bytes,
         chunks: stats.chunks,
         transcripts: stats.transcripts,
         build_s,
@@ -249,6 +278,92 @@ pub fn run(dir: &Path, chunks: u64, queries: usize) -> Result<BenchReport, Strin
         keyword: keyword_latency,
         hybrid: hybrid_latency,
         corpus_bytes,
+    })
+}
+
+/// First queries of a fresh process on an existing bench library (run after evicting the OS
+/// file cache; see `docs/desktop/eval-results-2026-12-24.md` for how). Times, in order:
+/// opening the library, (with `warm_first` the app's warm-up here), the first keyword-only
+/// search (no vectors loaded yet, as in the app while the background load runs), loading the
+/// vectors, the first hybrid search, (else the warm-up here), and the median of 20 searches.
+#[derive(Debug, Clone, Serialize)]
+pub struct ColdReport {
+    pub open_ms: f64,
+    pub first_keyword_ms: f64,
+    pub first_keyword_partial: bool,
+    pub load_vectors_ms: f64,
+    pub first_hybrid_ms: f64,
+    pub warm_up_ms: f64,
+    pub warm_median_ms: f64,
+    pub corpus_bytes: u64,
+}
+
+pub fn cold(dir: &Path, warm_first: bool) -> Result<ColdReport, String> {
+    let vocab = vocabulary(6_000);
+    let mut rng = Rng(0xC01D_C0FF_EE00_0001);
+    let mut query = || {
+        (0..3)
+            .map(|_| vocab[200 + rng.zipf(vocab.len() - 200)].clone())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let started = Instant::now();
+    let engine = Engine::open_with(
+        dir,
+        EngineOptions {
+            embedder: Arc::new(|| Some(Arc::new(HashEmbedder) as Arc<dyn Embedder>)),
+            reranker: Arc::new(|| None),
+            embed_worker: false,
+            floor: FloorParams::default(),
+        },
+    )?;
+    let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let request = |q: String| SearchQuery {
+        query: q,
+        limit: Some(10),
+        ..Default::default()
+    };
+    // `warm_first`: the app's start order (warm-up on its thread, then the user's first query).
+    let mut warm_up_ms = 0.0;
+    if warm_first {
+        let t = Instant::now();
+        let _ = engine.warm_up()?;
+        warm_up_ms = t.elapsed().as_secs_f64() * 1000.0;
+    }
+    let t = Instant::now();
+    let first = engine.search_with(&request(query()))?;
+    let first_keyword_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let t = Instant::now();
+    engine.embed_pending()?; // nothing pending: loads the vector matrix
+    let load_vectors_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let t = Instant::now();
+    let _ = engine.search_with(&request(query()))?;
+    let first_hybrid_ms = t.elapsed().as_secs_f64() * 1000.0;
+    if !warm_first {
+        let t = Instant::now();
+        let _ = engine.warm_up()?;
+        warm_up_ms = t.elapsed().as_secs_f64() * 1000.0;
+    }
+    let mut times: Vec<f64> = (0..20)
+        .map(|_| {
+            let q = request(query());
+            let t = Instant::now();
+            let _ = engine.search_with(&q);
+            t.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    times.sort_by(|a, b| a.total_cmp(b));
+    Ok(ColdReport {
+        open_ms,
+        first_keyword_ms,
+        first_keyword_partial: first.keyword_partial,
+        load_vectors_ms,
+        first_hybrid_ms,
+        warm_up_ms,
+        warm_median_ms: percentile(&times, 0.5),
+        corpus_bytes: std::fs::metadata(msd_types::paths::corpus_db(dir))
+            .map(|m| m.len())
+            .unwrap_or(0),
     })
 }
 

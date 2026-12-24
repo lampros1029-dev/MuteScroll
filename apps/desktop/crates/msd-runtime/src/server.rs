@@ -38,17 +38,22 @@ pub enum StartError {
     /// No healthy answer within the time limit.
     Timeout(String),
     Io(String),
+    /// The load was stopped on purpose (shutdown, remove, move): not a crash.
+    Stopped,
 }
 
 impl StartError {
     pub fn user_message(&self) -> String {
         match self {
-            StartError::Blocked(_) => "Windows blocked the answer engine. Search and assistants keep working; see Help → Repair.".into(),
+            // Repair cannot lift a block (it re-downloads the same files), so the next step is
+            // the security software's own "allow" or "restore".
+            StartError::Blocked(_) => "Windows blocked the answer engine. Allow MuteScroll Desktop in Windows Security or your antivirus (restore it if it was quarantined), then restart the app. Search and assistants keep working.".into(),
             StartError::MissingDll(_) => "The answer engine is missing a Windows component (the Microsoft Visual C++ runtime). Reinstall MuteScroll Desktop, or install the Microsoft Visual C++ Redistributable (x64). Search keeps working.".into(),
             StartError::NotInstalled => "The answer engine is not installed yet. It downloads with the other components.".into(),
             StartError::Exited { .. } => "The answer engine stopped while loading the model.".into(),
             StartError::Timeout(_) => "The answer engine did not start in time.".into(),
             StartError::Io(e) => format!("The answer engine could not start: {e}"),
+            StartError::Stopped => STOPPED.into(),
         }
     }
 
@@ -56,6 +61,9 @@ impl StartError {
         matches!(self, StartError::Exited { gpu_lost: true, .. })
     }
 }
+
+/// Status message after a load was stopped on purpose.
+pub const STOPPED: &str = "The answer engine was stopped.";
 
 /// Shared tail of the child's output.
 #[derive(Clone, Default)]
@@ -99,6 +107,8 @@ pub struct ServerProcess {
     pub api_key: String,
     pub started: Instant,
     pub tail: OutputTail,
+    /// Logical batch (`-b`) the server reads the prompt in.
+    pub batch: u32,
 }
 
 pub struct SpawnSpec<'a> {
@@ -160,6 +170,12 @@ impl ServerProcess {
                 "could not supervise the runtime: {e}"
             )));
         }
+        // Background roles also get EcoQoS (plan 4.3); in-app answers keep normal priority.
+        #[cfg(windows)]
+        if spec.background {
+            use std::os::windows::io::AsRawHandle;
+            let _ = crate::host::set_eco_qos(child.as_raw_handle(), true);
+        }
         let tail = OutputTail::default();
         let log = open_log(spec.logs_dir, plan.role);
         if let Some(log) = &log {
@@ -187,13 +203,27 @@ impl ServerProcess {
             api_key: plan.api_key,
             started: Instant::now(),
             tail,
+            batch: plan.batch.unwrap_or(crate::launch::DEFAULT_BATCH),
         })
     }
 
     /// Wait until `/health` answers 200. 503 means the model is still loading.
     pub fn wait_healthy(&mut self, timeout: Duration) -> Result<(), StartError> {
+        self.wait_healthy_until(timeout, &|| false)
+    }
+
+    /// Same, ending early (the child is killed) once `stop` returns true.
+    pub fn wait_healthy_until(
+        &mut self,
+        timeout: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), StartError> {
         let deadline = Instant::now() + timeout;
         loop {
+            if stop() {
+                self.kill();
+                return Err(StartError::Stopped);
+            }
             if let Some(status) = self
                 .child
                 .try_wait()
@@ -230,6 +260,42 @@ impl ServerProcess {
 
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Set the priority class (background servers drop to idle while the person types).
+    #[cfg(windows)]
+    pub fn set_priority(&self, priority: crate::host::Priority) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        crate::host::set_priority(self.child.as_raw_handle(), priority)
+    }
+
+    #[cfg(not(windows))]
+    pub fn set_priority(&self, _priority: crate::host::Priority) -> bool {
+        false
+    }
+
+    /// The priority class, when Windows says.
+    #[cfg(windows)]
+    pub fn priority(&self) -> Option<crate::host::Priority> {
+        use std::os::windows::io::AsRawHandle;
+        crate::host::priority_of(self.child.as_raw_handle())
+    }
+
+    #[cfg(not(windows))]
+    pub fn priority(&self) -> Option<crate::host::Priority> {
+        None
+    }
+
+    /// Whether EcoQoS is on for the process.
+    #[cfg(windows)]
+    pub fn eco_qos(&self) -> Option<bool> {
+        use std::os::windows::io::AsRawHandle;
+        crate::host::eco_qos_of(self.child.as_raw_handle())
+    }
+
+    #[cfg(not(windows))]
+    pub fn eco_qos(&self) -> Option<bool> {
+        None
     }
 
     pub fn kill(&mut self) {

@@ -69,7 +69,67 @@ pub fn app_report(search_ready: bool, transcripts: usize) -> Value {
         "hardware": serde_json::to_value(crate::commands::system::probe_now()).unwrap_or(Value::Null),
         "runtime": serde_json::to_value(msd_runtime::status()).unwrap_or(Value::Null),
         "connections": connection_counts(),
+        "assistants": assistant_entries(root),
+        "bench": bench_details(root),
+        "start_self_test": crate::startcheck::report(std::time::Duration::ZERO)
+            .and_then(|r| serde_json::to_value(r).ok())
+            .unwrap_or(Value::Null),
+        "update": {
+            "checks_on": settings.update_checks,
+            "state": crate::update::status().state,
+        },
+        "crash_dumps": msd_diag::crashdump::dump_files(&paths::logs_dir(root)).len(),
+        "signed_manifest": crate::manifest_state::report(&crate::commands::system::probe_now().gpus),
     })
+}
+
+/// Assistant entries this app wrote (plan 7.8): which assistant, how, and whether the entry is
+/// still as we left it. Never a path, a file's contents or a search.
+pub fn assistant_entries(root: &Path) -> Value {
+    let journal = msd_clientcfg::Journal::load(root);
+    let broken = msd_clientcfg::writer::needs_repair(root);
+    let entries: Vec<Value> = journal
+        .entries
+        .iter()
+        .map(|entry| {
+            let file = Path::new(&entry.path);
+            let unchanged = match (&entry.written_sha256, std::fs::read(file)) {
+                (Some(ours), Ok(bytes)) => Some(msd_clientcfg::fileio::sha256_hex(&bytes) == *ours),
+                _ => None,
+            };
+            json!({
+                "client": entry.client,
+                "method": entry.method,
+                "config_exists": entry.method != "file" || file.is_file(),
+                "unchanged_since_our_write": unchanged,
+                "bridge_exists": !entry.bridge.is_empty() && Path::new(&entry.bridge).is_file(),
+                "needs_repair": broken
+                    .iter()
+                    .any(|b| b.client == entry.client && b.path == entry.path),
+            })
+        })
+        .collect();
+    json!({ "entries": entries, "needs_repair": broken.len() })
+}
+
+/// `state\bench.json` (plan 7.8): device, model id and speeds. The driver string goes through
+/// the redactor with the rest of the report.
+pub fn bench_details(root: &Path) -> Value {
+    match msd_hw::bench::load(root) {
+        Some(bench) => json!({
+            "chosen": bench.chosen,
+            "results": bench.results.iter().map(|r| json!({
+                "device": r.device,
+                "runtime_device": r.runtime_device,
+                "model_id": r.model_id,
+                "pp_tps": r.pp_tps,
+                "tg_tps": r.tg_tps,
+                "ttft_ms": r.ttft_ms,
+                "driver": r.driver,
+            })).collect::<Vec<_>>(),
+        }),
+        None => Value::Null,
+    }
 }
 
 /// Connections log counts per assistant (allowed, denied). Never the search text (D22).
@@ -100,7 +160,11 @@ fn connection_counts() -> Value {
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn diag_create(app: AppHandle, reveal: Option<bool>) -> Result<DiagReport, String> {
+pub fn diag_create(
+    app: AppHandle,
+    reveal: Option<bool>,
+    include_crash_dumps: Option<bool>,
+) -> Result<DiagReport, String> {
     let root = data_root();
     let writable = check_writable(root);
     let transcripts = engine()
@@ -114,6 +178,8 @@ pub fn diag_create(app: AppHandle, reveal: Option<bool>) -> Result<DiagReport, S
         report: app_report(search_ready, transcripts),
         logs_dir: &paths::logs_dir(root),
         max_logs: 3,
+        // Only after the user ticked "A crash file may contain text from my transcripts".
+        include_crash_dumps: include_crash_dumps.unwrap_or(false),
     };
     let bundle =
         write_diagnostics_zip(&paths::diagnostics_dir(root), &input, &Redactor::from_env())?;
@@ -155,7 +221,60 @@ mod tests {
         assert!(report["hardware"]["ram_total_mb"].as_u64().unwrap_or(0) > 0);
         assert!(report["runtime"].get("embed").is_some());
         assert!(report.get("connections").is_some());
+        assert!(report["assistants"]["entries"].is_array());
+        assert!(report.get("bench").is_some());
+        assert!(report["update"]["checks_on"].is_boolean());
         let text = report.to_string();
         assert!(!text.contains("question"));
+    }
+
+    #[test]
+    fn assistant_entries_and_bench_carry_states_not_paths() {
+        let root = std::env::var_os("MSD_TEST_SCRATCH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("msd-diag-entries-{}", std::process::id()));
+        let config = root.join("fake-home").join(".cursor").join("mcp.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "{}").unwrap();
+        let mut journal = msd_clientcfg::Journal::default();
+        journal.record(msd_clientcfg::JournalEntry {
+            client: "cursor".into(),
+            method: "file".into(),
+            path: config.display().to_string(),
+            written_sha256: Some(msd_clientcfg::fileio::sha256_hex(b"{}")),
+            backup: None,
+            created: true,
+            bridge: root.join("bin").join("missing.exe").display().to_string(),
+            at_ms: 1,
+        });
+        journal.save(&root).unwrap();
+        let value = assistant_entries(&root);
+        let entry = &value["entries"][0];
+        assert_eq!(entry["client"], "cursor");
+        assert_eq!(entry["config_exists"], true);
+        assert_eq!(entry["unchanged_since_our_write"], true);
+        assert_eq!(entry["bridge_exists"], false);
+        assert_eq!(entry["needs_repair"], true);
+        assert_eq!(value["needs_repair"], 1);
+        assert!(!value.to_string().contains("fake-home"), "no paths");
+        let bench = msd_hw::bench::BenchFile {
+            chosen: "gpu".into(),
+            results: vec![msd_hw::bench::BenchResult {
+                device: "gpu".into(),
+                runtime_device: "Vulkan0".into(),
+                model_id: "qwen3.5-2b".into(),
+                pp_tps: 900.0,
+                tg_tps: 60.0,
+                ttft_ms: 300,
+                driver: "31.0.101.5592".into(),
+            }],
+        };
+        msd_hw::bench::save(&root, &bench).unwrap();
+        let details = bench_details(&root);
+        assert_eq!(details["chosen"], "gpu");
+        assert_eq!(details["results"][0]["runtime_device"], "Vulkan0");
+        assert_eq!(details["results"][0]["ttft_ms"], 300);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

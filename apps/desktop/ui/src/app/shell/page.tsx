@@ -15,6 +15,7 @@ import { EVENTS } from "../../ipc/bindings";
 import { invokeOptional, listenEvent, type Unlisten } from "../../ipc/client";
 import type { ThemeMode } from "../theme";
 import { useLibrary } from "../library";
+import { AppNotices } from "../AppNotices";
 import { AssistantPrompt } from "../AssistantPrompt";
 import { useSettingsView } from "../SafeModeBanner";
 import { CommandPaletteHost } from "../CommandPaletteHost";
@@ -268,6 +269,7 @@ export function ShellSideNav({
         contentWidth={contentWidthFor(screen)}
         content={
           <LayoutContent padding={6}>
+            <AppNotices onRepair={() => go("repair")} onConnect={() => go("connect")} />
             {screen === "home" ? (
               <Home
                 onAdd={() => go("add")}

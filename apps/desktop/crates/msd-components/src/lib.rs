@@ -9,7 +9,9 @@ pub mod flags;
 pub mod manager;
 pub mod manifest;
 pub mod net;
+pub mod pe;
 pub mod power;
+pub mod remote;
 pub mod repair;
 pub mod server_files;
 pub mod verify;
@@ -18,7 +20,7 @@ pub use download::{state_key, state_label, Control, DownloadError, DownloadJob, 
 pub use flags::Flags;
 pub use manager::{Listener, Manager};
 pub use manifest::{Component, Kind, Layout, Manifest, Role, EMBED_ID, RUNTIME_ID, STARTER_ID};
-pub use net::{NetConfig, ProxySetting};
+pub use net::{CostProbe, NetConfig, NetCost, ProxySetting};
 pub use verify::hash_matches;
 
 /// Scratch folder for tests: `MSD_TEST_TMP`, else `D:\msd-tmp\runtime` when it exists, else the

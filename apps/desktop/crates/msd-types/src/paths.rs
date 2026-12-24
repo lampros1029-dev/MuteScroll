@@ -66,6 +66,17 @@ pub fn bin_dir(root: &Path) -> PathBuf {
     root.join("bin")
 }
 
+/// How long the bridge treats a fresh [`install_handover_marker`] like the installer's setup
+/// mutex (the gap between the app stopping its pipe and NSIS reaching `.onInit`).
+pub const INSTALL_HANDOVER_HOLD_MS: u64 = 120_000;
+
+/// `state\update-installing`: Unix milliseconds the app wrote just before it stopped its pipe
+/// to hand over to an installer. The bridge does not start the app while it is fresh; the app
+/// deletes it at its next start.
+pub fn install_handover_marker(root: &Path) -> PathBuf {
+    root.join("state").join("update-installing")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

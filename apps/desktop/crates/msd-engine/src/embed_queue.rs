@@ -5,20 +5,24 @@
 //! reports `partial_hybrid` until it finishes. The worker never holds the store lock while the
 //! model runs, and exits when its engine is dropped.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use msd_index::{SqliteStore, VectorRow};
+use msd_index::{SqliteStore, VectorPlan, VectorRow};
 use msd_retrieve::dense::{encode, EncodedVector, VectorIndex};
 use msd_types::{Embedder, Reranker};
 
 pub const EMBED_BATCH: usize = 32;
+/// `Shared::chunk_total` before the first count.
+const CHUNKS_UNKNOWN: u64 = u64::MAX;
 const IDLE_WAIT: Duration = Duration::from_secs(5);
 const NO_MODEL_WAIT: Duration = Duration::from_secs(2);
 const PAUSED_WAIT: Duration = Duration::from_secs(1);
 const FAILURE_BACKOFF: Duration = Duration::from_secs(10);
+/// Longest the worker waits for the start warm-up before loading vectors anyway.
+const WARM_WAIT: Duration = Duration::from_secs(120);
 
 /// Where the engine gets its models. The default reads `msd_types::models()`; tests inject fakes.
 pub type EmbedderSource = Arc<dyn Fn() -> Option<Arc<dyn Embedder>> + Send + Sync>;
@@ -102,6 +106,138 @@ impl Signal {
     }
 }
 
+/// Where the serving vectors come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Live,
+    Shadow,
+}
+
+/// The model part of an embedder id: the file hash (8 hex digits) and the quantization tag
+/// (`Q8_0`, `Q4_K_M`, `IQ4_XS`, `F16`, `BF16`, `F32`) are dropped, lower case.
+/// `embeddinggemma-2-Q8_0-2188ac1d` → `embeddinggemma-2`.
+pub fn base_model(id: &str) -> String {
+    let mut parts: Vec<&str> = id.split('-').collect();
+    let is_hash = |p: &str| p.len() == 8 && p.chars().all(|c| c.is_ascii_hexdigit());
+    let is_quant = |p: &str| {
+        let lower = p.to_ascii_lowercase();
+        let digits_after = |prefix: &str| {
+            lower
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.chars().next())
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
+        };
+        matches!(lower.as_str(), "f16" | "bf16" | "f32") || digits_after("q") || digits_after("iq")
+    };
+    if parts.len() > 1 && parts.last().map(|p| is_hash(p)).unwrap_or(false) {
+        parts.pop();
+    }
+    if parts.len() > 1 && parts.last().map(|p| is_quant(p)).unwrap_or(false) {
+        parts.pop();
+    }
+    parts.join("-").to_ascii_lowercase()
+}
+
+/// Two embedder ids share a vector space when they name the same model and differ only in the
+/// quantization or the file (a query embedded by one can search vectors of the other).
+pub fn same_vector_space(a: &str, b: &str) -> bool {
+    a == b || {
+        let base = base_model(a);
+        !base.is_empty() && base == base_model(b)
+    }
+}
+
+/// Why background embedding is paused. Embedding runs only when no reason is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PauseReason {
+    /// An answer is streaming (the chat model needs the CPU and memory).
+    Answer,
+    /// Safe mode: no background embedding (plan 7.7).
+    SafeMode,
+    /// On battery (plan 3.7: paused on battery by default).
+    Battery,
+    /// The user paused it.
+    User,
+}
+
+impl PauseReason {
+    pub const ALL: [PauseReason; 4] = [Self::Answer, Self::SafeMode, Self::Battery, Self::User];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Answer => "answer",
+            Self::SafeMode => "safe_mode",
+            Self::Battery => "battery",
+            Self::User => "user",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|reason| reason.as_str() == value.trim())
+    }
+
+    fn bit(self) -> u8 {
+        match self {
+            Self::Answer => 1,
+            Self::SafeMode => 2,
+            Self::Battery => 4,
+            Self::User => 8,
+        }
+    }
+}
+
+/// What [`crate::Engine::pause_embedding`] is asked to do. `true`/`false` (the first API) map to
+/// pausing or resuming [`PauseReason::Answer`]; a reason adds that reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseRequest {
+    Pause(PauseReason),
+    Resume(PauseReason),
+}
+
+impl From<bool> for PauseRequest {
+    fn from(paused: bool) -> Self {
+        if paused {
+            Self::Pause(PauseReason::Answer)
+        } else {
+            Self::Resume(PauseReason::Answer)
+        }
+    }
+}
+
+impl From<PauseReason> for PauseRequest {
+    fn from(reason: PauseReason) -> Self {
+        Self::Pause(reason)
+    }
+}
+
+/// The set of active pause reasons (one bit each).
+#[derive(Debug, Default)]
+pub struct PauseSet(AtomicU8);
+
+impl PauseSet {
+    pub fn apply(&self, request: PauseRequest) {
+        match request {
+            PauseRequest::Pause(reason) => self.0.fetch_or(reason.bit(), Ordering::SeqCst),
+            PauseRequest::Resume(reason) => self.0.fetch_and(!reason.bit(), Ordering::SeqCst),
+        };
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.0.load(Ordering::SeqCst) != 0
+    }
+
+    pub fn reasons(&self) -> Vec<PauseReason> {
+        let bits = self.0.load(Ordering::SeqCst);
+        PauseReason::ALL
+            .into_iter()
+            .filter(|reason| bits & reason.bit() != 0)
+            .collect()
+    }
+}
+
 /// State shared by the engine and its worker thread.
 pub struct Shared {
     pub store: Mutex<SqliteStore>,
@@ -109,7 +245,12 @@ pub struct Shared {
     pub vectors: RwLock<Option<VectorIndex>>,
     pub status: Mutex<EmbedStatus>,
     pub signal: Signal,
-    pub paused: AtomicBool,
+    /// Active pause reasons; the worker waits while any is set.
+    pub paused: PauseSet,
+    /// Set when the start warm-up has read the file (or none runs). The worker loads vectors
+    /// only after it: on a cold HDD the vector table read in key order took 66 s, after the
+    /// sequential warm-up 0.5 s (24 Dec measurement).
+    pub warmed: AtomicBool,
     pub stop: AtomicBool,
     /// Chunks in the corpus (kept in step by imports and deletes) for the search mode.
     pub chunk_total: AtomicU64,
@@ -118,13 +259,16 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(store: SqliteStore, embedder: EmbedderSource) -> Result<Self, String> {
-        let chunks = store.counts(None)?.chunks;
+        // Counted on first use, not here: a COUNT over a large library is thousands of random
+        // reads on a cold HDD, and opening the library must stay fast (plan 3.15 cold start).
+        let chunks = CHUNKS_UNKNOWN;
         Ok(Self {
             store: Mutex::new(store),
             vectors: RwLock::new(None),
             status: Mutex::new(EmbedStatus::default()),
             signal: Signal::default(),
-            paused: AtomicBool::new(false),
+            paused: PauseSet::default(),
+            warmed: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             chunk_total: AtomicU64::new(chunks),
             embedder,
@@ -138,34 +282,68 @@ impl Shared {
         }
     }
 
-    /// Make sure the in-memory matrix holds `model_id`'s vectors (one sequential DB scan).
+    /// Which vectors serve searches for `model_id` right now (ULTRAPLAN 3.7 shadow re-embed):
+    /// `(table, model)`. The live vectors of `model_id`; during a model change the old live
+    /// vectors when the two models share a vector space (same model, other quantization or
+    /// file), else the new model's shadow vectors as they arrive.
+    fn serving_source(
+        &self,
+        store: &SqliteStore,
+        model_id: &str,
+        dim: usize,
+    ) -> Result<(Source, String), String> {
+        Ok(match store.vector_plan(model_id)? {
+            VectorPlan::Live => (Source::Live, model_id.to_string()),
+            VectorPlan::Shadow { live } => {
+                let live_dim = store
+                    .load_vectors_dim(&live)?
+                    .map(|d| d as usize)
+                    .unwrap_or(dim);
+                if same_vector_space(&live, model_id) && live_dim == dim {
+                    (Source::Live, live)
+                } else {
+                    (Source::Shadow, model_id.to_string())
+                }
+            }
+        })
+    }
+
+    /// Make sure the in-memory matrix holds the vectors that serve `model_id` (one sequential
+    /// DB scan when that changes).
     pub fn ensure_loaded(&self, model_id: &str, dim: usize) -> Result<(), String> {
-        let loaded = self
-            .vectors
-            .read()
-            .map(|guard| {
-                guard
-                    .as_ref()
-                    .map(|index| index.model_id() == model_id)
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        if loaded {
-            return Ok(());
-        }
-        let rows = {
+        self.load(model_id, dim, false)
+    }
+
+    fn load(&self, model_id: &str, dim: usize, force: bool) -> Result<(), String> {
+        let (rows, source_model) = {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| "The library is busy.".to_string())?;
-            store.load_vectors(model_id)?
+            let (source, source_model) = self.serving_source(&store, model_id, dim)?;
+            let loaded = self
+                .vectors
+                .read()
+                .map(|guard| {
+                    guard
+                        .as_ref()
+                        .map(|index| index.model_id() == source_model)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if loaded && !force {
+                return Ok(());
+            }
+            let rows = match source {
+                Source::Live => store.load_vectors(&source_model)?,
+                Source::Shadow => store.load_shadow_vectors(&source_model)?,
+            };
+            (rows, source_model)
         };
         let dim = rows.first().map(|row| row.dim as usize).unwrap_or(dim);
-        let mut index = VectorIndex::new(model_id, dim);
+        let mut index = VectorIndex::new(source_model.clone(), dim);
         for row in rows {
-            if let Some(vector) =
-                EncodedVector::from_bytes(row.dim as usize, &row.v256, row.s256, &row.vfull)
-            {
+            if let Some(vector) = EncodedVector::from_stored(row.dim as usize, &row.v, row.scale) {
                 index.upsert(row.chunk_id, &vector);
             }
         }
@@ -176,6 +354,27 @@ impl Shared {
             status.model_id = Some(model_id.to_string());
         }
         Ok(())
+    }
+
+    /// Vectors in memory that can answer a query embedded by `model_id` (`dim` dimensions):
+    /// how many, or `None` when none can.
+    pub fn serving_len(&self, model_id: &str, dim: usize) -> Option<usize> {
+        let guard = self.vectors.read().ok()?;
+        let index = guard.as_ref()?;
+        let fits = index.model_id() == model_id
+            || (same_vector_space(index.model_id(), model_id) && index.dim() == dim);
+        fits.then(|| index.len())
+    }
+
+    /// `(done, total)` while a shadow re-embed runs.
+    pub fn reembed_progress(&self) -> Option<(u64, u64)> {
+        let embedder = (self.embedder)()?;
+        let model_id = embedder.model_id();
+        let store = self.store.lock().ok()?;
+        match store.vector_plan(&model_id).ok()? {
+            VectorPlan::Shadow { .. } => store.shadow_progress(&model_id).ok(),
+            VectorPlan::Live => None,
+        }
     }
 
     pub fn forget_chunks(&self, chunk_ids: &[i64]) {
@@ -193,9 +392,22 @@ impl Shared {
 
     pub fn refresh_chunk_total(&self) {
         if let Ok(store) = self.store.lock() {
-            if let Ok(counts) = store.counts(None) {
-                self.chunk_total.store(counts.chunks, Ordering::Relaxed);
+            if let Ok(chunks) = store.chunk_count() {
+                self.chunk_total.store(chunks, Ordering::Relaxed);
             }
+        }
+    }
+
+    /// Chunks in the corpus, counted the first time it is needed.
+    pub fn chunk_total(&self) -> u64 {
+        let total = self.chunk_total.load(Ordering::Relaxed);
+        if total != CHUNKS_UNKNOWN {
+            return total;
+        }
+        self.refresh_chunk_total();
+        match self.chunk_total.load(Ordering::Relaxed) {
+            CHUNKS_UNKNOWN => 0,
+            total => total,
         }
     }
 
@@ -203,14 +415,34 @@ impl Shared {
     pub fn run_batch(&self, embedder: &dyn Embedder) -> Result<usize, String> {
         let model_id = embedder.model_id();
         self.ensure_loaded(&model_id, embedder.dim())?;
-        let pending = {
+        let (pending, plan) = {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| "The library is busy.".to_string())?;
-            store.pending_embeddings(&model_id, EMBED_BATCH)?
+            (
+                store.pending_embeddings(&model_id, EMBED_BATCH)?,
+                store.vector_plan(&model_id)?,
+            )
         };
         if pending.is_empty() {
+            if matches!(plan, VectorPlan::Shadow { .. }) {
+                // The new model's vectors are complete: swap them in, in one transaction.
+                let moved = {
+                    let mut store = self
+                        .store
+                        .lock()
+                        .map_err(|_| "The library is busy.".to_string())?;
+                    let moved = store.swap_shadow(&model_id)?;
+                    if moved > 0 {
+                        let _ = store.query_cache_clear(Some(&model_id));
+                    }
+                    moved
+                };
+                if moved > 0 {
+                    self.load(&model_id, embedder.dim(), true)?;
+                }
+            }
             return Ok(0);
         }
         let texts: Vec<String> = pending.iter().map(|chunk| chunk.text.clone()).collect();
@@ -232,9 +464,8 @@ impl Shared {
             .map(|(chunk_id, vector)| VectorRow {
                 chunk_id: *chunk_id,
                 dim: vector.dim as u32,
-                v256: vector.v256_bytes(),
-                s256: vector.s256,
-                vfull: vector.vfull_bytes(),
+                scale: vector.sfull,
+                v: vector.stored_bytes(),
             })
             .collect();
         {
@@ -242,22 +473,37 @@ impl Shared {
                 .store
                 .lock()
                 .map_err(|_| "The library is busy.".to_string())?;
+            let plan = store.vector_plan(&model_id)?;
             store.store_embeddings(&model_id, &rows)?;
             if let Ok(mut guard) = self.vectors.write() {
-                let fits = guard
+                // The in-memory matrix takes these vectors only when it holds this model (the
+                // live table, or the shadow of a model in another vector space). While the old
+                // model's vectors serve during a shadow re-embed, they stay as they are.
+                let serves_old = guard
                     .as_ref()
-                    .map(|index| index.model_id() == model_id && index.dim() == encoded[0].1.dim)
-                    .unwrap_or(false);
-                if !fits {
-                    *guard = Some(VectorIndex::new(model_id.clone(), encoded[0].1.dim));
-                }
-                if let Some(index) = guard.as_mut() {
-                    for (chunk_id, vector) in &encoded {
-                        index.upsert(*chunk_id, vector);
+                    .map(|index| index.model_id() != model_id)
+                    .unwrap_or(false)
+                    && matches!(plan, VectorPlan::Shadow { .. });
+                if !serves_old {
+                    let fits = guard
+                        .as_ref()
+                        .map(|index| {
+                            index.model_id() == model_id && index.dim() == encoded[0].1.dim
+                        })
+                        .unwrap_or(false);
+                    if !fits {
+                        *guard = Some(VectorIndex::new(model_id.clone(), encoded[0].1.dim));
+                    }
+                    if let Some(index) = guard.as_mut() {
+                        for (chunk_id, vector) in &encoded {
+                            index.upsert(*chunk_id, vector);
+                        }
                     }
                 }
             }
-            store.set_meta("embed_model_id", &model_id)?;
+            if plan == VectorPlan::Live {
+                store.set_meta("embed_model_id", &model_id)?;
+            }
         }
         if let Ok(mut status) = self.status.lock() {
             status.embedded_total += encoded.len() as u64;
@@ -286,16 +532,34 @@ impl Shared {
     }
 }
 
+static BACKGROUND_THREAD_INIT: std::sync::RwLock<Option<fn()>> = std::sync::RwLock::new(None);
+
+/// Run `init` first on every background embedding thread the engine starts. The app passes
+/// `msd_runtime::host::lower_current_thread` (below-normal priority and EcoQoS, plan 4.3); this
+/// crate does not depend on the runtime.
+pub fn set_background_thread_init(init: Option<fn()>) {
+    if let Ok(mut slot) = BACKGROUND_THREAD_INIT.write() {
+        *slot = init;
+    }
+}
+
 /// Start the worker thread. It holds only a weak reference, so dropping the engine stops it.
 pub fn spawn_worker(shared: &Arc<Shared>) -> Option<JoinHandle<()>> {
     let weak: Weak<Shared> = Arc::downgrade(shared);
+    let init = BACKGROUND_THREAD_INIT.read().ok().and_then(|slot| *slot);
     std::thread::Builder::new()
         .name("msd-embed".into())
-        .spawn(move || worker_loop(weak))
+        .spawn(move || {
+            if let Some(init) = init {
+                init();
+            }
+            worker_loop(weak)
+        })
         .ok()
 }
 
 fn worker_loop(weak: Weak<Shared>) {
+    let started = std::time::Instant::now();
     loop {
         let Some(shared) = weak.upgrade() else {
             return;
@@ -303,7 +567,11 @@ fn worker_loop(weak: Weak<Shared>) {
         if shared.stop.load(Ordering::Relaxed) {
             return;
         }
-        if shared.paused.load(Ordering::Relaxed) {
+        if !shared.warmed.load(Ordering::Relaxed) && started.elapsed() < WARM_WAIT {
+            wait(shared, Duration::from_millis(200));
+            continue;
+        }
+        if shared.paused.is_paused() {
             shared.set_state(EmbedState::Paused, None);
             wait(shared, PAUSED_WAIT);
             continue;

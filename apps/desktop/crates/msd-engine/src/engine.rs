@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -21,7 +21,9 @@ use msd_index::{
 };
 use msd_normalize::V1Normalizer;
 use msd_retrieve::coverage::{stems_of, term_coverage};
-use msd_retrieve::diversity::{cap_indices, collapse, explicitly_mentioned, DiversityItem};
+use msd_retrieve::diversity::{
+    cap_indices, collapse, explicitly_mentioned, mmr_order, DiversityItem, MMR_LAMBDA,
+};
 use msd_retrieve::floor::{
     answerability, bucket, keep_hit, Confidence, FloorFeatures, FloorParams,
 };
@@ -34,8 +36,8 @@ use msd_types::{IndexedChunk, Normalizer, RetrieveHit};
 
 use crate::cite_hit::{answer_source_from_passage, build_passage, search_hit_from_candidate};
 use crate::embed_queue::{
-    registry_embedder, registry_reranker, spawn_worker, EmbedState, EmbedderSource, RerankerSource,
-    Shared,
+    registry_embedder, registry_reranker, spawn_worker, EmbedState, EmbedderSource, PauseReason,
+    PauseRequest, RerankerSource, Shared,
 };
 
 /// Candidates read from each list (ULTRAPLAN 3.6, 3.7).
@@ -133,6 +135,8 @@ pub(crate) struct SearchRun {
     pub answerability: f64,
     pub mode: &'static str,
     pub rerank_mode: String,
+    /// The keyword search hit its deadline; its list is what it had scanned.
+    pub keyword_partial: bool,
 }
 
 #[derive(Default)]
@@ -166,7 +170,52 @@ pub struct Engine {
     reranker: RerankerSource,
     floor: FloorParams,
     query_cache: Mutex<QueryCache>,
+    /// Per-install secret the persisted query-cache keys are keyed with (R1-W3-10).
+    query_secret: Vec<u8>,
+    /// False until the first search (which gets the longer cold-cache FTS deadline).
+    searched: AtomicBool,
     _worker: Option<JoinHandle<()>>,
+}
+
+/// `state\query-cache.key`: 32 random bytes in hex, made on first use. Kept on this PC only:
+/// never in backups or diagnostics.
+pub const QUERY_SECRET_FILE: &str = "query-cache.key";
+
+fn random_secret() -> Vec<u8> {
+    let mut secret = vec![0u8; 32];
+    if getrandom::fill(&mut secret).is_err() {
+        // No OS randomness: a cache keyed by this process only (it is just a cache).
+        use sha2::{Digest, Sha256};
+        let seed = format!("{:?}{}", std::time::SystemTime::now(), std::process::id());
+        secret = Sha256::digest(seed.as_bytes()).to_vec();
+    }
+    secret
+}
+
+/// The install's query-cache secret, and whether it was made just now (then the persisted cache,
+/// keyed some other way, is dropped).
+fn load_query_secret(root: &Path) -> (Vec<u8>, bool) {
+    let path = root.join("state").join(QUERY_SECRET_FILE);
+    let parsed = std::fs::read_to_string(&path).ok().and_then(|text| {
+        let text = text.trim();
+        (text.len() == 64)
+            .then(|| {
+                (0..32)
+                    .map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok())
+                    .collect::<Option<Vec<u8>>>()
+            })
+            .flatten()
+    });
+    if let Some(secret) = parsed {
+        return (secret, false);
+    }
+    let secret = random_secret();
+    let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, hex);
+    (secret, true)
 }
 
 impl Default for Engine {
@@ -211,11 +260,19 @@ impl Engine {
         let engine = Self::assemble(store, Some(catalog), Some(root.to_path_buf()), options)?;
         if warm {
             let corpus = msd_types::paths::corpus_db(root);
-            let _ = std::thread::Builder::new()
+            let shared = Arc::downgrade(&engine.shared);
+            let spawned = std::thread::Builder::new()
                 .name("msd-warm".into())
                 .spawn(move || {
                     let _ = SqliteStore::warm_file(&corpus);
+                    if let Some(shared) = shared.upgrade() {
+                        shared.warmed.store(true, Ordering::Relaxed);
+                        shared.signal.wake();
+                    }
                 });
+            if spawned.is_err() {
+                engine.shared.warmed.store(true, Ordering::Relaxed);
+            }
         }
         Ok(engine)
     }
@@ -237,6 +294,23 @@ impl Engine {
         options: EngineOptions,
     ) -> Result<Self, String> {
         let shared = Arc::new(Shared::new(store, options.embedder)?);
+        if options.embed_worker && data_root.is_some() {
+            // `open_with` starts the warm-up thread, which sets this back (before the worker
+            // starts, so it cannot load vectors ahead of the warm-up).
+            shared.warmed.store(false, Ordering::Relaxed);
+        }
+        let query_secret = match &data_root {
+            Some(root) => {
+                let (secret, made) = load_query_secret(root);
+                if made {
+                    if let Ok(store) = shared.store.lock() {
+                        let _ = store.query_cache_clear(None);
+                    }
+                }
+                secret
+            }
+            None => random_secret(),
+        };
         let worker = if options.embed_worker {
             spawn_worker(&shared)
         } else {
@@ -252,6 +326,8 @@ impl Engine {
             reranker: options.reranker,
             floor: options.floor,
             query_cache: Mutex::new(QueryCache::default()),
+            query_secret,
+            searched: AtomicBool::new(false),
             _worker: worker,
         })
     }
@@ -284,10 +360,27 @@ impl Engine {
         self.shared.drain(embedder.as_ref())
     }
 
-    /// Pause background embedding while an answer streams (L3 calls this).
-    pub fn pause_embedding(&self, paused: bool) {
-        self.shared.paused.store(paused, Ordering::Relaxed);
+    /// Pause background embedding for a reason ([`PauseReason`]). The first API still works:
+    /// `pause_embedding(true)` / `pause_embedding(false)` pause or resume
+    /// [`PauseReason::Answer`]. Embedding runs only when no reason is left.
+    pub fn pause_embedding(&self, request: impl Into<PauseRequest>) {
+        self.shared.paused.apply(request.into());
         self.shared.signal.wake();
+    }
+
+    /// Remove one pause reason; embedding resumes when none is left.
+    pub fn resume_embedding(&self, reason: PauseReason) {
+        self.shared.paused.apply(PauseRequest::Resume(reason));
+        self.shared.signal.wake();
+    }
+
+    /// Active pause reasons, in a fixed order.
+    pub fn embedding_pause_reasons(&self) -> Vec<PauseReason> {
+        self.shared.paused.reasons()
+    }
+
+    pub fn embedding_paused(&self) -> bool {
+        self.shared.paused.is_paused()
     }
 
     /// Nudge the worker (after imports or when a model was published).
@@ -315,6 +408,7 @@ impl Engine {
             .lock()
             .map(|s| s.clone())
             .unwrap_or_default();
+        let reembed = self.shared.reembed_progress();
         EngineStats {
             transcripts: counts.transcripts,
             segments: counts.segments,
@@ -336,6 +430,14 @@ impl Engine {
                 "memory"
             }
             .to_string(),
+            pause_reasons: self
+                .embedding_pause_reasons()
+                .into_iter()
+                .map(|reason| reason.as_str().to_string())
+                .collect(),
+            reembedding: reembed.is_some(),
+            reembed_done: reembed.map(|(done, _)| done).unwrap_or(0),
+            reembed_total: reembed.map(|(_, total)| total).unwrap_or(0),
         }
     }
 
@@ -348,20 +450,13 @@ impl Engine {
         let model_id = embedder.model_id();
         let loaded = self
             .shared
-            .vectors
-            .read()
-            .ok()
-            .and_then(|guard| {
-                guard
-                    .as_ref()
-                    .filter(|index| index.model_id() == model_id)
-                    .map(|index| index.len() as u64)
-            })
-            .unwrap_or(0);
-        let total = self.shared.chunk_total.load(Ordering::Relaxed);
+            .serving_len(&model_id, embedder.dim())
+            .unwrap_or(0) as u64;
         if loaded == 0 {
-            "keyword_only"
-        } else if loaded < total {
+            return "keyword_only";
+        }
+        let total = self.shared.chunk_total();
+        if loaded < total {
             "partial_hybrid"
         } else {
             "hybrid"
@@ -373,22 +468,23 @@ impl Engine {
         let model_id = embedder.model_id();
         let usable = self
             .shared
-            .vectors
-            .read()
-            .ok()
-            .map(|guard| {
-                guard
-                    .as_ref()
-                    .map(|index| index.model_id() == model_id && !index.is_empty())
-                    .unwrap_or(false)
-            })
+            .serving_len(&model_id, embedder.dim())
+            .map(|len| len > 0)
             .unwrap_or(false);
         if !usable {
             // Load in the background; this query stays keyword-only.
             self.shared.signal.wake();
             return None;
         }
-        let key = format!("{model_id}\u{1}{}", V1Normalizer.normalize(query));
+        // Plan 3.7: a hash of model key ‖ prompt version ‖ normalized query, keyed with this
+        // install's secret (R1-W3-10); memory first, then the persisted `query_cache` table
+        // (LRU 2,000). No readable query text is stored.
+        let key = msd_index::query_cache_key_with(
+            &self.query_secret,
+            &model_id,
+            msd_index::vectors::EMBED_PROMPT_V,
+            &V1Normalizer.normalize(query),
+        );
         if let Some(hit) = self
             .query_cache
             .lock()
@@ -397,11 +493,46 @@ impl Engine {
         {
             return Some((hit, model_id));
         }
+        let stored = self
+            .store()
+            .ok()
+            .and_then(|store| store.query_cache_get(&key).ok().flatten())
+            .filter(|v| v.len() == embedder.dim());
+        if let Some(vector) = stored {
+            if let Ok(mut cache) = self.query_cache.lock() {
+                cache.put(key, vector.clone());
+            }
+            return Some((vector, model_id));
+        }
         let vector = embedder.embed_query(query).ok()?;
+        if let Ok(store) = self.store() {
+            let _ = store.query_cache_put(&key, &model_id, &vector, QUERY_CACHE_SIZE);
+        }
         if let Ok(mut cache) = self.query_cache.lock() {
             cache.put(key, vector.clone());
         }
         Some((vector, model_id))
+    }
+
+    /// Forget cached query vectors (plan 3.7: on import, delete, re-embed and model change).
+    pub(crate) fn invalidate_query_cache(&self) {
+        if let Ok(mut cache) = self.query_cache.lock() {
+            *cache = QueryCache::default();
+        }
+        if let Ok(store) = self.store() {
+            let _ = store.query_cache_clear(None);
+        }
+    }
+
+    /// Cached query vectors held in memory and on disk (tests, diagnostics counts).
+    pub fn query_cache_len(&self) -> (usize, usize) {
+        let memory = self.query_cache.lock().map(|c| c.map.len()).unwrap_or(0);
+        let disk = self
+            .store()
+            .ok()
+            .and_then(|store| store.query_cache_len().ok())
+            .unwrap_or(0);
+        (memory, disk)
     }
 
     // ------------------------------------------------------------ search
@@ -451,6 +582,8 @@ impl Engine {
             answerability: run.answerability,
             note: none.then(|| NO_MATCH_NOTE.to_string()),
             took_ms: started.elapsed().as_millis() as u64,
+            keyword_partial: run.keyword_partial,
+            reembedding: self.shared.reembed_progress().is_some(),
         })
     }
 
@@ -609,13 +742,24 @@ impl Engine {
         limit: usize,
     ) -> Result<SearchRun, String> {
         let query = request.query.trim();
-        let (filter, language, bm25, allowed) = {
+        let (filter, language, bm25, allowed, keyword_partial) = {
             let store = self.store()?;
             let filter = self.resolve_filter(&store, request)?;
             let language = store.query_language(query)?;
-            let bm25 =
-                store.search_fts_filtered(query, language.as_deref(), &filter, LIST_DEPTH)?;
-            (filter, language, bm25, None::<HashSet<i64>>)
+            // ULTRAPLAN 3.6: 1.5 s for the first query after start (cold cache), 250 ms after.
+            let deadline = if self.searched.swap(true, Ordering::Relaxed) {
+                msd_index::FTS_DEADLINE
+            } else {
+                msd_index::FTS_FIRST_DEADLINE
+            };
+            let (bm25, partial) = store.search_fts_deadline(
+                query,
+                language.as_deref(),
+                &filter,
+                LIST_DEPTH,
+                deadline,
+            )?;
+            (filter, language, bm25, None::<HashSet<i64>>, partial)
         };
         let terms = query_terms(query, language.as_deref());
 
@@ -629,8 +773,12 @@ impl Engine {
                     None => self.store()?.allowed_chunk_ids(&filter)?,
                 };
                 if let Ok(guard) = self.shared.vectors.read() {
-                    if let Some(index) = guard.as_ref().filter(|index| index.model_id() == model_id)
-                    {
+                    // The current model's vectors, or during a shadow re-embed the previous
+                    // model's when both share a vector space (ULTRAPLAN 3.7).
+                    if let Some(index) = guard.as_ref().filter(|index| {
+                        crate::embed_queue::same_vector_space(index.model_id(), &model_id)
+                            && index.dim() == vector.len()
+                    }) {
                         dense = index.search(&vector, allowed.as_ref(), LIST_DEPTH);
                     }
                 }
@@ -782,6 +930,9 @@ impl Engine {
             .filter_map(|(index, also)| slots[index].take().map(|c| (c, also)))
             .collect();
 
+        // MMR (λ 0.75) on the 256-d prefixes over the post-rerank list (ULTRAPLAN 3.11).
+        let deduped = self.mmr(deduped, query_vec.is_some());
+
         // Per-transcript cap: lifted for a transcript filter, raised for explicit mentions.
         let cap = if filter.transcript_ids.is_some() {
             None
@@ -833,7 +984,45 @@ impl Engine {
             answerability: p,
             mode,
             rerank_mode,
+            keyword_partial,
         })
+    }
+
+    /// Reorder by maximal marginal relevance. The score is the cross-encoder's when it ran,
+    /// else RRF; hits without a vector are never penalized, so a keyword-only list keeps its
+    /// order.
+    fn mmr(
+        &self,
+        list: Vec<(Candidate, Vec<String>)>,
+        dense: bool,
+    ) -> Vec<(Candidate, Vec<String>)> {
+        if !dense || list.len() <= 2 {
+            return list;
+        }
+        let use_ce = list.iter().all(|(c, _)| c.ce.is_some());
+        let scores: Vec<f64> = list
+            .iter()
+            .map(|(c, _)| {
+                if use_ce {
+                    f64::from(c.ce.unwrap_or(0.0))
+                } else {
+                    c.rrf
+                }
+            })
+            .collect();
+        let vectors: Vec<Option<Vec<f32>>> = match self.shared.vectors.read() {
+            Ok(guard) => list
+                .iter()
+                .map(|(c, _)| guard.as_ref()?.prefix_vector(c.row.chunk_id))
+                .collect(),
+            Err(_) => return list,
+        };
+        let order = mmr_order(&scores, &vectors, MMR_LAMBDA);
+        let mut slots: Vec<Option<(Candidate, Vec<String>)>> = list.into_iter().map(Some).collect();
+        order
+            .into_iter()
+            .filter_map(|index| slots[index].take())
+            .collect()
     }
 
     // ------------------------------------------------------------ passages and answers
@@ -1020,6 +1209,17 @@ impl Engine {
     /// Checkpoint the WAL (`truncate` before a backup).
     pub fn checkpoint(&self, truncate: bool) -> Result<(), String> {
         self.store()?.wal_checkpoint(truncate)
+    }
+
+    /// Free space inside `corpus.sqlite` (bytes). After the schema v3 upgrade of an older
+    /// library this is the old vector space; [`Engine::compact`] gives it back to the disk.
+    pub fn free_bytes(&self) -> Result<u64, String> {
+        self.store()?.free_bytes()
+    }
+
+    /// `VACUUM` the corpus (idle time only: it blocks search while it runs).
+    pub fn compact(&self) -> Result<(), String> {
+        self.store()?.compact()
     }
 }
 
@@ -1559,5 +1759,334 @@ mod tests {
             "Which seven founders discussed seed rounds, valuations, dilution, hiring plans?"
         );
         assert_eq!(follow_up_query("pricing", None), "pricing");
+    }
+
+    #[test]
+    fn pause_reasons_resume_only_when_none_is_left() {
+        let engine = Engine::new_with(options_with(None)).unwrap();
+        assert!(!engine.embedding_paused());
+        engine.pause_embedding(PauseReason::SafeMode);
+        engine.pause_embedding(true); // the first API: Answer
+        engine.pause_embedding(PauseReason::Battery);
+        assert_eq!(
+            engine.embedding_pause_reasons(),
+            vec![
+                PauseReason::Answer,
+                PauseReason::SafeMode,
+                PauseReason::Battery
+            ]
+        );
+        engine.pause_embedding(false); // the answer ended
+        assert!(
+            engine.embedding_paused(),
+            "safe mode and battery still hold it"
+        );
+        engine.resume_embedding(PauseReason::Battery);
+        assert!(engine.embedding_paused());
+        assert_eq!(engine.stats().pause_reasons, vec!["safe_mode".to_string()]);
+        engine.resume_embedding(PauseReason::SafeMode);
+        assert!(!engine.embedding_paused());
+        assert!(engine.stats().pause_reasons.is_empty());
+        // Idempotent: twice paused, once resumed.
+        engine.pause_embedding(PauseReason::User);
+        engine.pause_embedding(PauseReason::User);
+        engine.resume_embedding(PauseReason::User);
+        assert!(!engine.embedding_paused());
+        for reason in PauseReason::ALL {
+            assert_eq!(PauseReason::parse(reason.as_str()), Some(reason));
+        }
+        assert_eq!(PauseReason::parse("nope"), None);
+    }
+
+    #[test]
+    fn the_worker_waits_while_any_reason_is_set() {
+        let root = temp_root("pause-worker");
+        let embedder = WordHashEmbedder::new("m-pause");
+        let mut options = options_with(Some(embedder.clone()));
+        options.embed_worker = true;
+        let mut engine = Engine::open_with(&root, options).unwrap();
+        engine.pause_embedding(PauseReason::Battery);
+        engine.import_bytes("interview.txt", INTERVIEW).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        assert_eq!(
+            engine.stats().vectors,
+            0,
+            "nothing embedded while on battery"
+        );
+        assert_eq!(engine.stats().embedding_state, "paused");
+        engine.resume_embedding(PauseReason::Battery);
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while engine.stats().pending_embeddings > 0 && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(engine.stats().pending_embeddings, 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn same_vector_space_ignores_quantization_and_file_hash() {
+        use crate::embed_queue::{base_model, same_vector_space};
+        assert_eq!(
+            base_model("embeddinggemma-2-Q8_0-2188ac1d"),
+            "embeddinggemma-2"
+        );
+        assert!(same_vector_space(
+            "embeddinggemma-2-Q8_0-2188ac1d",
+            "embeddinggemma-2-Q4_K_M-99aa00bb"
+        ));
+        assert!(same_vector_space(
+            "embeddinggemma-2-F16",
+            "embeddinggemma-2-Q8_0"
+        ));
+        assert!(!same_vector_space("embeddinggemma-2-Q8_0", "bge-m3-Q8_0"));
+        assert!(!same_vector_space("m-a", "m-b"));
+        assert!(same_vector_space("m-a", "m-a"));
+    }
+
+    /// Same words, other vector space for one of them: shifts every dimension by 7.
+    struct Shifted(String);
+    impl Embedder for Shifted {
+        fn model_id(&self) -> String {
+            self.0.clone()
+        }
+        fn dim(&self) -> usize {
+            64
+        }
+        fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+            Ok(texts.iter().map(|t| hash_vec(t)).collect())
+        }
+        fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+            Ok(hash_vec(text))
+        }
+    }
+
+    fn engine_with(root: &Path, embedder: Arc<dyn Embedder>) -> Engine {
+        Engine::open_with(
+            root,
+            EngineOptions {
+                embedder: Arc::new(move || Some(embedder.clone())),
+                reranker: Arc::new(|| None),
+                embed_worker: false,
+                floor: FloorParams::default(),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_compatible_model_change_keeps_hybrid_search_until_the_atomic_swap() {
+        let root = temp_root("shadow-compatible");
+        {
+            let mut engine = engine_with(&root, Arc::new(Shifted("gemma-Q8_0-11111111".into())));
+            engine.import_bytes("interview.txt", INTERVIEW).unwrap();
+            engine.embed_pending().unwrap();
+            assert_eq!(engine.search_mode(), "hybrid");
+        }
+        // The same model in another quantization: the old vectors keep serving.
+        let engine = engine_with(&root, Arc::new(Shifted("gemma-Q4_K_M-22222222".into())));
+        // The worker (off in tests) loads the serving vectors at start.
+        engine
+            .shared
+            .ensure_loaded("gemma-Q4_K_M-22222222", 64)
+            .unwrap();
+        let before = engine.stats();
+        assert!(before.reembedding);
+        assert_eq!(before.reembed_done, 0);
+        assert!(before.reembed_total > 0);
+        let response = engine.search("kept the words");
+        assert_eq!(
+            response.search_mode, "hybrid",
+            "old vectors serve during the re-embed"
+        );
+        assert!(response.reembedding);
+        assert!(response.results[0].dense_rank.is_some());
+        // Embed into the shadow, then the swap happens when it is complete.
+        engine.embed_pending().unwrap();
+        let after = engine.stats();
+        assert!(!after.reembedding, "swapped");
+        assert_eq!(after.vectors, after.chunks);
+        let response = engine.search("kept the words");
+        assert_eq!(response.search_mode, "hybrid");
+        assert!(!response.reembedding);
+        let store = engine.store().unwrap();
+        assert_eq!(
+            store.live_model_id().unwrap().as_deref(),
+            Some("gemma-Q4_K_M-22222222")
+        );
+        assert_eq!(store.shadow_progress("gemma-Q4_K_M-22222222").unwrap().0, 0);
+        drop(store);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_incompatible_model_change_builds_a_shadow_and_keeps_the_old_vectors_on_disk() {
+        let root = temp_root("shadow-other");
+        {
+            let mut engine = engine_with(&root, Arc::new(Shifted("model-a".into())));
+            engine.import_bytes("interview.txt", INTERVIEW).unwrap();
+            engine.embed_pending().unwrap();
+        }
+        let engine = engine_with(&root, Arc::new(Shifted("model-b".into())));
+        // Another vector space: queries cannot use model-a's vectors.
+        assert_eq!(engine.search("kept the words").search_mode, "keyword_only");
+        assert!(engine.stats().reembedding);
+        {
+            let store = engine.store().unwrap();
+            assert_eq!(store.live_model_id().unwrap().as_deref(), Some("model-a"));
+        }
+        engine.embed_pending().unwrap();
+        assert_eq!(engine.search("kept the words").search_mode, "hybrid");
+        assert!(!engine.stats().reembedding);
+        let store = engine.store().unwrap();
+        assert!(
+            store.load_vectors("model-a").unwrap().is_empty(),
+            "old vectors gone after the swap"
+        );
+        drop(store);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn query_vectors_are_cached_on_disk_and_dropped_on_import_and_delete() {
+        let root = temp_root("query-cache");
+        let embedder = WordHashEmbedder::new("m-cache");
+        {
+            let mut engine =
+                Engine::open_with(&root, options_with(Some(embedder.clone()))).unwrap();
+            engine.import_bytes("interview.txt", INTERVIEW).unwrap();
+            engine.embed_pending().unwrap();
+            engine.search("kept the words");
+            engine.search("weather");
+            assert_eq!(engine.query_cache_len(), (2, 2));
+        }
+        // The persisted keys are keyed with this install's secret (R1-W3-10): an unkeyed hash
+        // of a guessed search finds nothing in corpus.sqlite.
+        let secret_file = root.join("state").join(QUERY_SECRET_FILE);
+        let secret = std::fs::read_to_string(&secret_file).unwrap();
+        assert_eq!(secret.trim().len(), 64);
+        let guess = msd_index::query_cache_key(
+            "m-cache",
+            msd_index::vectors::EMBED_PROMPT_V,
+            &V1Normalizer.normalize("kept the words"),
+        );
+        {
+            let store = SqliteStore::open(msd_types::paths::corpus_db(&root)).unwrap();
+            assert_eq!(store.query_cache_get(&guess).unwrap(), None);
+        }
+        // A new start reads the persisted vectors (same secret).
+        let mut engine = Engine::open_with(&root, options_with(Some(embedder.clone()))).unwrap();
+        assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), secret);
+        engine.shared.ensure_loaded("m-cache", 64).unwrap();
+        assert_eq!(engine.query_cache_len(), (0, 2));
+        engine.search("kept the words");
+        assert_eq!(engine.query_cache_len(), (1, 2));
+        // An import clears it.
+        engine
+            .import_bytes("two.txt", b"Other talk\n[00:05] The harbour opened.\n")
+            .unwrap();
+        assert_eq!(engine.query_cache_len(), (0, 0));
+        engine.search("harbour");
+        assert_eq!(engine.query_cache_len().1, 1);
+        // A delete too.
+        let id = engine.list_transcripts()[0].0.clone();
+        engine.delete_transcript(&id).unwrap();
+        assert_eq!(engine.query_cache_len(), (0, 0));
+        drop(engine);
+        // A lost secret: rows keyed with the old one are dropped at the next start.
+        {
+            let store = SqliteStore::open(msd_types::paths::corpus_db(&root)).unwrap();
+            store
+                .query_cache_put("old-key", "m-cache", &[1.0], 8)
+                .unwrap();
+        }
+        std::fs::remove_file(&secret_file).unwrap();
+        let engine = Engine::open_with(&root, options_with(Some(embedder.clone()))).unwrap();
+        assert_eq!(engine.query_cache_len(), (0, 0));
+        assert_ne!(std::fs::read_to_string(&secret_file).unwrap(), secret);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mmr_and_the_near_duplicate_prompt_work_through_the_engine() {
+        let engine = Engine::new_with(options_with(Some(WordHashEmbedder::new("m-mmr")))).unwrap();
+        let mut long = String::from("Harbour history\n");
+        for i in 0..200 {
+            long.push_str(&format!(
+                "[{:02}:{:02}] Line {i} tells how the harbour grew with ships and nets number {i}.\n",
+                (i * 5) / 60,
+                (i * 5) % 60
+            ));
+        }
+        let first = engine.import_file_bytes("harbour.txt", long.as_bytes(), None);
+        assert_eq!(first.verdict, "imported");
+        assert!(first.near_duplicate.is_none());
+        // About 10% of the lines differ: imported, with the "same transcript?" verdict.
+        let edited: String = long
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                if i % 20 == 0 && i > 0 {
+                    format!(
+                        "[{:02}:{:02}] A different line {i}.",
+                        (i * 5) / 60,
+                        (i * 5) % 60
+                    )
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let second = engine.import_file_bytes("harbour copy.txt", edited.as_bytes(), None);
+        assert_eq!(second.verdict, "imported");
+        let near = second.near_duplicate.clone().expect("asks");
+        assert_eq!(near.transcript_id, first.transcript.as_ref().unwrap().id);
+        assert_eq!(near.title, "Harbour history");
+        let second_id = second.transcript.as_ref().unwrap().id.clone();
+        let first_id = near.transcript_id.clone();
+        assert!(engine.keep_both(&first_id, &second_id).unwrap());
+        assert!(engine.keep_both(&first_id, &first_id).is_err());
+        // Merge folds the copy into the first.
+        let kept = engine.merge_duplicate(&first_id, &second_id).unwrap();
+        assert_eq!(kept.id, first_id);
+        assert!(engine.transcript(&second_id).unwrap().is_none());
+        // Rejections carry a stable kind.
+        let rejected = engine.import_file_bytes("empty.txt", b"   ", None);
+        assert_eq!(rejected.verdict, "rejected");
+        assert_eq!(rejected.reason_kind.as_deref(), Some("empty"));
+        // MMR keeps the best hit first.
+        engine.embed_pending().unwrap();
+        let plain = engine.search("harbour ships nets");
+        assert!(!plain.results.is_empty());
+        assert_eq!(plain.search_mode, "hybrid");
+    }
+
+    static INIT_RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn count_init() {
+        INIT_RAN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn the_background_embed_thread_runs_the_app_init_first() {
+        crate::set_background_thread_init(Some(count_init));
+        let root = temp_root("thread-init");
+        let mut options = options_with(None);
+        options.embed_worker = true;
+        let engine = Engine::open_with(&root, options).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while INIT_RAN.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        crate::set_background_thread_init(None);
+        assert!(INIT_RAN.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

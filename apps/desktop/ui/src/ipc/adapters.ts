@@ -20,6 +20,7 @@ import type {
   ImportOutcome,
   ImportReport,
   Library,
+  NearDuplicate,
   RestoreOutcome,
   SearchHit,
   SearchResponse,
@@ -262,9 +263,25 @@ export function toImportReport(raw: unknown, files: string[], knownIds: Set<stri
       transcript,
       reason: str(pick(row, "reason", "rejected", "error", "message")),
       passages: num(pick(row, "passages", "chunk_count", "chunks")) ?? transcript?.passages ?? null,
+      reason_kind: str(row.reason_kind) || null,
+      near_duplicate: toNearDuplicate(row.near_duplicate),
+      upgraded: (str(pick(row, "verdict", "outcome")) ?? "").toLowerCase().startsWith("upgrad"),
     };
   });
   return { items };
+}
+
+/** Group EN's `NearDuplicate`: an existing transcript the import looks like. */
+export function toNearDuplicate(raw: unknown): NearDuplicate | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const id = str(raw.transcript_id);
+  if (!id) {
+    return null;
+  }
+  const similarity = num(raw.similarity);
+  return { transcript_id: id, title: str(raw.title) || id, similarity: similarity ?? 0 };
 }
 
 export function importedTranscripts(report: ImportReport): Transcript[] {
@@ -667,6 +684,8 @@ export function toConnectResult(raw: unknown): ConnectResult {
   return {
     ok: bool(pick(record, "ok", "applied", "success")) ?? Array.isArray(raw),
     message: str(pick(record, "message", "error")),
+    message_kind: str(record.message_kind),
+    message_path: str(record.message_path),
     snippet: str(pick(record, "snippet", "manual")),
     needs_restart: bool(pick(record, "needs_restart", "restart")) ?? true,
     needs_confirm: bool(record.needs_confirm) ?? false,
@@ -785,6 +804,12 @@ export type SettingsView = {
   offline: boolean | undefined;
   onboarded: boolean | undefined;
   onboardingStep: number | undefined;
+  /** Group SH: the update-check switch (undefined until the core sends it). */
+  updateChecks?: boolean | undefined;
+  /** Group RT: ask before downloading on a metered connection. */
+  askOnMetered?: boolean | undefined;
+  /** Group RT: keep background embedding on battery. */
+  embedOnBattery?: boolean | undefined;
 };
 
 export function toSettingsView(raw: unknown): SettingsView {
@@ -801,6 +826,9 @@ export function toSettingsView(raw: unknown): SettingsView {
     offline: bool(record.offline) ?? undefined,
     onboarded: bool(record.onboarded) ?? undefined,
     onboardingStep: step != null && Number.isInteger(step) && step >= 0 ? step : undefined,
+    updateChecks: bool(record.update_checks) ?? undefined,
+    askOnMetered: bool(record.ask_on_metered) ?? undefined,
+    embedOnBattery: bool(record.embed_on_battery) ?? undefined,
   };
 }
 

@@ -175,7 +175,9 @@ describe("runtime problems in the UI language (R3-M3)", () => {
     });
     expect(health.healthy).toBe(false);
     expect(health.kind).toBe("low_memory");
-    expect(runtimeProblemText(health.message, health.kind ?? null, sEl, "el")).toBe(sEl.rtLowMemory);
+    // The copy catalog's sentence for the kind, with its next step (group SH, wave 3).
+    expect(runtimeProblemText(health.message, health.kind ?? null, sEl, "el")).toBe(el.k_runtime_low_memory);
+    expect(runtimeProblemText(null, "missing_vc_runtime", s, "en")).toBe(en.k_runtime_missing_vc_runtime);
     expect(runtimeProblemText("Something new", "other", sEl, "el")).toBeNull();
     expect(runtimeProblemText("Something new", "other", s, "en")).toBe("Something new");
   });

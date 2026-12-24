@@ -15,7 +15,8 @@ import { List, ListItem } from "@astryxdesign/core/List";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
-import { useCopy, type Copy } from "../copy";
+import { catalogs, useCopy, type Copy } from "../copy";
+import { kindText } from "../copy/kinds";
 import type { ImportItem, ImportReport, Library, Transcript } from "../ipc/bindings";
 import {
   importedTranscripts,
@@ -36,6 +37,7 @@ import {
   onFileDrop,
   pickTranscriptFiles,
 } from "../ipc/client";
+import { answeredCounts, importRow, NearDuplicates, type DuplicateAnswer } from "./NearDuplicates";
 import sampleEn from "../../../resources/samples/en/sample-interview.txt?raw";
 import sampleEl from "../../../resources/samples/el/sample-talk.txt?raw";
 
@@ -59,6 +61,9 @@ type LibraryState = {
   dragging: boolean;
   lastReport: ImportReport | null;
   lastSource: ImportSource | null;
+  /** Answers to "Looks like the same transcript", by the new transcript's id (both screens). */
+  duplicateAnswers: Readonly<Record<string, DuplicateAnswer>>;
+  answerDuplicate: (id: string, answer: DuplicateAnswer) => void;
   refresh: () => Promise<void>;
   /** Browser preview: file names. Tauri: file paths. Kept for older callers. */
   addFromNames: (names: string[]) => Promise<Transcript[]>;
@@ -104,11 +109,16 @@ export function outcomeLabel(item: ImportItem, copy: Copy): string {
         ? `${item.passages} ${item.passages === 1 ? copy.importPassageReadyOne : copy.importPassagesReady}`
         : copy.addReady;
     case "updated":
-      return copy.importUpdated;
+      return item.upgraded ? copy.qaUpgraded : copy.importUpdated;
     case "duplicate":
       return copy.importDuplicate;
     default:
-      return item.reason ?? copy.importRejected;
+      // The UI's own sentence for the core's kind; the core's English only in the English UI.
+      return (
+        kindText(copy, "importReason", item.reason_kind) ??
+        (copy === catalogs.el ? null : item.reason) ??
+        copy.importRejected
+      );
   }
 }
 
@@ -217,6 +227,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const [dragging, setDragging] = useState(false);
   const [lastReport, setLastReport] = useState<ImportReport | null>(null);
   const [lastSource, setLastSource] = useState<ImportSource | null>(null);
+  const [duplicateAnswers, setDuplicateAnswers] = useState<Record<string, DuplicateAnswer>>({});
+  const answerDuplicate = useCallback((id: string, answer: DuplicateAnswer) => {
+    setDuplicateAnswers((current) => ({ ...current, [id]: answer }));
+  }, []);
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [pasteDraft, setPasteDraft] = useState<string | null>(null);
   const [askScope, setAskScope] = useState<AskScope | null>(null);
@@ -546,6 +560,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       dragging,
       lastReport,
       lastSource,
+      duplicateAnswers,
+      answerDuplicate,
       refresh,
       addFromNames,
       addPaths,
@@ -581,6 +597,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     dragging,
     lastReport,
     lastSource,
+    duplicateAnswers,
+    answerDuplicate,
     refresh,
     addFromNames,
     addPaths,
@@ -594,7 +612,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     openRequest,
   ]);
 
-  const counts = lastReport ? reportCounts(lastReport) : null;
+  const counts = lastReport ? answeredCounts(lastReport, duplicateAnswers) : null;
   const preview = pasteDraft
     ? pasteDraft
         .split(/\r?\n/)
@@ -618,20 +636,20 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
                     {copy.importDuplicate} {counts.duplicate} · {copy.importRejected} {counts.rejected}
                   </Text>
                 ) : null}
+                {/* Drops and Ctrl+V get the near-duplicate question here too (UX3-01). */}
+                {lastReport ? <NearDuplicates items={lastReport.items} /> : null}
                 <List hasDividers>
-                  {(lastReport?.items ?? []).map((item, index) => (
-                    <ListItem
-                      key={`${item.file}-${index}`}
-                      label={item.transcript?.title ?? item.file}
-                      description={outcomeLabel(item, copy)}
-                      startContent={
-                        <StatusDot
-                          variant={item.outcome === "rejected" ? "error" : "success"}
-                          label={item.outcome === "rejected" ? copy.importRejected : copy.addReady}
-                        />
-                      }
-                    />
-                  ))}
+                  {(lastReport?.items ?? []).map((item, index) => {
+                    const row = importRow(item, copy, duplicateAnswers);
+                    return (
+                      <ListItem
+                        key={`${item.file}-${index}`}
+                        label={item.transcript?.title ?? item.file}
+                        description={row.description}
+                        startContent={<StatusDot variant={row.variant} label={row.label} />}
+                      />
+                    );
+                  })}
                 </List>
               </VStack>
             </LayoutContent>

@@ -239,7 +239,14 @@ function QuotedLines({ text, context, copy }: { text: string; context?: string; 
         </Text>
       ))}
       {whole.length > 0 ? (
-        <Collapsible trigger={copy.askShowMore} defaultIsOpen={false}>
+        <Collapsible
+          trigger={
+            <Text type="supporting" color="secondary">
+              {copy.askShowMore}
+            </Text>
+          }
+          defaultIsOpen={false}
+        >
           <VStack gap={1}>
             {whole.map((line, index) => (
               <Text key={index} as="p" color="secondary">

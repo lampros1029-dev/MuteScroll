@@ -153,6 +153,16 @@ describe("components model", () => {
     expect(applyProgress(rows, { ...event!, id: "unknown" })).toEqual(rows);
   });
 
+  it("a component the signed manifest blocks has no retry and says why in both languages", () => {
+    const [blocked] = toComponentRows([
+      { ...L2_ROWS[2], status: "failed", error: "This version has a known problem.", error_kind: "blocked" },
+    ]);
+    expect(blocked.errorKind).toBe("blocked");
+    expect(rowActions(blocked)).toEqual([]);
+    expect(statusText(blocked, shellCatalogs.en, "en")).toContain("known problem");
+    expect(statusText(blocked, shellCatalogs.el, "el")).toContain("γνωστό πρόβλημα");
+  });
+
   it("shows a time left only after 5 s of measured throughput", () => {
     const meter = new ThroughputMeter();
     const row: ComponentRow = { ...toComponentRows(L2_ROWS)[1], status: "downloading" };

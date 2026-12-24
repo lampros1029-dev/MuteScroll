@@ -90,8 +90,12 @@ pub fn job_id_from_name(file_name: &str) -> Option<String> {
     None
 }
 
-/// Title from a file name. Export names (`transcript-job_…`) carry no title, so those get
-/// "Transcript from <date>" (editable); other names keep their stem.
+/// Title from a file name (ULTRAPLAN 1.7 and 3.2: "Transcript from <date>", editable). A
+/// meaningful stem ("Interview with Ada.srt") is the title. Export names
+/// (`transcript-job_….srt`), pastes and generic names ("captions (1).vtt", "2026-12-24.txt")
+/// carry none, so they get "Transcript from 24 Dec 2026, 14:05" in local time, plus the first
+/// 8 characters of the job id when the name has one, so a batch of exports does not end up
+/// with one title.
 pub fn title_from_name(file_name: &str) -> String {
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let stem = base
@@ -99,14 +103,130 @@ pub fn title_from_name(file_name: &str) -> String {
         .map(|(name, _)| name)
         .unwrap_or(base)
         .trim();
-    if stem.is_empty() || stem.eq_ignore_ascii_case("paste") {
-        return format!("Transcript from {}", today_label());
-    }
-    if job_id_from_name(base).is_some() || stem.to_ascii_lowercase().starts_with("transcript-job_")
+    let job = job_id_from_name(base);
+    if job.is_some()
+        || stem.to_ascii_lowercase().starts_with("transcript-job_")
+        || !meaningful_stem(stem)
     {
-        return format!("Transcript from {}", today_label());
+        return untitled_title(job.as_deref(), local_now());
     }
     stem.to_string()
+}
+
+/// Local date and time: (year, month 1-12, day, hour, minute).
+pub type LocalStamp = (i64, u32, u32, u32, u32);
+
+static GREEK_TITLES: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// The app tells the importer whether its UI is Greek, read at each import, so an untitled
+/// import gets its title in the language the person uses (UX3-17). Unset: English.
+pub fn set_greek_titles(is_greek: fn() -> bool) {
+    let _ = GREEK_TITLES.set(is_greek);
+}
+
+fn greek_titles() -> bool {
+    GREEK_TITLES.get().is_some_and(|is_greek| is_greek())
+}
+
+/// "Transcript from 24 Dec 2026, 14:05" (+ " (0f1e2d3c)" with a job id), or the Greek
+/// "Απομαγνητοφώνηση από 24 Δεκ 2026, 14:05" when the app's UI is Greek.
+pub fn untitled_title(job_id: Option<&str>, at: LocalStamp) -> String {
+    untitled_title_in(greek_titles(), job_id, at)
+}
+
+/// [`untitled_title`] in a given language.
+pub fn untitled_title_in(greek: bool, job_id: Option<&str>, at: LocalStamp) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // The short months Intl gives for el-GR.
+    const MONTHS_EL: [&str; 12] = [
+        "Ιαν", "Φεβ", "Μαρ", "Απρ", "Μαΐ", "Ιουν", "Ιουλ", "Αυγ", "Σεπ", "Οκτ", "Νοε", "Δεκ",
+    ];
+    let (y, m, d, hh, mm) = at;
+    let index = (m.clamp(1, 12) - 1) as usize;
+    let mut title = if greek {
+        format!(
+            "Απομαγνητοφώνηση από {d} {} {y}, {hh:02}:{mm:02}",
+            MONTHS_EL[index]
+        )
+    } else {
+        format!("Transcript from {d} {} {y}, {hh:02}:{mm:02}", MONTHS[index])
+    };
+    if let Some(job) = job_id {
+        let short: String = job
+            .trim_start_matches("job_")
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .take(8)
+            .collect();
+        if !short.is_empty() {
+            title.push_str(&format!(" ({short})"));
+        }
+    }
+    title
+}
+
+/// A stem says something about the content: it has letters and is not only a generic word
+/// ("transcript", "captions", "untitled", "New Text Document") with copy numbers.
+fn meaningful_stem(stem: &str) -> bool {
+    const GENERIC: &[&str] = &[
+        "transcript",
+        "transcription",
+        "transcripts",
+        "subtitles",
+        "subtitle",
+        "subs",
+        "captions",
+        "caption",
+        "untitled",
+        "new text document",
+        "document",
+        "text",
+        "export",
+        "file",
+        "paste",
+        "audio",
+        "video",
+        "output",
+    ];
+    let lower = stem.to_lowercase();
+    let words: String = lower
+        .chars()
+        .map(|c| if c.is_alphabetic() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    !words.is_empty() && !GENERIC.contains(&words.as_str())
+}
+
+/// Local time now. Windows: `GetLocalTime`; elsewhere UTC.
+pub fn local_now() -> LocalStamp {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        // SAFETY: GetLocalTime only writes the SYSTEMTIME it is given.
+        let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        unsafe { GetLocalTime(&mut st) };
+        if st.wYear > 0 {
+            return (
+                i64::from(st.wYear),
+                u32::from(st.wMonth),
+                u32::from(st.wDay),
+                u32::from(st.wHour),
+                u32::from(st.wMinute),
+            );
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    let rest = secs % 86_400;
+    (y, m, d, (rest / 3_600) as u32, ((rest % 3_600) / 60) as u32)
 }
 
 /// Today's date as `YYYY-MM-DD` (UTC), without a date library.
@@ -185,9 +305,14 @@ pub fn fill_end_times(segments: &mut [CanonicalSegment], duration_s: Option<f64>
             segments[i].end_ms = Some(next);
             continue;
         }
+        // A declared duration ends the last segment only when it is not before that segment's
+        // start (a wrong `duration` line must not make a segment end before it starts).
         if let Some(duration) = duration_s {
-            segments[i].end_ms = Some((duration * 1000.0).round() as u64);
-            continue;
+            let end = (duration * 1000.0).round() as u64;
+            if segments[i].start_ms.is_none_or(|start| end >= start) {
+                segments[i].end_ms = Some(end);
+                continue;
+            }
         }
         if let Some(start) = segments[i].start_ms {
             let extra = ((segments[i].text.chars().count() as f64) / 15.0 * 1000.0).round() as u64;
@@ -290,6 +415,91 @@ pub fn split_speaker_prefix(text: &str) -> (Option<String>, String) {
 mod tests {
     use super::*;
 
+    fn untimed_end(start_ms: u64, text: &str) -> CanonicalSegment {
+        CanonicalSegment {
+            idx: 0,
+            start_ms: Some(start_ms),
+            end_ms: None,
+            speaker: None,
+            text: text.to_string(),
+            time_quality: TimeQuality::Exact,
+            uncertain: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_declared_duration_ends_the_last_segment_only_when_it_is_after_its_start() {
+        // Declared 5 s, last line at 1:00: the text-length estimate ends it instead.
+        let mut short = vec![untimed_end(1_000, "first"), untimed_end(60_000, "last")];
+        fill_end_times(&mut short, Some(5.0));
+        assert_eq!(short[0].end_ms, Some(60_000));
+        let end = short[1].end_ms.unwrap();
+        assert!(end > 60_000, "{end}");
+        // A duration after the last start is used as is.
+        let mut long = vec![untimed_end(60_000, "last")];
+        fill_end_times(&mut long, Some(90.0));
+        assert_eq!(long[0].end_ms, Some(90_000));
+    }
+
+    #[test]
+    fn untitled_imports_are_titled_in_greek_for_the_greek_ui() {
+        let at = (2026, 12, 24, 9, 5);
+        assert_eq!(
+            untitled_title_in(true, None, at),
+            "Απομαγνητοφώνηση από 24 Δεκ 2026, 09:05"
+        );
+        assert_eq!(
+            untitled_title_in(true, Some("job_0f1e2d3c-4b5a"), at),
+            "Απομαγνητοφώνηση από 24 Δεκ 2026, 09:05 (0f1e2d3c)"
+        );
+        assert_eq!(
+            untitled_title_in(false, None, at),
+            "Transcript from 24 Dec 2026, 09:05"
+        );
+    }
+
+    #[test]
+    fn untitled_imports_get_a_date_time_and_job_title() {
+        let at = (2026, 12, 24, 9, 5);
+        assert_eq!(
+            untitled_title(None, at),
+            "Transcript from 24 Dec 2026, 09:05"
+        );
+        assert_eq!(
+            untitled_title(Some("job_0f1e2d3c-4b5a-4968-8776-655443322110"), at),
+            "Transcript from 24 Dec 2026, 09:05 (0f1e2d3c)"
+        );
+        // Two exports of different jobs never share a title.
+        let a = title_from_name("transcript-job_0f1e2d3c-4b5a-4968-8776-655443322110.srt");
+        let b = title_from_name("transcript-job_11111111-2222-4333-8444-555555555555.vtt");
+        assert_ne!(a, b);
+        assert!(a.ends_with("(0f1e2d3c)") && b.ends_with("(11111111)"));
+        // Meaningful stems stay; generic ones get the date title.
+        assert_eq!(
+            title_from_name("C:\\Talks\\Interview with Ada.srt"),
+            "Interview with Ada"
+        );
+        assert_eq!(
+            title_from_name("Συνέντευξη Μαρίας.txt"),
+            "Συνέντευξη Μαρίας"
+        );
+        for generic in [
+            "captions (1).vtt",
+            "2026-12-24.txt",
+            "New Text Document.txt",
+            "paste",
+            "transcript.srt",
+            "subtitles_02.srt",
+        ] {
+            assert!(
+                title_from_name(generic).starts_with("Transcript from "),
+                "{generic}"
+            );
+        }
+        let now = local_now();
+        assert!(now.0 >= 2026 && (1..=12).contains(&now.1) && now.3 < 24 && now.4 < 60);
+    }
+
     #[test]
     fn parses_mm_ss_and_srt() {
         assert_eq!(parse_timestamp_ms("12:34"), Some(754_000));
@@ -318,7 +528,9 @@ mod tests {
             Some(id)
         );
         assert_eq!(job_id_from_name("transcript-job_short.txt"), None);
-        assert!(title_from_name(&format!("transcript-{id}.txt")).starts_with("Transcript from 20"));
+        let untitled = title_from_name(&format!("transcript-{id}.txt"));
+        assert!(untitled.starts_with("Transcript from "), "{untitled}");
+        assert!(untitled.contains(", "), "the time is added: {untitled}");
         assert_eq!(
             title_from_name("Interview with Ada.txt"),
             "Interview with Ada"

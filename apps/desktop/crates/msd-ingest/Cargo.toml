@@ -12,6 +12,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 
+# Local time for "Transcript from <date>, <time>" titles (GetLocalTime); already in Cargo.lock.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
+
 [dev-dependencies]
 # Builds real deflate zips for the zip-bomb tests (already pinned for msd-engine's backup).
 zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

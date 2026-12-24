@@ -33,6 +33,7 @@ import {
   useUiLanguage,
   type ThemeMode,
 } from "../theme";
+import { UpdateSection } from "../Updates";
 import { Advanced } from "./Advanced";
 
 const ADVANCED_KEY = "ms_desktop_advanced";
@@ -139,6 +140,7 @@ type SettingsProps = {
 
 export type SettingsSection =
   | "general"
+  | "updates"
   | "answers"
   | "storage"
   | "network"
@@ -150,6 +152,7 @@ export type SettingsSection =
 /** The settings-sidebar sections (ULTRAPLAN 6.8), in order. */
 export const SECTIONS: readonly SettingsSection[] = [
   "general",
+  "updates",
   "answers",
   "storage",
   "network",
@@ -159,7 +162,7 @@ export const SECTIONS: readonly SettingsSection[] = [
   "about",
 ];
 
-const SECTION_LABEL: Record<SettingsSection, ShellKey> = {
+const SECTION_LABEL: Record<Exclude<SettingsSection, "updates">, ShellKey> = {
   general: "setGeneral",
   answers: "setAnswers",
   storage: "setStorage",
@@ -288,6 +291,8 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
           ...(current ?? next),
           downloadLimitBps: next.downloadLimitBps !== undefined ? next.downloadLimitBps : current?.downloadLimitBps,
           offline: next.offline !== undefined ? next.offline : current?.offline,
+          askOnMetered: next.askOnMetered !== undefined ? next.askOnMetered : current?.askOnMetered,
+          embedOnBattery: next.embedOnBattery !== undefined ? next.embedOnBattery : current?.embedOnBattery,
         }));
         setNetworkNote(copy.setSavedHere);
         notifySettingsChanged();
@@ -368,6 +373,17 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
       <Text as="p" color="secondary">
         {s.setAnswersAdvancedHint}
       </Text>
+      {view && view.embedOnBattery !== undefined ? (
+        <Switch
+          label={copy.setEmbedOnBattery}
+          description={copy.setEmbedOnBatteryBody}
+          value={view.embedOnBattery}
+          onChange={(checked) => {
+            setView((current) => (current ? { ...current, embedOnBattery: checked } : current));
+            saveNetwork({ embed_on_battery: checked });
+          }}
+        />
+      ) : null}
     </VStack>
   );
 
@@ -429,6 +445,17 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
               setView((current) => (current ? { ...current, downloadLimitBps: patch.download_limit_bps || null } : current));
               saveNetwork(patch);
             }
+          }}
+        />
+      ) : null}
+      {view && view.askOnMetered !== undefined ? (
+        <Switch
+          label={copy.setAskOnMetered}
+          description={copy.setAskOnMeteredBody}
+          value={view.askOnMetered}
+          onChange={(checked) => {
+            setView((current) => (current ? { ...current, askOnMetered: checked } : current));
+            saveNetwork({ ask_on_metered: checked });
           }}
         />
       ) : null}
@@ -505,6 +532,7 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
 
   const panels: Record<SettingsSection, ReactNode> = {
     general,
+    updates: <UpdateSection />,
     answers,
     storage,
     network,
@@ -529,7 +557,7 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
             {SECTIONS.map((id) => (
               <ListItem
                 key={id}
-                label={s[SECTION_LABEL[id]]}
+                label={id === "updates" ? copy.updTitle : s[SECTION_LABEL[id]]}
                 isSelected={section === id}
                 aria-current={section === id ? "page" : undefined}
                 onClick={() => chooseSection(id)}

@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use msd_types::api::{DownloadsScan, ImportItem, ImportProgress};
+use msd_types::api::{DownloadsScan, ImportItem, ImportProgress, Transcript};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_dialog::DialogExt;
 
@@ -23,6 +23,66 @@ const SAMPLE_EL: &str = include_str!("../../../resources/samples/el/sample-talk.
 
 fn busy() -> String {
     "Import is busy. Try again.".to_string()
+}
+
+fn language() -> String {
+    crate::setup::current_settings().language
+}
+
+/// Rejected items carry `reason_kind`; in the Greek UI the reason itself is Greek too.
+fn localized(mut items: Vec<ImportItem>) -> Vec<ImportItem> {
+    let lang = language();
+    for item in &mut items {
+        if let Some(reason) = item.reason.as_deref() {
+            if item.reason_kind.is_none() {
+                item.reason_kind = Some(msd_engine::kinds::import_reason_kind(reason).to_string());
+            }
+            item.reason = Some(msd_engine::kinds::localize_import_reason(reason, &lang));
+        }
+    }
+    items
+}
+
+fn localized_error(message: String) -> String {
+    msd_engine::kinds::localize_library_error(&message, &language())
+}
+
+fn required_id(value: Option<String>) -> Result<String, String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "Choose a transcript first.".to_string())
+}
+
+/// "Looks like the same transcript as «X». Merge them?" → Merge: `drop` is folded into `keep`
+/// (libraries, missing job id, link and creator) and deleted. Returns `keep` as it is now.
+#[tauri::command(async)]
+pub fn import_merge_duplicate(
+    keep: Option<String>,
+    drop: Option<String>,
+) -> Result<Transcript, String> {
+    let run = || {
+        let keep = required_id(keep)?;
+        let drop = required_id(drop)?;
+        let guard = engine().lock().map_err(|_| busy())?;
+        guard.merge_duplicate(&keep, &drop)
+    };
+    run().map_err(localized_error)
+}
+
+/// "Keep both": remember the answer; both transcripts stay as they are.
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn import_keep_both(
+    transcript_id: Option<String>,
+    other_id: Option<String>,
+) -> Result<bool, String> {
+    let run = || {
+        let a = required_id(transcript_id)?;
+        let b = required_id(other_id)?;
+        let guard = engine().lock().map_err(|_| busy())?;
+        guard.keep_both(&a, &b)
+    };
+    run().map_err(localized_error)
 }
 
 /// Import each path (file, folder or zip), locking the library per path so search keeps working.
@@ -54,7 +114,7 @@ fn import_each(
         }
         items.extend(found);
     }
-    Ok(items)
+    Ok(localized(items))
 }
 
 /// `paths` are absolute file, folder or `.zip` paths. `names` is accepted for older callers and
@@ -91,11 +151,11 @@ pub fn import_paste(
     let _busy = crate::headless::begin("import");
     let text = text.unwrap_or_default();
     let guard = engine().lock().map_err(|_| busy())?;
-    Ok(vec![guard.import_paste(
+    Ok(localized(vec![guard.import_paste(
         &text,
         title.as_deref(),
         library.as_deref(),
-    )])
+    )]))
 }
 
 /// The two bundled sample transcripts (English and Greek).
@@ -103,10 +163,10 @@ pub fn import_paste(
 pub fn import_sample() -> Result<Vec<ImportItem>, String> {
     let _busy = crate::headless::begin("import");
     let guard = engine().lock().map_err(|_| busy())?;
-    Ok(vec![
+    Ok(localized(vec![
         guard.import_file_bytes("sample-interview.txt", SAMPLE_EN.as_bytes(), None),
         guard.import_file_bytes("sample-talk.txt", SAMPLE_EL.as_bytes(), None),
-    ])
+    ]))
 }
 
 /// Open the system file dialog, then import what the user picked.
@@ -250,6 +310,58 @@ mod tests {
         let items = worker.join().unwrap().unwrap();
         assert!(busy, "the import counts as running work");
         assert_eq!(items.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn near_duplicate_commands_merge_or_keep_both() {
+        let dir = std::env::temp_dir().join(format!("msd-import-near-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut talk = String::from("Lighthouse keepers\n");
+        for i in 0..150 {
+            talk.push_str(&format!(
+                "[{:02}:{:02}] Keeper note {i}: the lamp burned oil and the keeper wrote line {i}.\n",
+                (i * 4) / 60,
+                (i * 4) % 60
+            ));
+        }
+        let edited: String = talk
+            .lines()
+            .enumerate()
+            .map(|(i, l)| {
+                if i > 0 && i % 20 == 0 {
+                    format!(
+                        "[{:02}:{:02}] Another note {i}.",
+                        (i * 4) / 60,
+                        (i * 4) % 60
+                    )
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join("lighthouse.txt"), &talk).unwrap();
+        std::fs::write(dir.join("lighthouse copy.txt"), &edited).unwrap();
+        let first = import_each(None, &[dir.join("lighthouse.txt")], None).unwrap();
+        let second = import_each(None, &[dir.join("lighthouse copy.txt")], None).unwrap();
+        let near = second[0].near_duplicate.clone().expect("asks");
+        let first_id = first[0].transcript.as_ref().unwrap().id.clone();
+        let second_id = second[0].transcript.as_ref().unwrap().id.clone();
+        assert_eq!(near.transcript_id, first_id);
+        assert!(import_keep_both(Some(first_id.clone()), Some(second_id.clone())).unwrap());
+        assert!(import_keep_both(Some(first_id.clone()), None).is_err());
+        let kept = import_merge_duplicate(Some(first_id.clone()), Some(second_id.clone())).unwrap();
+        assert_eq!(kept.id, first_id);
+        // The dropped one is gone; merging it again names the reason.
+        let err = import_merge_duplicate(Some(first_id.clone()), Some(second_id)).unwrap_err();
+        assert!(!err.is_empty());
+        // Rejected items carry a kind.
+        std::fs::write(dir.join("empty.txt"), "   ").unwrap();
+        let rejected = import_each(None, &[dir.join("empty.txt")], None).unwrap();
+        assert_eq!(rejected[0].reason_kind.as_deref(), Some("empty"));
+        let _ = crate::commands::transcript::transcript_delete(Some(first_id));
         let _ = std::fs::remove_dir_all(dir);
     }
 

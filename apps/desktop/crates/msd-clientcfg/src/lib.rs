@@ -22,12 +22,12 @@ pub mod testutil;
 
 use std::path::PathBuf;
 
-pub use cli::{find_claude, CommandRunner, RunOutput, SystemRunner};
-pub use detect::{detect_all, Detected};
+pub use cli::{find_claude, find_codex, CommandRunner, RunOutput, SystemRunner};
+pub use detect::{detect_all, Detected, Packages};
 pub use journal::{Journal, JournalEntry};
 pub use writer::{
-    apply_claude_code, apply_merge, plan, undo, unregister_all, Applied, ApplyOptions, ClientId,
-    Method, Plan, UndoOutcome, UnregisterReport,
+    apply_claude_code, apply_codex, apply_merge, plan, undo, unregister_all, Applied, ApplyOptions,
+    ClientId, Method, Plan, UndoOutcome, UnregisterReport,
 };
 
 pub const SERVER_KEY: &str = "mutescroll-library";
@@ -55,7 +55,44 @@ pub enum CfgError {
     Cli(String),
 }
 
+/// Every [`CfgError::kind`], for the UI's English and Greek text (R3-M3).
+pub const CFG_ERROR_KINDS: &[&str] = &[
+    "io",
+    "unsupported",
+    "parse",
+    "read_only",
+    "changed",
+    "foreign_entry",
+    "client_running",
+    "not_found",
+    "cli",
+];
+
 impl CfgError {
+    /// A stable id the UI turns into English or Greek (`k_connect_<kind>`); kinds, not English,
+    /// cross the IPC.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "io",
+            Self::Unsupported(_) => "unsupported",
+            Self::Parse(_) => "parse",
+            Self::ReadOnly(_) => "read_only",
+            Self::Changed => "changed",
+            Self::ForeignEntry(_) => "foreign_entry",
+            Self::ClientRunning(_) => "client_running",
+            Self::NotFound(_) => "not_found",
+            Self::Cli(_) => "cli",
+        }
+    }
+
+    /// The file the error is about, when the UI sentence names it (`{path}`).
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::ReadOnly(path) | Self::ForeignEntry(path) => Some(path),
+            _ => None,
+        }
+    }
+
     /// Text the app shows. Every message says what to do next.
     pub fn message(&self) -> String {
         match self {
@@ -92,6 +129,8 @@ pub struct UserDirs {
     pub codex_home: Option<PathBuf>,
     /// `PATH` entries searched for vendor CLIs.
     pub path: Vec<PathBuf>,
+    /// How Claude Desktop's MSIX package is found (Windows' packaging API on a real profile).
+    pub packages: detect::Packages,
 }
 
 impl UserDirs {
@@ -107,10 +146,12 @@ impl UserDirs {
             path: std::env::var_os("PATH")
                 .map(|p| std::env::split_paths(&p).collect())
                 .unwrap_or_default(),
+            packages: detect::Packages::System,
         }
     }
 
-    /// A fake profile under `root` (tests).
+    /// A fake profile under `root` (tests). Its packages are found by the folder scan only, so a
+    /// test never sees what is installed on the PC it runs on.
     pub fn under(root: &std::path::Path) -> Self {
         Self {
             home: root.join("home"),
@@ -118,6 +159,34 @@ impl UserDirs {
             localappdata: root.join("home").join("AppData").join("Local"),
             codex_home: None,
             path: Vec::new(),
+            packages: detect::Packages::FoldersOnly,
         }
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn every_error_has_a_listed_kind_for_the_ui() {
+        let all = [
+            CfgError::Io("x".into()),
+            CfgError::Unsupported("x".into()),
+            CfgError::Parse("x".into()),
+            CfgError::ReadOnly(r"C:\cfg.json".into()),
+            CfgError::Changed,
+            CfgError::ForeignEntry(r"C:\cfg.json".into()),
+            CfgError::ClientRunning("Claude".into()),
+            CfgError::NotFound("Claude Code".into()),
+            CfgError::Cli("x".into()),
+        ];
+        let kinds: Vec<&str> = all.iter().map(CfgError::kind).collect();
+        assert_eq!(kinds, CFG_ERROR_KINDS);
+        assert_eq!(
+            CfgError::ReadOnly(r"C:\cfg.json".into()).path(),
+            Some(r"C:\cfg.json")
+        );
+        assert_eq!(CfgError::Io("disk".into()).path(), None);
     }
 }

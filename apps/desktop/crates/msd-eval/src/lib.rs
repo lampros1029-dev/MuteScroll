@@ -86,6 +86,8 @@ pub struct Answer {
     pub hits: Vec<ScoredHit>,
     /// True when the system declined ("no confident match").
     pub refused: bool,
+    /// True when two of the top 5 hits are the same passage (SimHash Hamming ≤ 3), Dup@5.
+    pub dup5: bool,
 }
 
 /// Relevance (ULTRAPLAN 3.16): overlap ≥ 30% of the shorter interval, same file.
@@ -112,6 +114,8 @@ pub struct Metrics {
     pub refusal: f64,
     /// Share of answerable questions the system declined.
     pub false_refusal: f64,
+    /// Share of questions whose top 5 holds the same passage twice (ULTRAPLAN 3.11 gate: 0).
+    pub dup_at_5: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,6 +127,7 @@ pub struct QuestionResult {
     /// 1-based rank of the first relevant hit in the top 10.
     pub first_relevant: Option<usize>,
     pub refused: bool,
+    pub dup5: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,6 +175,11 @@ pub fn score(results: &[QuestionResult]) -> Metrics {
         } else {
             false_refusal
         },
+        dup_at_5: if results.is_empty() {
+            0.0
+        } else {
+            results.iter().filter(|r| r.dup5).count() as f64 / results.len() as f64
+        },
     }
 }
 
@@ -195,6 +205,7 @@ pub fn report(
             answerable: question.answerable,
             first_relevant,
             refused: got.refused,
+            dup5: got.dup5,
         });
     }
     let mut by_category: BTreeMap<String, Vec<QuestionResult>> = BTreeMap::new();
@@ -260,6 +271,67 @@ impl FixtureEngine {
         Ok(Self { engine, files })
     }
 
+    /// [`FixtureEngine::build`] plus a near copy of every fixture (one line dropped, another
+    /// title, pasted as text: a second transcript with the same passages), so Dup@5 has
+    /// duplicates to catch. Hits on a copy count for its original's gold spans.
+    pub fn build_with_near_copies(
+        root: &Path,
+        embedder: Option<Arc<dyn Embedder>>,
+        floor: FloorParams,
+    ) -> Result<Self, String> {
+        let mut built = Self::build(root, embedder, floor)?;
+        let originals: Vec<(String, String)> = built
+            .files
+            .iter()
+            .map(|(id, name)| (id.clone(), name.clone()))
+            .collect();
+        for (id, name) in originals {
+            let Some(segments) = built.engine.read_transcript(&id) else {
+                continue;
+            };
+            if segments.len() < 3 {
+                continue;
+            }
+            let drop_at = segments.len() / 2;
+            let text: String = segments
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != drop_at)
+                .map(|(_, s)| {
+                    let secs = s.start_ms.unwrap_or(0) / 1000;
+                    format!("[{:02}:{:02}] {}", secs / 60, secs % 60, s.text)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let item = built
+                .engine
+                .import_paste(&text, Some(&format!("Copy of {name}")), None);
+            if let Some(copy) = item.transcript {
+                if copy.id != id {
+                    built.files.insert(copy.id, name);
+                }
+            }
+        }
+        Ok(built)
+    }
+
+    /// Two of the top 5 hits are the same passage (SimHash Hamming ≤ 3, or equal text).
+    fn duplicate_in_top5(&self, ids: &[String]) -> bool {
+        let chunks: Vec<_> = ids
+            .iter()
+            .take(5)
+            .filter_map(|id| self.engine.fetch_chunk(id))
+            .collect();
+        for (i, a) in chunks.iter().enumerate() {
+            for b in &chunks[i + 1..] {
+                if a.text == b.text || (a.simhash ^ b.simhash).count_ones() <= 3 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn answer(&self, question: &Question) -> Answer {
         let request = SearchQuery {
             query: question.query.clone(),
@@ -269,6 +341,13 @@ impl FixtureEngine {
         match self.engine.search_with(&request) {
             Ok(response) => Answer {
                 refused: response.confidence == "none",
+                dup5: self.duplicate_in_top5(
+                    &response
+                        .results
+                        .iter()
+                        .map(|hit| hit.id.clone())
+                        .collect::<Vec<_>>(),
+                ),
                 hits: response
                     .results
                     .iter()
@@ -286,6 +365,7 @@ impl FixtureEngine {
             Err(_) => Answer {
                 hits: Vec::new(),
                 refused: true,
+                dup5: false,
             },
         }
     }
@@ -422,7 +502,26 @@ pub fn run_all(
                 format!("Hybrid: BM25 + dense ({model}, {embedded} chunks) via RRF k=60, {label}");
             reports.push(report(name, &description, &gold, &mut |q| s3.answer(q)));
         }
+        let dup = FixtureEngine::build_with_near_copies(
+            root,
+            Some(embedder.clone()),
+            FloorParams::default(),
+        )?;
+        let embedded = dup.engine.embed_pending()?;
+        reports.push(report(
+            "S3-dup",
+            &format!("S3 over the fixtures plus a near copy of each (one line dropped, pasted as text; {embedded} chunks): the Dup@5 check"),
+            &gold,
+            &mut |q| dup.answer(q),
+        ));
     }
+    let s1_dup = FixtureEngine::build_with_near_copies(root, None, FloorParams::default())?;
+    reports.push(report(
+        "S1-dup",
+        "S1 over the fixtures plus a near copy of each: the Dup@5 check without vectors",
+        &gold,
+        &mut |q| s1_dup.answer(q),
+    ));
     let b0 = baseline::TrigramBaseline::build(root)?;
     reports.push(report(
         "B0-lite",
@@ -443,15 +542,16 @@ pub fn markdown(reports: &[SystemReport], gold: &GoldSet) -> String {
         answerable,
         gold.questions.len() - answerable
     ));
-    out.push_str("| System | Recall@5 | MRR@10 | Refusal (unanswerable) | False refusal (answerable) | What it is |\n|---|---|---|---|---|---|\n");
+    out.push_str("| System | Recall@5 | MRR@10 | Refusal (unanswerable) | False refusal (answerable) | Dup@5 | What it is |\n|---|---|---|---|---|---|---|\n");
     for r in reports {
         out.push_str(&format!(
-            "| {} | {:.3} | {:.3} | {:.3} | {:.3} | {} |\n",
+            "| {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {} |\n",
             r.system,
             r.overall.recall_at_5,
             r.overall.mrr_at_10,
             r.overall.refusal,
             r.overall.false_refusal,
+            r.overall.dup_at_5,
             r.description
         ));
     }
@@ -593,6 +693,30 @@ mod tests {
             "S1 {:?} vs B0 {:?}",
             report.overall,
             baseline.overall
+        );
+    }
+
+    #[test]
+    fn near_copies_never_fill_the_top_five_twice() {
+        // ULTRAPLAN 3.11 gate: Dup@5 = 0, here with a near copy of every fixture imported.
+        let root = default_fixture_root();
+        let gold = load_gold(&root).unwrap();
+        let dup =
+            FixtureEngine::build_with_near_copies(&root, None, FloorParams::default()).unwrap();
+        assert!(
+            dup.files.len() > fixture_files(&root).unwrap().len(),
+            "the copies were kept as their own transcripts"
+        );
+        let with_copies = report("S1-dup", "", &gold, &mut |q| dup.answer(q));
+        assert_eq!(
+            with_copies.overall.dup_at_5, 0.0,
+            "{:?}",
+            with_copies.overall
+        );
+        assert!(
+            with_copies.overall.recall_at_5 >= 0.75,
+            "{:?}",
+            with_copies.overall
         );
     }
 

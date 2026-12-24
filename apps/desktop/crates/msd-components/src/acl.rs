@@ -35,7 +35,8 @@ mod win {
     };
     use windows_sys::Win32::Security::{
         GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -163,6 +164,67 @@ mod win {
         result
     }
 
+    /// The volume that holds `path` keeps permissions (NTFS, ReFS; not FAT32 or exFAT).
+    pub fn supports_acls(path: &Path) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+        const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
+        let name = wide_path(path);
+        let mut root = vec![0u16; 1024];
+        // SAFETY: NUL-terminated input; `root` holds 1024 characters.
+        if unsafe { GetVolumePathNameW(name.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+            return true;
+        }
+        let mut flags = 0u32;
+        // SAFETY: `root` is NUL-terminated by the call above; unused buffers are null with size 0.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                &mut flags,
+                null_mut(),
+                0,
+            )
+        };
+        // Unknown: assume permissions, so the checks below still run.
+        ok == 0 || flags & FILE_PERSISTENT_ACLS != 0
+    }
+
+    pub fn owner_sid(path: &Path) -> Result<String, String> {
+        let name = wide_path(path);
+        let mut owner: PSID = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: NUL-terminated name; `owner` points into `descriptor`, freed below.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32).to_string());
+        }
+        let mut text: *mut u16 = null_mut();
+        // SAFETY: `owner` is valid while `descriptor` lives; `text` is freed by take_wide.
+        let out = if owner.is_null() || unsafe { ConvertSidToStringSidW(owner, &mut text) } == 0 {
+            Err(io::Error::last_os_error().to_string())
+        } else {
+            // SAFETY: LocalAlloc'd, NUL-terminated.
+            Ok(unsafe { take_wide(text) })
+        };
+        // SAFETY: allocated by GetNamedSecurityInfoW.
+        unsafe { LocalFree(descriptor) };
+        out
+    }
+
     pub fn dacl_sddl(path: &Path) -> Result<String, String> {
         let name = wide_path(path);
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
@@ -225,6 +287,55 @@ pub fn dacl_sddl(path: &Path) -> Result<String, String> {
 #[cfg(windows)]
 pub fn current_user_sid() -> Result<String, String> {
     win::current_user_sid().map_err(|e| e.to_string())
+}
+
+/// Administrators and SYSTEM: a folder an elevated copy of this user (or Windows) created.
+const TRUSTED_OWNERS: &[&str] = &["S-1-5-32-544", "S-1-5-18"];
+
+/// `path` is missing, or owned by this user, Administrators or SYSTEM. Another account that
+/// owns a folder keeps the right to change its permissions back, so a private DACL alone would
+/// not keep it out (R1-W3-01).
+#[cfg(windows)]
+pub fn owned_by_this_user(path: &Path) -> bool {
+    // A FAT32 or exFAT drive keeps no owner (nor permissions): nothing to check there.
+    if !path.exists() || !win::supports_acls(path) {
+        return true;
+    }
+    match (win::owner_sid(path), win::current_user_sid()) {
+        (Ok(owner), Ok(me)) => owner == me || TRUSTED_OWNERS.contains(&owner.as_str()),
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn owned_by_this_user(_path: &Path) -> bool {
+    true
+}
+
+/// The volume that holds `path` keeps file permissions (NTFS, ReFS). FAT32 and exFAT do not:
+/// there a folder cannot be made private, and nothing tries to.
+#[cfg(windows)]
+pub fn supports_acls(path: &Path) -> bool {
+    win::supports_acls(path)
+}
+
+#[cfg(not(windows))]
+pub fn supports_acls(_path: &Path) -> bool {
+    true
+}
+
+/// The folder already has a protected DACL that names no broad group (Everyone, Users,
+/// Authenticated Users), so [`make_private`] has nothing to do.
+#[cfg(windows)]
+pub fn is_private(path: &Path) -> bool {
+    win::dacl_sddl(path).is_ok_and(|sddl| {
+        sddl.starts_with("D:P") && [";WD)", ";BU)", ";AU)"].iter().all(|g| !sddl.contains(g))
+    })
+}
+
+#[cfg(not(windows))]
+pub fn is_private(_path: &Path) -> bool {
+    true
 }
 
 #[cfg(all(test, windows))]

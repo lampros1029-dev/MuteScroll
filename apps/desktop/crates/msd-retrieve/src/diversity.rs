@@ -48,6 +48,69 @@ pub fn collapse(items: &[DiversityItem]) -> Vec<(usize, Vec<String>)> {
     kept
 }
 
+/// MMR trade-off (ULTRAPLAN 3.11): 0.75 relevance, 0.25 novelty.
+pub const MMR_LAMBDA: f64 = 0.75;
+
+/// Maximal marginal relevance over a ranked list (ULTRAPLAN 3.11 step 2). `scores` is the
+/// list's own score (cross-encoder when it ran, else RRF), min-max scaled to 0–1 here;
+/// `vectors` are unit 256-d prefixes (`None` when a hit has no vector yet: it is never
+/// penalized). The first pick is always the list's best; each next pick maximizes
+/// `λ·relevance − (1 − λ)·max cosine to the picks so far`. Returns a permutation of indices.
+pub fn mmr_order(scores: &[f64], vectors: &[Option<Vec<f32>>], lambda: f64) -> Vec<usize> {
+    let n = scores.len().min(vectors.len());
+    if n <= 2 {
+        return (0..n).collect();
+    }
+    let (lo, hi) = scores[..n]
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| {
+            (lo.min(*s), hi.max(*s))
+        });
+    let relevance: Vec<f64> = scores[..n]
+        .iter()
+        .map(|s| {
+            if hi > lo && s.is_finite() {
+                (s - lo) / (hi - lo)
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let cosine = |a: &[f32], b: &[f32]| -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| f64::from(x * y))
+            .sum::<f64>()
+            .max(0.0)
+    };
+    let mut picked: Vec<usize> = vec![0];
+    let mut max_sim: Vec<f64> = vec![0.0; n];
+    let mut left: Vec<usize> = (1..n).collect();
+    while !left.is_empty() {
+        let last = *picked.last().unwrap();
+        if let Some(lv) = vectors[last].as_deref() {
+            for &i in &left {
+                if let Some(v) = vectors[i].as_deref() {
+                    max_sim[i] = max_sim[i].max(cosine(lv, v));
+                }
+            }
+        }
+        let (pos, _) = left
+            .iter()
+            .enumerate()
+            .map(|(pos, &i)| (pos, lambda * relevance[i] - (1.0 - lambda) * max_sim[i]))
+            .fold((0usize, f64::NEG_INFINITY), |best, item| {
+                if item.1 > best.1 {
+                    item
+                } else {
+                    best
+                }
+            });
+        picked.push(left.remove(pos));
+    }
+    picked
+}
+
 /// Keep at most `cap` hits per transcript (in rank order). `None` disables the cap; `raised`
 /// transcripts (explicitly named in the query) get `EXPLICIT_MENTION_CAP` instead.
 pub fn cap_indices(transcript_ids: &[&str], cap: Option<usize>, raised: &[String]) -> Vec<usize> {
@@ -130,6 +193,41 @@ pub fn cap_per_transcript(hits: Vec<RetrieveHit>, max_per: usize) -> Vec<Retriev
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unit(v: &[f32]) -> Option<Vec<f32>> {
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        Some(v.iter().map(|x| x / n).collect())
+    }
+
+    #[test]
+    fn mmr_moves_a_near_copy_below_a_new_point() {
+        // 0 and 1 say the same thing; 2 is a little less relevant but new.
+        let scores = [1.0, 0.95, 0.9, 0.1];
+        let vectors = vec![
+            unit(&[1.0, 0.0, 0.0]),
+            unit(&[0.99, 0.05, 0.0]),
+            unit(&[0.0, 1.0, 0.0]),
+            unit(&[0.0, 0.0, 1.0]),
+        ];
+        let order = mmr_order(&scores, &vectors, MMR_LAMBDA);
+        assert_eq!(order[0], 0, "the best hit stays first");
+        assert_eq!(order[1], 2, "the new point comes before the near copy");
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(sorted, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn mmr_keeps_the_order_without_vectors_or_with_lambda_one() {
+        let scores = [3.0, 2.0, 1.0];
+        assert_eq!(
+            mmr_order(&scores, &[None, None, None], MMR_LAMBDA),
+            vec![0, 1, 2]
+        );
+        let same = vec![unit(&[1.0, 0.0]), unit(&[1.0, 0.0]), unit(&[1.0, 0.0])];
+        assert_eq!(mmr_order(&scores, &same, 1.0), vec![0, 1, 2]);
+        assert_eq!(mmr_order(&[1.0], &[None], MMR_LAMBDA), vec![0]);
+    }
 
     fn item(t: &str, simhash: u64, key: u64) -> DiversityItem {
         DiversityItem {

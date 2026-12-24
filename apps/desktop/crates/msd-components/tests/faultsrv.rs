@@ -1140,3 +1140,189 @@ fn wait_for(cond: impl Fn() -> bool) {
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn a_metered_connection_holds_downloads_until_allowed_or_unmetered() {
+    use msd_components::net::NetCost;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let srv = FaultServer::start();
+    let model = data(300_000, 31);
+    let archive = zip_bytes();
+    let murl = srv.add(
+        "/m-embed.gguf",
+        FileSpec {
+            data: model.clone(),
+            etag: "\"m\"".into(),
+            ..FileSpec::default()
+        },
+    );
+    let zurl = srv.add(
+        "/m-rt.zip",
+        FileSpec {
+            data: archive.clone(),
+            etag: "\"mz\"".into(),
+            ..FileSpec::default()
+        },
+    );
+    let dir = scratch("metered");
+    let manager = Manager::new(
+        manifest_for(&murl, &model, &zurl, &archive),
+        dir.join("components"),
+        cfg(),
+    );
+    manager.set_app_dir(None);
+    // 0 unmetered, 1 metered, 2 unknown.
+    let cost = Arc::new(AtomicU8::new(1));
+    let probe_cost = Arc::clone(&cost);
+    manager.set_cost_probe(Some(Arc::new(move || {
+        match probe_cost.load(Ordering::SeqCst) {
+            0 => NetCost::Unmetered,
+            1 => NetCost::Metered,
+            _ => NetCost::Unknown,
+        }
+    })));
+    manager.set_metered_recheck(Duration::from_millis(150));
+    let hits = |path: &str| srv.log().iter().filter(|l| l.path == path).count();
+    let row = |id: &str| manager.get(id).unwrap();
+
+    // Metered: the download waits with the "metered" kind and asks for nothing.
+    manager.start("embed").unwrap();
+    wait_for(|| row("embed").error_kind.as_deref() == Some("metered"));
+    assert_eq!(row("embed").status, "waiting");
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(hits("/m-embed.gguf"), 0, "nothing was requested");
+    assert_eq!(row("embed").error_kind.as_deref(), Some("metered"));
+
+    // "Download now": it runs on the metered connection.
+    manager.allow_metered();
+    assert!(manager.metered_allowed());
+    wait_for(|| row("embed").status == "ready");
+    assert!(hits("/m-embed.gguf") > 0);
+
+    // The connection is unmetered again: the allowance ends, downloads run without asking.
+    cost.store(0, Ordering::SeqCst);
+    manager.start("runtime").unwrap();
+    wait_for(|| row("runtime").status == "ready");
+    assert!(!manager.metered_allowed());
+
+    // Metered again: it asks again, and starts by itself once the connection is unmetered.
+    cost.store(1, Ordering::SeqCst);
+    manager.remove("embed").unwrap();
+    let before = hits("/m-embed.gguf");
+    manager.start("embed").unwrap();
+    wait_for(|| row("embed").error_kind.as_deref() == Some("metered"));
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(hits("/m-embed.gguf"), before);
+    cost.store(0, Ordering::SeqCst);
+    wait_for(|| row("embed").status == "ready");
+
+    // A paused row stays paused when the connection check comes round.
+    cost.store(1, Ordering::SeqCst);
+    manager.remove("embed").unwrap();
+    manager.start("embed").unwrap();
+    wait_for(|| row("embed").error_kind.as_deref() == Some("metered"));
+    assert_eq!(manager.pause("embed").unwrap().status, "paused");
+    cost.store(0, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(row("embed").status, "paused");
+
+    // Settings turned the question off: metered connections download at once. Unknown never
+    // holds a download either.
+    cost.store(1, Ordering::SeqCst);
+    manager.set_net(NetConfig {
+        ask_on_metered: false,
+        ..cfg()
+    });
+    manager.start("embed").unwrap();
+    wait_for(|| row("embed").status == "ready");
+    manager.set_net(cfg());
+    cost.store(2, Ordering::SeqCst);
+    manager.remove("runtime").unwrap();
+    manager.start("runtime").unwrap();
+    wait_for(|| row("runtime").status == "ready");
+
+    // Rows held while Settings still asked start when it is turned off.
+    cost.store(1, Ordering::SeqCst);
+    manager.remove("embed").unwrap();
+    manager.start("embed").unwrap();
+    wait_for(|| row("embed").error_kind.as_deref() == Some("metered"));
+    manager.set_metered_recheck(Duration::from_secs(60));
+    manager.set_net(NetConfig {
+        ask_on_metered: false,
+        ..cfg()
+    });
+    manager.start_metered_rows();
+    wait_for(|| row("embed").status == "ready");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_connection_that_turns_metered_mid_download_pauses_it_and_resumes_with_a_range() {
+    use msd_components::net::NetCost;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let srv = FaultServer::start();
+    // About 3 s of transfer: 1.5 MB in 16 KiB pieces, 30 ms apart.
+    let model = data(1_500_000, 41);
+    let archive = zip_bytes();
+    let murl = srv.add(
+        "/mm-embed.gguf",
+        FileSpec {
+            data: model.clone(),
+            etag: "\"mm\"".into(),
+            delay_ms: 30,
+            ..FileSpec::default()
+        },
+    );
+    let zurl = srv.add(
+        "/mm-rt.zip",
+        FileSpec {
+            data: archive.clone(),
+            etag: "\"mmz\"".into(),
+            ..FileSpec::default()
+        },
+    );
+    let dir = scratch("metered-mid");
+    let manager = Manager::new(
+        manifest_for(&murl, &model, &zurl, &archive),
+        dir.join("components"),
+        cfg(),
+    );
+    manager.set_app_dir(None);
+    let metered = Arc::new(AtomicBool::new(false));
+    let probe = Arc::clone(&metered);
+    manager.set_cost_probe(Some(Arc::new(move || {
+        if probe.load(Ordering::SeqCst) {
+            NetCost::Metered
+        } else {
+            NetCost::Unmetered
+        }
+    })));
+    manager.set_metered_recheck(Duration::from_millis(150));
+    let row = |id: &str| manager.get(id).unwrap();
+    manager.start("embed").unwrap();
+    wait_for(|| row("embed").received.unwrap_or(0) > 100_000);
+    // The PC moved to a phone hotspot.
+    metered.store(true, Ordering::SeqCst);
+    wait_for(|| row("embed").error_kind.as_deref() == Some("metered"));
+    let held = row("embed");
+    assert_eq!(held.status, "waiting");
+    assert!(held.received.unwrap() < model.len() as u64, "{held:?}");
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        row("embed").status,
+        "waiting",
+        "it stays held while metered"
+    );
+    // Back on Wi-Fi: it resumes where it stopped (a Range request), and finishes verified.
+    metered.store(false, Ordering::SeqCst);
+    wait_for(|| row("embed").status == "ready");
+    let ranged = srv
+        .log()
+        .iter()
+        .filter(|l| l.path == "/mm-embed.gguf")
+        .any(|l| l.range.is_some());
+    assert!(ranged, "the part was resumed, not downloaded again");
+    let path = manager.ready_path("embed").unwrap();
+    assert_eq!(fs::read(path).unwrap(), model);
+    fs::remove_dir_all(&dir).ok();
+}

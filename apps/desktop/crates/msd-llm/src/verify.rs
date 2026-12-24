@@ -1,14 +1,20 @@
 //! Deterministic answer checks (ULTRAPLAN §4.7). They add badges and never rewrite the answer.
 //!
 //! - Every `[n]` must exist.
-//! - Every number in a sentence must appear in the passages that sentence cites, else in some
-//!   passage (`3,5` ≡ `3.5`, `1.000` ≡ `1,000` ≡ `1000`).
-//! - No citation and no refusal → "not supported".
+//! - Every number in a sentence, in digits or in words, must appear in the passages that
+//!   sentence cites, else in some passage (`3,5` ≡ `3.5`, `1.000` ≡ `1,000` ≡ `1000`,
+//!   `18` ≡ `eighteen` ≡ `δεκαοκτώ`).
+//! - A unit or a bound the answer puts next to a number (`degrees Celsius`, `%`, `€`, `more
+//!   than`, `minus`, `πάνω από`) must be next to that number in a passage in the same language
+//!   ("eighteen degrees Celsius" when the passage says "eighteen degrees" is flagged).
+//! - No citation and no refusal → "not supported"; a cited sentence that shares almost no
+//!   content words with the passages it cites (same language) is "not supported" too.
 //! - Language mismatch.
 
 use msd_types::api::{AnswerBadge, AnswerSource};
 
 use crate::lang::{self, Lang};
+use crate::numbers::{self, number_forms, Mention};
 use crate::prompt::{source_header, REFUSAL_EL, REFUSAL_EN};
 
 /// Phase 1 badge type, kept for callers.
@@ -134,70 +140,6 @@ pub struct NumberToken {
     pub forms: Vec<String>,
 }
 
-fn trim_int(int: &str) -> String {
-    let trimmed = int.trim_start_matches('0');
-    if trimmed.is_empty() {
-        "0".into()
-    } else {
-        trimmed.into()
-    }
-}
-
-fn decimal(int: &str, frac: &str) -> String {
-    let frac = frac.trim_end_matches('0');
-    if frac.is_empty() {
-        trim_int(int)
-    } else {
-        format!("{}.{}", trim_int(int), frac)
-    }
-}
-
-fn number_forms(body: &str) -> Vec<String> {
-    if body.contains(':') {
-        let parts: Vec<&str> = body.split(':').collect();
-        let mut joined = vec![trim_int(parts[0])];
-        joined.extend(parts[1..].iter().map(|p| p.to_string()));
-        return vec![format!("t{}", joined.join(":"))];
-    }
-    let mut groups = Vec::new();
-    let mut seps = Vec::new();
-    let mut current = String::new();
-    for ch in body.chars() {
-        if ch == '.' || ch == ',' {
-            groups.push(std::mem::take(&mut current));
-            seps.push(ch);
-        } else {
-            current.push(ch);
-        }
-    }
-    groups.push(current);
-    if seps.is_empty() {
-        return vec![trim_int(&groups[0])];
-    }
-    let last = *seps.last().unwrap_or(&'.');
-    let mixed = seps.iter().any(|s| *s != last);
-    if mixed {
-        // `1,234.5` or `1.234,5`: the last separator is the decimal mark.
-        let int: String = groups[..groups.len() - 1].concat();
-        return vec![decimal(&int, &groups[groups.len() - 1])];
-    }
-    if seps.len() == 1 {
-        let (int, frac) = (&groups[0], &groups[1]);
-        if frac.len() == 3 {
-            // `1,000` / `1.000`: grouping or a 3-digit decimal, depending on the language.
-            return vec![
-                trim_int(&format!("{int}{frac}")),
-                format!("{}.{}", trim_int(int), frac),
-            ];
-        }
-        return vec![decimal(int, frac)];
-    }
-    if groups[1..].iter().all(|g| g.len() == 3) {
-        return vec![trim_int(&groups.concat())];
-    }
-    vec![body.to_string()]
-}
-
 /// Numbers in a text. Citation markers, list markers ("1. ") and digits inside words
 /// (model names such as "Qwen3.5", "MP3") are skipped.
 pub fn numbers_in(text: &str) -> Vec<NumberToken> {
@@ -254,18 +196,93 @@ fn source_text(source: &AnswerSource) -> String {
     format!("{}\n{}", source_header(source), source.text)
 }
 
-fn forms_of(texts: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for text in texts {
-        for token in numbers_in(text) {
-            for form in token.forms {
-                if !out.contains(&form) {
-                    out.push(form);
+/// One passage, read once for every sentence of the answer.
+struct Passage {
+    n: u32,
+    lang: Lang,
+    text: String,
+    mentions: Vec<Mention>,
+}
+
+impl Passage {
+    fn new(source: &AnswerSource) -> Self {
+        let text = without_citations(&source_text(source));
+        let lang = source
+            .language
+            .as_deref()
+            .and_then(Lang::from_code)
+            .unwrap_or_else(|| lang::detect(&source.text));
+        Self {
+            n: source.n,
+            lang,
+            mentions: numbers::mentions(&text),
+            text,
+        }
+    }
+
+    fn has(&self, number: &Mention) -> bool {
+        self.mentions.iter().any(|m| m.shares_value(number))
+    }
+}
+
+/// Whitespace collapsed, at most 80 characters.
+fn squash(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= 80 {
+        joined
+    } else {
+        let cut: String = joined.chars().take(79).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+/// `(what the answer says, what the closest passage says)` when the answer puts a unit or a
+/// bound next to `number` that no passage in its language has next to that number.
+fn wording_change(
+    text: &str,
+    number: &Mention,
+    pool: &[&Passage],
+    lang: Lang,
+) -> Option<(String, String)> {
+    let (units, units_start, units_end) = numbers::units_next_to(number);
+    let added = numbers::qualifier(number, false);
+    if units.is_empty() && added.is_none() {
+        return None;
+    }
+    let mut best: Option<(usize, &Passage, &Mention)> = None;
+    for passage in pool.iter().filter(|p| p.lang == lang) {
+        for other in passage.mentions.iter().filter(|m| m.shares_value(number)) {
+            let around = numbers::context_stems(other);
+            let mut missing = units.iter().filter(|u| !around.contains(u)).count();
+            if let Some((kind, _)) = added {
+                if numbers::qualifier(other, true).map(|q| q.0) != Some(kind) {
+                    missing += 1;
                 }
+            }
+            if missing == 0 {
+                return None;
+            }
+            if best.is_none_or(|(fewest, _, _)| missing < fewest) {
+                best = Some((missing, passage, other));
             }
         }
     }
-    out
+    let (_, passage, other) = best?;
+    let start = added.map_or(units_start, |(_, at)| at.min(units_start));
+    let said = squash(&text[start..units_end]);
+    let (_, other_start, _) = numbers::units_next_to(other);
+    let other_start =
+        numbers::qualifier(other, true).map_or(other_start, |(_, at)| at.min(other_start));
+    Some((said, squash(&passage.text[other_start..other.phrase_end])))
+}
+
+fn push_once(badges: &mut Vec<AnswerBadge>, kind: &str, detail: String, value: String) {
+    if !badges
+        .iter()
+        .any(|b| b.kind == kind && b.value.as_deref() == Some(value.as_str()))
+    {
+        badges.push(badge(kind, detail, Some(value)));
+    }
 }
 
 /// Split into sentences; citation groups that open a sentence belong to the one before.
@@ -318,42 +335,119 @@ pub fn sentences(answer: &str) -> Vec<String> {
     merged
 }
 
-/// Every number in the answer must appear in the sources its sentence cites, else in some source.
+/// Every number in the answer must appear in the sources its sentence cites, else in some
+/// source; a unit or bound next to it must be next to it there too.
 pub fn check_numbers_against(
     answer: &str,
     sources: &[AnswerSource],
     lang: Lang,
 ) -> Vec<AnswerBadge> {
-    let all: Vec<String> = sources.iter().map(source_text).collect();
-    let all_forms = forms_of(&all);
+    let passages: Vec<Passage> = sources.iter().map(Passage::new).collect();
     let mut badges: Vec<AnswerBadge> = Vec::new();
     for sentence in sentences(answer) {
-        let cited: Vec<String> = citation_numbers(&sentence)
-            .into_iter()
-            .filter_map(|n| sources.iter().find(|s| s.n as usize == n))
-            .map(source_text)
+        let cited_numbers = citation_numbers(&sentence);
+        let cited: Vec<&Passage> = passages
+            .iter()
+            .filter(|p| cited_numbers.contains(&(p.n as usize)))
             .collect();
-        let cited_forms = forms_of(&cited);
-        for token in numbers_in(&sentence) {
-            let in_cited = token.forms.iter().any(|f| cited_forms.contains(f));
-            let anywhere = in_cited || token.forms.iter().any(|f| all_forms.contains(f));
-            if !anywhere
-                && !badges
-                    .iter()
-                    .any(|b| b.value.as_deref() == Some(token.raw.as_str()))
-            {
+        let clean = without_citations(&sentence);
+        let sentence_lang = if lang::judgeable(&clean) {
+            lang::detect(&clean)
+        } else {
+            lang
+        };
+        for number in numbers::mentions(&clean) {
+            let in_cited = cited.iter().any(|p| p.has(&number));
+            if !in_cited && !passages.iter().any(|p| p.has(&number)) {
                 let detail = match lang {
                     Lang::En => format!(
                         "Number not found in your transcripts: {}. Check the quoted lines.",
-                        token.raw
+                        number.raw
                     ),
                     Lang::El => format!(
                         "Ο αριθμός δεν βρέθηκε στις απομαγνητοφωνήσεις σου: {}. Έλεγξε τις γραμμές που παρατίθενται.",
-                        token.raw
+                        number.raw
                     ),
                 };
-                badges.push(badge("number_not_found", detail, Some(token.raw.clone())));
+                push_once(&mut badges, "number_not_found", detail, number.raw.clone());
+                continue;
             }
+            let pool: Vec<&Passage> = if in_cited {
+                cited.clone()
+            } else {
+                passages.iter().collect()
+            };
+            if let Some((said, passage_says)) =
+                wording_change(&clean, &number, &pool, sentence_lang)
+            {
+                let detail = match lang {
+                    Lang::En => format!(
+                        "The answer says \"{said}\", but the quoted lines say \"{passage_says}\". Check the wording next to the number."
+                    ),
+                    Lang::El => format!(
+                        "Η απάντηση λέει «{said}», αλλά οι γραμμές που παρατίθενται λένε «{passage_says}». Έλεγξε τη διατύπωση δίπλα στον αριθμό."
+                    ),
+                };
+                push_once(&mut badges, "number_wording", detail, said);
+            }
+        }
+    }
+    badges
+}
+
+/// A passage's language: its own tag, else what its text looks like.
+fn passage_lang(source: &AnswerSource) -> Lang {
+    source
+        .language
+        .as_deref()
+        .and_then(Lang::from_code)
+        .unwrap_or_else(|| lang::detect(&source.text))
+}
+
+/// A cited sentence with at least 6 content words, under a quarter of which appear in the
+/// passages it cites (in its own language), is flagged `unsupported`. The 2B model sometimes
+/// writes a fluent sentence the passage does not contain and still cites it (answer eval,
+/// 24 Dec: an all-caps Greek question about legumes got a sentence about EU law, cited [1]).
+pub fn check_support(answer: &str, sources: &[AnswerSource], lang: Lang) -> Vec<AnswerBadge> {
+    let mut badges: Vec<AnswerBadge> = Vec::new();
+    for sentence in sentences(answer) {
+        let numbers = citation_numbers(&sentence);
+        let clean = without_citations(&sentence);
+        let sentence_lang = if lang::judgeable(&clean) {
+            lang::detect(&clean)
+        } else {
+            lang
+        };
+        let cited: Vec<&AnswerSource> = sources
+            .iter()
+            .filter(|s| numbers.contains(&(s.n as usize)) && passage_lang(s) == sentence_lang)
+            .collect();
+        if cited.is_empty() {
+            continue;
+        }
+        let code = Some(sentence_lang.code());
+        let mut wanted = crate::focus::words(&clean, code);
+        wanted.sort();
+        wanted.dedup();
+        if wanted.len() < 6 {
+            continue;
+        }
+        let have: Vec<String> = cited
+            .iter()
+            .flat_map(|s| crate::focus::words(&source_text(s), code))
+            .collect();
+        let found = wanted.iter().filter(|w| have.contains(w)).count();
+        if found * 4 < wanted.len() {
+            let quoted = squash(clean.trim_end().trim_end_matches('.'));
+            let detail = match lang {
+                Lang::En => format!(
+                    "This sentence is not in the passage it cites: \"{quoted}\". Check the quoted lines."
+                ),
+                Lang::El => format!(
+                    "Αυτή η πρόταση δεν υπάρχει στο απόσπασμα που αναφέρει: «{quoted}». Έλεγξε τις γραμμές που παρατίθενται."
+                ),
+            };
+            push_once(&mut badges, "unsupported", detail, quoted);
         }
     }
     badges
@@ -395,6 +489,7 @@ pub fn verify_answer(answer: &str, sources: &[AnswerSource], expected: Lang) -> 
         return badges;
     }
     badges.extend(check_numbers_against(answer, sources, expected));
+    badges.extend(check_support(answer, sources, expected));
     if cited_sources(answer, sources.len()).is_empty() {
         let detail = match expected {
             Lang::En => "Not supported by a cited passage; check the lines below.",
@@ -521,5 +616,230 @@ mod tests {
         let ok = verify_answer("Χρεώνουν 20 ευρώ ανά θέση [1].", &sources, Lang::El);
         assert!(ok.is_empty(), "{ok:?}");
         assert_eq!(cited_sources("A [1]. B [1][4]. C [2].", 2), vec![1, 2]);
+    }
+
+    fn lang_src(n: u32, language: &str, text: &str) -> AnswerSource {
+        AnswerSource {
+            language: Some(language.into()),
+            ..src(n, text)
+        }
+    }
+
+    fn kinds(badges: &[AnswerBadge]) -> Vec<&str> {
+        badges.iter().map(|b| b.kind.as_str()).collect()
+    }
+
+    #[test]
+    fn a_unit_added_next_to_a_number_is_flagged() {
+        // Review R3-M6: the native summary wrote "eighteen degrees Celsius".
+        let sources = vec![lang_src(
+            1,
+            "en",
+            "Keep the dough at eighteen degrees overnight.",
+        )];
+        let badges = verify_answer(
+            "Keep the dough at eighteen degrees Celsius overnight [1].",
+            &sources,
+            Lang::En,
+        );
+        assert_eq!(kinds(&badges), vec!["number_wording"], "{badges:?}");
+        assert_eq!(
+            badges[0].detail,
+            "The answer says \"eighteen degrees Celsius\", but the quoted lines say \"eighteen degrees overnight\". Check the wording next to the number."
+        );
+        assert_eq!(badges[0].value.as_deref(), Some("eighteen degrees Celsius"));
+        for added in [
+            "Keep the dough at 18 °C overnight [1].",
+            "Keep the dough at 18℃ overnight [1].",
+            "Keep the dough at 18 minutes [1].",
+        ] {
+            let badges = verify_answer(added, &sources, Lang::En);
+            assert_eq!(
+                kinds(&badges),
+                vec!["number_wording"],
+                "{added}: {badges:?}"
+            );
+        }
+        // The same wording, digits for words, or no unit at all: nothing to flag.
+        for same in [
+            "Keep the dough at eighteen degrees [1].",
+            "Keep the dough at 18 degrees overnight [1].",
+            "The dough stays at 18 [1].",
+            "Eighteen degrees is the target [1].",
+        ] {
+            let badges = verify_answer(same, &sources, Lang::En);
+            assert!(badges.is_empty(), "{same}: {badges:?}");
+        }
+    }
+
+    #[test]
+    fn the_badge_quotes_the_passage_past_the_next_number() {
+        // Answer eval 24 Dec (en-pr-acr): the passage names the value in a comparison.
+        let sources = vec![lang_src(
+            1,
+            "en",
+            "One test compared twelve and fifteen dollars, so we stayed at twelve.",
+        )];
+        let badges = verify_answer("It is twelve dollars per month [1].", &sources, Lang::En);
+        assert_eq!(kinds(&badges), vec!["number_wording"], "{badges:?}");
+        assert_eq!(
+            badges[0].detail,
+            "The answer says \"twelve dollars per month\", but the quoted lines say \"twelve and fifteen dollars\". Check the wording next to the number."
+        );
+    }
+
+    #[test]
+    fn number_words_and_digits_are_the_same_value() {
+        let sources = vec![lang_src(
+            1,
+            "en",
+            "Use five hundred grams of flour and three hundred seventy-five grams of water. That is 75% hydration, rested for forty-five minutes.",
+        )];
+        let ok = verify_answer(
+            "Use 500 grams of flour and 375 g of water [1]. It is seventy-five percent hydration, rested 45 minutes [1].",
+            &sources,
+            Lang::En,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+        let changed = verify_answer("Use six hundred grams of flour [1].", &sources, Lang::En);
+        assert_eq!(kinds(&changed), vec!["number_not_found"]);
+        assert_eq!(changed[0].value.as_deref(), Some("six hundred"));
+    }
+
+    #[test]
+    fn greek_units_and_number_words() {
+        let sources = vec![lang_src(
+            1,
+            "el",
+            "Η θερμοκρασία ήταν δεκαοχτώ βαθμούς όλη τη νύχτα.",
+        )];
+        let ok = verify_answer(
+            "Η θερμοκρασία ήταν 18 βαθμούς όλη τη νύχτα [1].",
+            &sources,
+            Lang::El,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+        let badges = verify_answer(
+            "Η θερμοκρασία ήταν δεκαοκτώ βαθμούς Κελσίου [1].",
+            &sources,
+            Lang::El,
+        );
+        assert_eq!(kinds(&badges), vec!["number_wording"], "{badges:?}");
+        assert!(badges[0]
+            .detail
+            .starts_with("Η απάντηση λέει «δεκαοκτώ βαθμούς Κελσίου», αλλά οι γραμμές που παρατίθενται λένε «δεκαοχτώ βαθμούς όλη τη»"));
+        // A Greek answer over an English passage: units are not compared across languages,
+        // and the value still matches.
+        let english = vec![lang_src(1, "en", "It was eighteen degrees all night.")];
+        let across = verify_answer(
+            "Η θερμοκρασία ήταν 18 βαθμούς Κελσίου όλη τη νύχτα [1].",
+            &english,
+            Lang::El,
+        );
+        assert!(across.is_empty(), "{across:?}");
+        let percent = vec![lang_src(
+            1,
+            "el",
+            "Τα έσοδα αυξήθηκαν τρία κόμμα πέντε τοις εκατό.",
+        )];
+        let ok = verify_answer("Τα έσοδα αυξήθηκαν 3,5% [1].", &percent, Lang::El);
+        assert!(ok.is_empty(), "{ok:?}");
+    }
+
+    #[test]
+    fn a_bound_or_sign_added_before_a_number_is_flagged() {
+        let sources = vec![
+            lang_src(
+                1,
+                "en",
+                "There were 300 buyers. Teams with over 10 people get 15% off.",
+            ),
+            lang_src(2, "el", "Οι ομάδες με 10 άτομα παίρνουν έκπτωση."),
+        ];
+        let badges = verify_answer("There were more than 300 buyers [1].", &sources, Lang::En);
+        assert_eq!(kinds(&badges), vec!["number_wording"], "{badges:?}");
+        assert_eq!(badges[0].value.as_deref(), Some("more than 300"));
+        // "more than" for the passage's "over" is the same bound.
+        let ok = verify_answer(
+            "Teams with more than 10 people get 15% off [1].",
+            &sources,
+            Lang::En,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+        let greek = verify_answer(
+            "Οι ομάδες με πάνω από 10 άτομα παίρνουν έκπτωση [2].",
+            &sources,
+            Lang::El,
+        );
+        assert_eq!(kinds(&greek), vec!["number_wording"], "{greek:?}");
+        let sign = verify_answer("It was -300 at the end [1].", &sources, Lang::En);
+        assert_eq!(kinds(&sign), vec!["number_wording"], "{sign:?}");
+    }
+
+    #[test]
+    fn a_cited_sentence_the_passage_does_not_contain_is_flagged() {
+        let diet = vec![lang_src(
+            1,
+            "el",
+            "[00:41] Speaker 1: Τέσσερις κουταλιές ελαιόλαδο την ημέρα είναι λογική ποσότητα.\n[00:54] Speaker 1: Τα όσπρια καλό είναι να τρώγονται δύο με τρεις φορές την εβδομάδα.",
+        )];
+        // Answer eval 24 Dec (el-di-var): fluent, cited, and not in the passage.
+        let made_up = verify_answer(
+            "Το πρόγραμμα του διαδρόμου είναι ένα μοναδικό και ανεξάρτητο σύστημα που λειτουργεί με βάση την ελεύθερη αγορά και την ευρωπαϊκή νομοθεσία [1].",
+            &diet,
+            Lang::El,
+        );
+        assert_eq!(kinds(&made_up), vec!["unsupported"], "{made_up:?}");
+        assert!(made_up[0]
+            .detail
+            .starts_with("Αυτή η πρόταση δεν υπάρχει στο απόσπασμα που αναφέρει: «Το πρόγραμμα"));
+        // A paraphrase of the passage, a short sentence, or an answer in another language is
+        // not flagged.
+        for fine in [
+            "Τα όσπρια καλό είναι να μπαίνουν στο τραπέζι δύο με τρεις φορές κάθε εβδομάδα [1].",
+            "Αυτό ισχύει [1].",
+        ] {
+            let badges = verify_answer(fine, &diet, Lang::El);
+            assert!(badges.is_empty(), "{fine}: {badges:?}");
+        }
+        let english = verify_answer(
+            "Legumes are best eaten two to three times a week, according to the speaker [1].",
+            &diet,
+            Lang::En,
+        );
+        assert!(english.is_empty(), "{english:?}");
+        let sources = vec![lang_src(
+            1,
+            "en",
+            "We charge 20 euros per seat for small teams.",
+        )];
+        let invented = verify_answer(
+            "The company plans an office in Berlin and hires twelve engineers next spring [1].",
+            &sources,
+            Lang::En,
+        );
+        assert_eq!(
+            kinds(&invented),
+            vec!["number_not_found", "unsupported"],
+            "{invented:?}"
+        );
+    }
+
+    #[test]
+    fn ordinary_words_after_numbers_are_not_units() {
+        let sources = vec![lang_src(
+            1,
+            "en",
+            "Speaker 1: The price is 20 euros a seat for small teams. Buyers were 300.",
+        )];
+        for answer in [
+            "Speaker 1 says the price is 20 euros per seat [1].",
+            "There were 300 buyers in total [1].",
+            "The price is €20 per seat [1].",
+            "Speaker 1 explained it [1].",
+        ] {
+            let badges = verify_answer(answer, &sources, Lang::En);
+            assert!(badges.is_empty(), "{answer}: {badges:?}");
+        }
     }
 }

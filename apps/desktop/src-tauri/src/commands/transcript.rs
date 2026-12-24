@@ -1,7 +1,9 @@
 //! Transcripts: list, details, read (whole or a range), retitle and delete. Text is verbatim.
+//! Errors follow the language setting (see `library::localized`).
 
 use msd_types::api::{ReadRange, Segment, Transcript, TranscriptText};
 
+use crate::commands::library::localized;
 use crate::setup::engine;
 
 fn busy() -> String {
@@ -17,20 +19,24 @@ fn required(id: Option<String>) -> Result<String, String> {
 /// Transcripts of one library (id or name), or all of them, ordered by title.
 #[tauri::command(async)]
 pub fn transcript_list(library: Option<String>) -> Result<Vec<Transcript>, String> {
-    engine()
-        .lock()
-        .map_err(|_| busy())?
-        .transcripts(library.as_deref())
+    localized((|| {
+        engine()
+            .lock()
+            .map_err(|_| busy())?
+            .transcripts(library.as_deref())
+    })())
 }
 
 #[tauri::command(async)]
 pub fn transcript_get(id: Option<String>) -> Result<Transcript, String> {
-    let id = required(id)?;
-    engine()
-        .lock()
-        .map_err(|_| busy())?
-        .transcript(&id)?
-        .ok_or_else(|| "This transcript is no longer in your library.".to_string())
+    localized((|| {
+        let id = required(id)?;
+        engine()
+            .lock()
+            .map_err(|_| busy())?
+            .transcript(&id)?
+            .ok_or_else(|| "This transcript is no longer in your library.".to_string())
+    })())
 }
 
 /// Set the title (an empty title restores the one from the file).
@@ -39,14 +45,16 @@ pub fn transcript_update_meta(
     id: Option<String>,
     title: Option<String>,
 ) -> Result<Transcript, String> {
-    let id = required(id)?;
-    let title = title
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
-    engine()
-        .lock()
-        .map_err(|_| busy())?
-        .set_transcript_title(&id, title.as_deref())
+    localized((|| {
+        let id = required(id)?;
+        let title = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        engine()
+            .lock()
+            .map_err(|_| busy())?
+            .set_transcript_title(&id, title.as_deref())
+    })())
 }
 
 /// Segments for the reader. Optional range: `from_ms`/`to_ms` or `from_idx`/`to_idx`.
@@ -58,24 +66,28 @@ pub fn transcript_read(
     from_idx: Option<u32>,
     to_idx: Option<u32>,
 ) -> Result<Vec<Segment>, String> {
-    let id = required(id)?;
-    let range = ReadRange {
-        from_ms,
-        to_ms,
-        from_idx,
-        to_idx,
-        max_chars: None,
-    };
-    let text: TranscriptText = engine()
-        .lock()
-        .map_err(|_| busy())?
-        .read_transcript_range(&id, &range)?;
-    Ok(text.segments)
+    localized((|| {
+        let id = required(id)?;
+        let range = ReadRange {
+            from_ms,
+            to_ms,
+            from_idx,
+            to_idx,
+            max_chars: None,
+        };
+        let text: TranscriptText = engine()
+            .lock()
+            .map_err(|_| busy())?
+            .read_transcript_range(&id, &range)?;
+        Ok(text.segments)
+    })())
 }
 
 /// Delete from every index, the vectors and the source copy. Returns false for unknown ids.
 #[tauri::command(async)]
 pub fn transcript_delete(id: Option<String>) -> Result<bool, String> {
-    let id = required(id)?;
-    engine().lock().map_err(|_| busy())?.delete_transcript(&id)
+    localized((|| {
+        let id = required(id)?;
+        engine().lock().map_err(|_| busy())?.delete_transcript(&id)
+    })())
 }

@@ -149,6 +149,9 @@ jobs:
           $runtime = Get-ChildItem "$env:MSD_STAGE\runtime" -Directory | Select-Object -First 1
           "MSD_RUNTIME_STAGE=$($runtime.FullName)" >> $env:GITHUB_ENV
 
+      - name: Runtime dependency gate (every DLL the shipped runtime imports is a system DLL or next to it)
+        run: node scripts/release/runtime-gate.mjs deps --dir $env:MSD_RUNTIME_STAGE --vcredist require
+
       - name: Third-party notices and licence gate
         run: >
           node scripts/release/third-party-notices.mjs

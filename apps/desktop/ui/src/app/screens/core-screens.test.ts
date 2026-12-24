@@ -132,7 +132,7 @@ describe("Onboarding: Ask your library", () => {
 
 describe("Settings sections", () => {
   it("lists every section of 6.8 once, with Advanced holding model selection", () => {
-    expect(SECTIONS).toEqual(["general", "answers", "storage", "network", "privacy", "help", "advanced", "about"]);
+    expect(SECTIONS).toEqual(["general", "updates", "answers", "storage", "network", "privacy", "help", "advanced", "about"]);
     expect(new Set(SECTIONS).size).toBe(SECTIONS.length);
     expect(isSettingsSection("advanced")).toBe(true);
     expect(isSettingsSection("models")).toBe(false);
