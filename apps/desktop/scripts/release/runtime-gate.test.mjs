@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { compareVersions, peFileVersion, peImports, peLinkerVersion, vcRuntimeFloor } from "./peimports.mjs";
-import { dependencyGate, DESKTOP, flagsFromRust, helpFlags, isSystemDll, roleArgs, serverFilesFromRust } from "./runtime-gate.mjs";
+import { dependencyGate, DESKTOP, flagsFromRust, helpFlags, isSystemDll, parseTasklist, roleArgs, serverFilesFromRust } from "./runtime-gate.mjs";
 import { tinyGguf, tinyVocab } from "./tiny-gguf.mjs";
 
 /** A minimal PE32+ image: one section holding an import table and a delay-load table. */
@@ -166,6 +166,15 @@ function fakeVersioned(version, at = 0x40) {
   buf.writeUInt32LE(((c << 16) | d) >>> 0, at + 12);
   return buf;
 }
+
+test("tasklist rows name the CPU backend each llama-server loaded", () => {
+  const rows = parseTasklist('"llama-server.exe","35004","ggml-cpu-icelake.dll"\r\n"llama-server.exe","13836","ggml-cpu-sandybridge.dll"\r\nINFO: No tasks are running which match the specified criteria.\r\n');
+  assert.deepEqual(rows, [
+    { image: "llama-server.exe", pid: 35004, rest: ["ggml-cpu-icelake.dll"] },
+    { image: "llama-server.exe", pid: 13836, rest: ["ggml-cpu-sandybridge.dll"] },
+  ]);
+  assert.deepEqual(parseTasklist(""), []);
+});
 
 test("PE file and linker versions, and the VC++ runtime floor", () => {
   assert.equal(peFileVersion(fakeVersioned("14.52.37029.0")), "14.52.37029.0");

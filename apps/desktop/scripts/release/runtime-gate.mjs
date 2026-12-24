@@ -237,8 +237,37 @@ function copyDir(from, to) {
   }
 }
 
-/** Runs one role. Returns { role, ok, detail, stderrTail, ms }. */
-export async function smokeRole(role, { exe, model, sde, sdeCpu, timeoutMs = 120000, env = {} }) {
+/** Parses `tasklist /fo csv /nh` rows ("image","pid",…) into { image, pid, rest: [cells] }. */
+export function parseTasklist(text) {
+  const rows = [];
+  for (const line of String(text).split(/\r?\n/)) {
+    const cells = [...line.matchAll(/"([^"]*)"/g)].map((m) => m[1]);
+    if (cells.length >= 2 && /^\d+$/.test(cells[1])) rows.push({ image: cells[0], pid: Number(cells[1]), rest: cells.slice(2) });
+  }
+  return rows;
+}
+
+/** PIDs of the llama-server.exe processes running now (tasklist, read only). */
+export function llamaServerPids() {
+  const res = spawnSync("tasklist", ["/fi", "imagename eq llama-server.exe", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true });
+  return new Set(parseTasklist(res.stdout || "").map((r) => r.pid));
+}
+
+/**
+ * The ggml-cpu-*.dll that llama-server processes started after `before` have loaded, from
+ * `tasklist /m` (read only). It needs no extra logging: verbose logging under Intel SDE reaches
+ * a vcruntime140 AVX-512 path the host CPU reports, which SDE then flags for the emulated chip.
+ */
+export function cpuBackendModules(before) {
+  const res = spawnSync("tasklist", ["/m", "ggml-cpu*", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true });
+  return parseTasklist(res.stdout || "")
+    .filter((r) => r.image.toLowerCase() === "llama-server.exe" && !before.has(r.pid))
+    .flatMap((r) => r.rest.join(",").split(",").map((m) => m.trim()).filter(Boolean));
+}
+
+/** Runs one role. Returns { role, ok, detail, stderrTail, ms, cpuModules }. */
+export async function smokeRole(role, { exe, model, sde, sdeCpu, timeoutMs = 120000, env = {}, probeCpu = false }) {
+  const before = probeCpu ? llamaServerPids() : new Set();
   const port = await freePort();
   const key = `smoke-${Math.random().toString(36).slice(2)}`;
   const args = roleArgs(role, { model, port, key });
@@ -268,7 +297,9 @@ export async function smokeRole(role, { exe, model, sde, sdeCpu, timeoutMs = 120
     }
     const unauthorized = await fetch(`http://127.0.0.1:${port}/v1/models`);
     if (unauthorized.status !== 401) throw new Error(`a request without the API key got HTTP ${unauthorized.status}, not 401`);
-    return { role, ok: true, detail, ms: Date.now() - started, log: stderr, stderrTail: stderr.split(/\r?\n/).filter(Boolean).slice(-6) };
+    // While it still runs: which CPU backend variant it loaded.
+    const cpuModules = probeCpu ? cpuBackendModules(before) : [];
+    return { role, ok: true, detail, ms: Date.now() - started, log: stderr, cpuModules, stderrTail: stderr.split(/\r?\n/).filter(Boolean).slice(-6) };
   } catch (err) {
     return { role, ok: false, detail: err.message, ms: Date.now() - started, log: stderr, stderrTail: stderr.split(/\r?\n/).filter(Boolean).slice(-15) };
   } finally {
@@ -341,19 +372,18 @@ async function main() {
     const sde = arg("sde");
     const sdeCpu = arg("sde-cpu", "snb");
     const expectCpu = arg("expect-cpu");
-    // b13465 logs "load_backend: loaded CPU backend from …ggml-cpu-<variant>.dll" only at
-    // verbosity 4; the environment variable keeps the flags exactly the ones msd-runtime passes.
-    const env = expectCpu ? { LLAMA_ARG_LOG_VERBOSITY: "4" } : {};
     let ok = true;
     for (const role of (arg("roles", "chat,embed")).split(",")) {
-      const r = await smokeRole(role, { exe, model, sde, sdeCpu, env, timeoutMs: Number(arg("timeout-s", sde ? 900 : 120)) * 1000 });
+      const r = await smokeRole(role, { exe, model, sde, sdeCpu, probeCpu: Boolean(expectCpu), timeoutMs: Number(arg("timeout-s", sde ? 900 : 120)) * 1000 });
       console.log(`${r.ok ? "PASS" : "FAIL"} ${role}${sde ? ` under SDE -${sdeCpu}` : ""}: ${r.detail} (${(r.ms / 1000).toFixed(1)} s)`);
       for (const line of r.stderrTail) console.log(`    ${line}`);
       if (r.ok && expectCpu) {
-        const backend = r.log.split(/\r?\n/).filter((l) => /loaded CPU backend|ggml-cpu-/i.test(l));
-        for (const line of backend.slice(0, 4)) console.log(`    backend: ${line.trim()}`);
-        if (!new RegExp(expectCpu, "i").test(backend.join("\n"))) {
-          console.log(`FAIL ${role}: the server log does not show the ${expectCpu} CPU backend`);
+        // The loaded ggml-cpu-<variant>.dll (tasklist /m), not a log line: b13465 logs the backend
+        // only at verbosity 4, and verbose logging under SDE trips a host-only vcruntime path.
+        console.log(`    cpu backend loaded: ${r.cpuModules.join(", ") || "(none found)"}`);
+        const want = new RegExp(`^ggml-cpu-(${expectCpu})\\.dll$`, "i");
+        if (!r.cpuModules.length || !r.cpuModules.every((m) => want.test(m))) {
+          console.log(`FAIL ${role}: llama-server did not load the ${expectCpu} CPU backend`);
           r.ok = false;
         }
       }

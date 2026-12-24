@@ -108,13 +108,18 @@ pub fn adopt(child: &Child) -> std::io::Result<()> {
 }
 
 /// Creation flags for runtime children: no console window, and the given priority class.
+/// Foreground children name NORMAL_PRIORITY_CLASS explicitly: without a class flag Windows gives
+/// a child the class of a parent that runs at Idle or BelowNormal, and answers keep normal
+/// priority whatever started the app (seen with a lowered test runner on CI).
 #[cfg(windows)]
 pub fn creation_flags(background: bool) -> u32 {
-    use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, NORMAL_PRIORITY_CLASS,
+    };
     if background {
         CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
     } else {
-        CREATE_NO_WINDOW
+        CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS
     }
 }
 

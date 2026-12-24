@@ -94,6 +94,12 @@ jobs:
       - name: Runtime dependency gate (VC++ DLLs required next to llama-server.exe)
         run: node scripts/release/runtime-gate.mjs deps --dir $env:MSD_RUNTIME_STAGE --vcredist require
 
+      - name: WebView2 debugging port by machine policy (throw-away runner)
+        # The job runs elevated, and there WebView2 started the app's browser without the
+        # --remote-debugging-port from WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS. One port for every
+        # harness below (they run one at a time).
+        run: pwsh -NoProfile -File tests/e2e-native/tools/ci-webview2-port.ps1 -Port 9333
+
       - name: Install smoke test (fake profile, test data root)
         run: |
           pwsh -NoProfile -File scripts/release/smoke-install.ps1 -Installer $env:MSD_INSTALLER `
@@ -122,8 +128,8 @@ jobs:
           $n = "$env:MSD_INSTALLERS\MuteScroll-Desktop-0.1.1-setup.exe"
           $failed = @()
           pwsh -NoProfile -File tests/installer/silent.ps1 -Installer $n -Root $env:MSD_SUITE; if ($LASTEXITCODE -ne 0) { $failed += "silent" }
-          pwsh -NoProfile -File tests/installer/uninstall-keep-data.ps1 -Installer $n -Root $env:MSD_SUITE; if ($LASTEXITCODE -ne 0) { $failed += "uninstall-keep-data" }
-          pwsh -NoProfile -File tests/installer/downgrade.ps1 -Older $n1 -Newer $n -Root $env:MSD_SUITE; if ($LASTEXITCODE -ne 0) { $failed += "downgrade" }
+          pwsh -NoProfile -File tests/installer/uninstall-keep-data.ps1 -Installer $n -Root $env:MSD_SUITE -DebugPort 9333; if ($LASTEXITCODE -ne 0) { $failed += "uninstall-keep-data" }
+          pwsh -NoProfile -File tests/installer/downgrade.ps1 -Older $n1 -Newer $n -Root $env:MSD_SUITE -DebugPort 9333; if ($LASTEXITCODE -ne 0) { $failed += "downgrade" }
           if ($failed) { throw "failed: $($failed -join ', ')" }
 
       - name: Upgrade while an assistant holds the bridge (four runs, R3-N2)
@@ -132,7 +138,7 @@ jobs:
           $n = "$env:MSD_INSTALLERS\MuteScroll-Desktop-0.1.1-setup.exe"
           foreach ($run in 1..4) {
             Write-Host "==> upgrade-locked run $run"
-            pwsh -NoProfile -File tests/installer/upgrade-locked.ps1 -Older $n1 -Newer $n -Root "$env:MSD_SUITE\upgrade-$run"
+            pwsh -NoProfile -File tests/installer/upgrade-locked.ps1 -Older $n1 -Newer $n -Root "$env:MSD_SUITE\upgrade-$run" -DebugPort 9333
             if ($LASTEXITCODE -ne 0) { throw "upgrade-locked run $run failed" }
           }
 
