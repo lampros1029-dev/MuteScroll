@@ -42,13 +42,17 @@ jobs:
       RELEASE_TAG: ${{ inputs.tag }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
-      MSD_STAGE: ${{ runner.temp }}\msd-stage
-      MSD_SIGN_LOG: ${{ runner.temp }}\msd-signatures.log
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
+
+      # The runner context is not available in job-level env, so the staging paths are set here.
+      - name: Set staging paths
+        run: |
+          "MSD_STAGE=$env:RUNNER_TEMP\msd-stage" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MSD_SIGN_LOG=$env:RUNNER_TEMP\msd-signatures.log" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Check the tag and version
         run: |
