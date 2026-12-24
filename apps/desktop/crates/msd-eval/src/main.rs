@@ -3,6 +3,7 @@
 //! ```text
 //! msd-eval run   [--fixtures DIR] [--embed-url http://127.0.0.1:PORT | --llama-server EXE --embed-model GGUF]
 //!                [--model-id NAME] [--md OUT.md] [--json OUT.json]
+//! msd-eval run   ... --pool POOL.json   (top-5 files of every system per question, for judging)
 //! msd-eval bench [--dir DIR] [--chunks 100000] [--queries 300] [--json OUT.json]
 //! ```
 
@@ -134,6 +135,16 @@ fn run(args: &[String]) -> Result<(), String> {
             );
         }
         return Ok(());
+    }
+    if let Some(out) = arg(args, "--pool") {
+        let pooled = msd_eval::pool(&root, embedder)?;
+        let files: usize = pooled.iter().map(|q| q.files.len()).sum();
+        println!(
+            "{} questions, {files} question-file pairs to judge",
+            pooled.len()
+        );
+        let json = serde_json::to_string_pretty(&pooled).map_err(|e| e.to_string())?;
+        return std::fs::write(&out, json).map_err(|e| e.to_string());
     }
     let gold = load_gold(&root)?;
     let reports = run_all(&root, embedder)?;

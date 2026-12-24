@@ -90,7 +90,12 @@ try {
   Check "2. the app was closed for the upgrade" (-not (Get-Process -Id $app.Id -ErrorAction SilentlyContinue))
   $stillRunning = @(Get-Process -Id $bridgeProc.Id -ErrorAction SilentlyContinue).Count -eq 1
   Check "2. the installer did not end the held bridge" $stillRunning
-  Check "2. nor replace it in DATA_ROOT\bin" ((Get-FileHash $binBridge).Hash -eq $oldHash)
+  # Once the installer is done the held bridge may start N by itself, and N then swaps the bridge
+  # before this line runs. N renames the running copy into bin\old; an installer that wrote over
+  # the file would leave no N-1 copy there, so that is what tells the two apart.
+  $binNow = (Get-FileHash $binBridge).Hash
+  $renamed = @(Get-ChildItem (Join-Path $ctx.DataRoot "bin\old") -Filter "*.old" -ErrorAction SilentlyContinue | Where-Object { (Get-FileHash $_.FullName).Hash -eq $oldHash }).Count -ge 1
+  Check "2. nor replace it in DATA_ROOT\bin" ($binNow -eq $oldHash -or $renamed) $(if ($binNow -eq $oldHash) { "still N-1" } elseif ($renamed) { "N, started by the held bridge, already swapped it by rename" } else { "overwritten: no N-1 copy in bin\old" })
   Check "2. the N bridge differs from N-1 (else the swap cannot be tested)" ($state.BridgeHash -ne $oldHash) "N $($state.BridgeHash.Substring(0,12)), N-1 $($oldHash.Substring(0,12))"
 
   # The held bridge may already have started N headless; then this start opens its window.

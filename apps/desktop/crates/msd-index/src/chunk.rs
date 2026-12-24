@@ -10,6 +10,9 @@ use crate::identity::public_id;
 const TARGET: f64 = 220.0;
 const MIN_TOKENS: u32 = 60;
 const HARD_CAP: u32 = 400;
+/// A longer segment is split at its sentences (a transcript pasted as one paragraph), and no
+/// piece is longer than this.
+const SPLIT_OVER: u32 = 320;
 
 pub fn chunk_transcript(
     transcript_id: &str,
@@ -77,16 +80,15 @@ fn split_long_segments(
 ) -> Vec<CanonicalSegment> {
     let mut out = Vec::new();
     for segment in segments {
-        if estimate_tokens(&segment.text, language) <= HARD_CAP {
+        if estimate_tokens(&segment.text, language) <= SPLIT_OVER {
             out.push(segment.clone());
             continue;
         }
         let mut sentences = split_sentences(&segment.text);
         // Pieces still over the cap (no sentence ends, as in auto captions) split at words.
-        let piece_cap = (HARD_CAP as f64 * 0.8) as u32;
         sentences = sentences
             .into_iter()
-            .flat_map(|sentence| split_words(&sentence, piece_cap, language))
+            .flat_map(|sentence| split_words(&sentence, SPLIT_OVER, language))
             .collect();
         if sentences.len() <= 1 {
             out.push(segment.clone());
@@ -379,6 +381,32 @@ mod tests {
         assert_eq!(rejoined, format!("{} Short line two.", words.join(" ")));
         // Interpolated times stay inside the segment.
         assert!(chunks.iter().all(|c| c.start_ms.unwrap() >= 1000));
+    }
+
+    #[test]
+    fn one_paragraph_of_any_length_splits_at_sentences() {
+        // A short clip pasted as one paragraph: 330 to 400 tokens used to stay one passage.
+        for sentences in 1..120usize {
+            let text = (0..sentences)
+                .map(|i| format!("Sentence number {i} says one plain thing about the topic."))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut t = sample();
+            t.segments.truncate(1);
+            t.segments[0].text = text.clone();
+            let chunks = chunk_transcript("tr_par", &t);
+            let sizes: Vec<u32> = chunks.iter().map(|c| c.est_tokens).collect();
+            assert!(
+                sizes.iter().all(|s| *s <= HARD_CAP),
+                "{sentences}: {sizes:?}"
+            );
+            // A leftover under MIN_TOKENS joins the passage before it, so a little over is fine.
+            if estimate_tokens(&text, Some("en")) > HARD_CAP {
+                assert!(chunks.len() > 1, "{sentences}: {sizes:?}");
+            }
+            let rejoined: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(rejoined.join(" "), text, "no word is lost");
+        }
     }
 
     #[test]

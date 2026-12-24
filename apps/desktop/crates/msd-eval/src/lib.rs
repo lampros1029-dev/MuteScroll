@@ -90,11 +90,15 @@ pub struct Answer {
     pub dup5: bool,
 }
 
-/// Relevance (ULTRAPLAN 3.16): overlap ≥ 30% of the shorter interval, same file.
+/// Relevance (ULTRAPLAN 3.16): overlap ≥ 30% of the shorter interval, same file. A gold span with
+/// `end <= start` names the whole file: transcripts without timestamps have no interval to overlap.
 pub fn relevant(hit: &ScoredHit, gold: &[GoldSpan]) -> bool {
     gold.iter().any(|span| {
         if span.file != hit.file {
             return false;
+        }
+        if span.end <= span.start {
+            return true;
         }
         let overlap = (hit.end_s.min(span.end) - hit.start_s.max(span.start)).max(0.0);
         let shorter = (hit.end_s - hit.start_s)
@@ -532,6 +536,51 @@ pub fn run_all(
     Ok(reports)
 }
 
+/// The files each system returns in its top 5 for one question, for judging (pooling): a judge
+/// sees the union without knowing which system found what, so the gold favours none of them.
+#[derive(Debug, Clone, Serialize)]
+pub struct PooledQuestion {
+    pub qid: String,
+    pub query: String,
+    pub files: Vec<String>,
+}
+
+/// Top-5 union of S1-raw, S3-raw (with an embedder) and B0-lite, in file-name order.
+pub fn pool(
+    root: &Path,
+    embedder: Option<Arc<dyn Embedder>>,
+) -> Result<Vec<PooledQuestion>, String> {
+    let gold = load_gold(root)?;
+    let s1 = FixtureEngine::build(root, None, no_floor())?;
+    let s3 = match embedder {
+        Some(embedder) => {
+            let built = FixtureEngine::build(root, Some(embedder), no_floor())?;
+            built.engine.embed_pending()?;
+            Some(built)
+        }
+        None => None,
+    };
+    let b0 = baseline::TrigramBaseline::build(root)?;
+    Ok(gold
+        .questions
+        .iter()
+        .map(|q| {
+            let mut answers = vec![s1.answer(q), b0.answer(q)];
+            answers.extend(s3.as_ref().map(|s| s.answer(q)));
+            let files: std::collections::BTreeSet<String> = answers
+                .into_iter()
+                .flat_map(|a| a.hits.into_iter().take(5).map(|h| h.file))
+                .filter(|f| !f.is_empty())
+                .collect();
+            PooledQuestion {
+                qid: q.qid.clone(),
+                query: q.query.clone(),
+                files: files.into_iter().collect(),
+            }
+        })
+        .collect())
+}
+
 /// Markdown table for the results document.
 pub fn markdown(reports: &[SystemReport], gold: &GoldSet) -> String {
     let mut out = String::new();
@@ -674,6 +723,21 @@ mod tests {
                 end_s: 60.0
             },
             &gold
+        ));
+        // Untimed transcripts: a gold span without a length names the whole file, only that file.
+        let whole = vec![GoldSpan {
+            file: "a.txt".into(),
+            start: 0.0,
+            end: 0.0,
+        }];
+        assert!(relevant(&hit(0.0, 0.0), &whole));
+        assert!(!relevant(
+            &ScoredHit {
+                file: "b.txt".into(),
+                start_s: 0.0,
+                end_s: 0.0
+            },
+            &whole
         ));
     }
 
