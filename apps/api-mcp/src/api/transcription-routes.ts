@@ -60,10 +60,13 @@ export async function getTranscription(req: IncomingMessage, res: ServerResponse
   sendJobState(res, job);
 }
 
-/** DELETE /v1/transcriptions/:job_id. Running jobs cannot be deleted yet. */
+/** DELETE /v1/transcriptions/:job_id. Running jobs cannot be deleted yet. OAuth connectors cannot delete. */
 export async function deleteTranscription(req: IncomingMessage, res: ServerResponse, ctx: AppContext, jobId: string): Promise<void> {
   const requester = await identify(req, res, ctx, { allowSession: true });
   requireCsrf(req, requester);
+  if (requester.kind === "account" && requester.oauthScope !== undefined) {
+    throw new ApiError(403, "insufficient_scope", "This connection cannot delete transcriptions.");
+  }
   const outcome = await ctx.service.deleteJob(jobId, viewerOf(callerOf(requester)));
   switch (outcome) {
     case "deleted":
