@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// The compiled-in public key (minisign `RW…` line). The placeholder keeps the check off until
-/// the operator makes the manifest key (D16). Tests never put a key here; they pass their own.
-pub const PUBLIC_KEY_SLOT: &str = "MANIFEST_MINISIGN_PUBLIC_KEY_PENDING_OPERATOR_D16";
+/// The compiled-in public key (minisign `RW…` line), made with the operator's yes on 24 December
+/// 2026 (D16). The private half is offline with the operator; changing this line cuts installed
+/// apps off from their manifest. Tests never put a key here; they pass their own.
+pub const PUBLIC_KEY_SLOT: &str = "RWTEOP0OQlBa/60QU/p2LMy6toZwyHiOkCl5rn4NuUSMTLIN1cMEhj4U";
 pub const MANIFEST_URL: &str = "https://mutescroll.xyz/desktop/components.json";
 pub const SIGNATURE_URL: &str = "https://mutescroll.xyz/desktop/components.json.minisig";
 /// Largest manifest or signature accepted.
@@ -372,22 +373,25 @@ mod tests {
         r#"{"schema":1,"issued_at":"2026-12-24T09:00:00Z","expires":"2027-03-24T09:00:00Z"}"#;
 
     #[test]
-    fn the_compiled_slot_is_the_placeholder_so_the_check_is_off() {
-        assert!(!key_configured(PUBLIC_KEY_SLOT));
+    fn the_compiled_slot_is_the_operators_key_and_refuses_any_other_signer() {
+        assert!(key_configured(PUBLIC_KEY_SLOT));
         let key = KeyPair::generate().unwrap();
         let (bytes, sig) = signed(&key, BASE);
-        assert_eq!(
+        assert!(matches!(
             verify(&bytes, &sig, PUBLIC_KEY_SLOT),
+            Err(ManifestError::BadSignature(_))
+        ));
+        // Without a key nothing is accepted.
+        assert!(!key_configured("KEY_PENDING"));
+        assert_eq!(
+            verify(&bytes, &sig, "KEY_PENDING"),
             Err(ManifestError::NoKey)
         );
-        assert!(key_configured(&key.public_key_base64()));
-        // The updater key slot in tauri.conf.json is a different, still-pending key.
+        // The updater key in tauri.conf.json (base64 of its .pub file) is a different key.
         let conf: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
-        assert_ne!(
-            conf["plugins"]["updater"]["pubkey"].as_str().unwrap(),
-            key.public_key_base64()
-        );
+        let updater = conf["plugins"]["updater"]["pubkey"].as_str().unwrap();
+        assert!(!updater.contains(PUBLIC_KEY_SLOT) && !updater.contains("PENDING"));
     }
 
     #[test]

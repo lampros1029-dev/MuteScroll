@@ -79,10 +79,9 @@ jobs:
           ES_USERNAME: ${{ secrets.ES_USERNAME }}
           ES_CERT_THUMBPRINT: ${{ secrets.ES_CERT_THUMBPRINT }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
         run: |
           $esigner = [bool]($env:ES_USERNAME -and $env:ES_CERT_THUMBPRINT)
-          $updater = [bool]($env:TAURI_SIGNING_PRIVATE_KEY -and $env:TAURI_UPDATER_PUBKEY)
+          $updater = [bool]$env:TAURI_SIGNING_PRIVATE_KEY
           "has_esigner=$($esigner.ToString().ToLower())" >> $env:GITHUB_OUTPUT
           "has_updater_key=$($updater.ToString().ToLower())" >> $env:GITHUB_OUTPUT
           Write-Host "Authenticode signing: $esigner. Updater artifacts: $updater."
@@ -134,14 +133,14 @@ jobs:
           "MSD_VC_REDIST=$crt" >> $env:GITHUB_ENV
 
       - name: Prepare the bundle (runtime, bridge, overlay)
-        env:
-          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        # The public key is the one in tauri.conf.json, so it cannot drift from the app's.
         run: |
+          $pubkey = (Get-Content src-tauri\tauri.conf.json -Raw | ConvertFrom-Json).plugins.updater.pubkey
           $prep = @("scripts/release/prepare-bundle.mjs", "--stage", $env:MSD_STAGE, "--target-dir", "target",
             "--runtime-zip", $env:MSD_RUNTIME_ZIP, "--vc-redist-dir", $env:MSD_VC_REDIST,
             "--notices", "$env:MSD_STAGE\THIRD_PARTY_NOTICES.txt", "--require-runtime")
           if ("${{ steps.secrets.outputs.has_esigner }}" -eq "true") { $prep += @("--sign-script", "scripts/release/sign.ps1") }
-          if ("${{ steps.secrets.outputs.has_updater_key }}" -eq "true") { $prep += @("--updater-pubkey", $env:TAURI_UPDATER_PUBKEY) }
+          if ("${{ steps.secrets.outputs.has_updater_key }}" -eq "true") { $prep += @("--updater-pubkey", $pubkey) }
           node @prep
           $runtime = Get-ChildItem "$env:MSD_STAGE\runtime" -Directory | Select-Object -First 1
           "MSD_RUNTIME_STAGE=$($runtime.FullName)" >> $env:GITHUB_ENV

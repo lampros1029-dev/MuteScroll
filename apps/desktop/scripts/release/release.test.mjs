@@ -425,7 +425,7 @@ test("bundle config: per-user NSIS, English and Greek, branded art, no updater a
   const c = conf();
   const b = c.bundle;
   assert.deepEqual(b.targets, ["nsis"]);
-  assert.equal(b.createUpdaterArtifacts, false, "stays off until the operator creates signing keys (D16)");
+  assert.equal(b.createUpdaterArtifacts, false, "off in the base config: a local build has no private key; the release overlay turns it on");
   assert.equal(b.externalBin, undefined, "externalBin only in the release overlay, else every cargo build needs the bridge");
   assert.equal(b.windows.webviewInstallMode.type, "embedBootstrapper");
   const n = b.windows.nsis;
@@ -444,7 +444,7 @@ test("bundle config: per-user NSIS, English and Greek, branded art, no updater a
   }
 });
 
-test("updater: mutescroll.xyz first, GitHub fallback, signed versions, no real key yet", () => {
+test("updater: mutescroll.xyz first, GitHub fallback, signed versions, the operator's key", () => {
   const u = conf().plugins.updater;
   assert.deepEqual(u.endpoints, [
     "https://mutescroll.xyz/desktop/latest.json",
@@ -452,7 +452,12 @@ test("updater: mutescroll.xyz first, GitHub fallback, signed versions, no real k
   ]);
   assert.equal(u.requireSignedVersion, true);
   assert.equal(u.windows.installMode, "passive");
-  assert.match(u.pubkey, /PENDING/, "placeholder until the operator generates keys (D16)");
+  // The public half only: base64 of a minisign .pub file whose key line starts with RW (D16).
+  const pub = Buffer.from(u.pubkey, "base64").toString("utf8");
+  assert.match(pub, /^untrusted comment: minisign public key: [0-9A-F]{16}\nRW[A-Za-z0-9+/=]{54}\n?$/);
+  const slot = /PUBLIC_KEY_SLOT: &str = "(RW[A-Za-z0-9+/=]{54})"/.exec(readFileSync(D("src-tauri", "src", "manifest.rs"), "utf8"))?.[1];
+  assert.ok(slot, "the manifest key is in its slot");
+  assert.ok(!pub.includes(slot), "the updater and manifest keys are two different keys");
 });
 
 test("release overlay adds the runtime, notices and bridge without dropping base resources", () => {

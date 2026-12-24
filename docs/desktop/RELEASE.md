@@ -1,6 +1,6 @@
 # MuteScroll Desktop: installer, updater and release pipeline
 
-Lane L7 `package`, 23 December 2026. Plan: `ULTRAPLAN.md` §7 (packaging), §8.4 (notices), §9.1 (installer rows). Operator gates that still hold: D5 (no certificate is bought), D16 (no signing keys or `desktop-release` environment exist), D24 (Greek strings need the operator's review), D30 (counsel reviews the EULA).
+Lane L7 `package`, 23 December 2026. Plan: `ULTRAPLAN.md` §7 (packaging), §8.4 (notices), §9.1 (installer rows). Operator gates that still hold: D5 (no certificate is bought), D16 (the two signing keys exist since 24 December 2026, private halves only with the operator; the `desktop-release` environment does not exist yet), D24 (Greek strings need the operator's review), D30 (counsel reviews the EULA).
 
 ## Files
 
@@ -99,7 +99,8 @@ Secrets and variables the operator enters in the `desktop-release` environment (
 | `ES_USERNAME`, `ES_PASSWORD`, `ES_TOTP_SECRET`, `ES_CERT_THUMBPRINT` | secrets | SSL.com eSigner Authenticode signing (D5) |
 | `DESKTOP_SIGNER_CN` | variable | the signer name `verify-signatures.ps1` requires |
 | `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secrets | updater artifact signatures |
-| `TAURI_UPDATER_PUBKEY` | variable | the matching public key, compiled into the app by the overlay |
+
+The public updater key is in `tauri.conf.json` and the public manifest key in `src-tauri/src/manifest.rs`; the workflow reads the first one from the config. The private halves are in the operator's gitignored `.secrets` as `DESKTOP_UPDATER_PRIVATE_KEY` (the value for `TAURI_SIGNING_PRIVATE_KEY`), `DESKTOP_UPDATER_PRIVATE_KEY_PASSWORD` and `DESKTOP_MANIFEST_PRIVATE_KEY_B64` (base64 of the `manifest.key` file `manifest-sign sign --key` reads). If they are lost, installed apps can never update. Debug builds check only a loopback test feed, never the public ones.
 
 Every signing step runs only when its secrets exist. The eSigner setup step is a deliberate hard stop (`throw`) until the Cloud Key Adapter install is written with the real certificate: a half-configured signer must never produce a release.
 

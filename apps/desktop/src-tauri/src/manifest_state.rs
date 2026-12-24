@@ -1,6 +1,6 @@
 //! The signed manifest this run uses: the last good cached copy at start, refreshed with each
-//! update check. Everything here is silent and off while the compiled-in key slot holds the
-//! placeholder (D16).
+//! update check. Everything here is silent and off in a debug build without a test feed, so
+//! development and CI never ask mutescroll.xyz for it.
 
 use std::io::Read;
 use std::sync::Mutex;
@@ -28,9 +28,10 @@ fn manifest_urls() -> (String, String) {
     }
 }
 
-/// The manifest check runs in this build (a real key is compiled in).
+/// The manifest check runs in this build: a key is compiled in, and a debug build has a test feed.
 pub fn enabled() -> bool {
-    manifest::key_configured(&public_key())
+    (!cfg!(debug_assertions) || crate::testseam::manifest_key_and_url().is_some())
+        && manifest::key_configured(&public_key())
 }
 
 /// Load the last good cached copy (verified again). Called once at start.
@@ -180,7 +181,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn with_the_placeholder_slot_nothing_runs_and_the_compiled_flags_apply() {
+    fn a_debug_build_without_a_test_feed_runs_nothing_and_the_compiled_flags_apply() {
         assert!(!enabled());
         load_at_start();
         refresh();

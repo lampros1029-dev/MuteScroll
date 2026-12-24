@@ -63,7 +63,7 @@
       "desktop": { "schemes": ["mutescroll-desktop"] }
     },
     "updater": {
-      "pubkey": "MINISIGN_PUBLIC_KEY_PENDING_OPERATOR_D16",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJBQUIyRkU4QTI5ODU3QzMKUldURFY1aWk2QytydXJ0NHVUMDNMYmp6ZytBWTlMaCt5Qmk1Z3hCWG9BaU5RcWdqUk51bHVRSnEK",
       "requireSignedVersion": true,
       "endpoints": [
         "https://mutescroll.xyz/desktop/latest.json",

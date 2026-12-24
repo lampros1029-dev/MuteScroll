@@ -153,6 +153,7 @@ UI amendment: starter-friendly UI. The main path has no difficult coding and no 
 ### D16. GitHub Actions environment with signing secrets
 - **Answer:** Recommended GitHub environment later.
 - **Recorded:** Yes, `desktop-release` with the operator as required reviewer; the operator enters the secrets. This is a Phase 9 item.
+- **24 December 2026:** The operator said yes to creating both key pairs (Tauri updater, component manifest) on this PC. Private halves only in gitignored `.secrets`; public halves in the app. The GitHub environment and its secrets are still open.
 - **Blocks:** P9.
 
 ### D17. Standing approval to commit and push `desktop/*`

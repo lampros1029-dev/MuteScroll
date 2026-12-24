@@ -101,11 +101,26 @@ pub fn updater_configured(section: Option<&serde_json::Value>) -> bool {
 
 /// An update feed address this build accepts: `https://` always; a loopback `http://127.0.0.1`
 /// feed only in a debug build (the native E2E harness builds with a temporary `--config` that
-/// is never committed; the shipping `tauri.conf.json` keeps its https feeds and placeholder key).
+/// is never committed; the shipping `tauri.conf.json` keeps its https feeds and real key).
 pub fn endpoint_allowed(url: &str) -> bool {
     url.starts_with("https://")
         || (cfg!(debug_assertions)
             && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")))
+}
+
+/// A debug build checks only a loopback test feed, so development and CI never ask the public
+/// feeds. A release build checks its configured feeds.
+pub fn checks_in_this_build(section: Option<&serde_json::Value>, debug: bool) -> bool {
+    !debug
+        || section
+            .and_then(|s| s.get("endpoints"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|list| {
+                !list.is_empty()
+                    && list
+                        .iter()
+                        .all(|e| e.as_str().is_some_and(|u| u.starts_with("http://")))
+            })
 }
 
 /// The feed for `source`: the configured endpoint (the first is the primary, the second the
@@ -547,8 +562,13 @@ pub fn register<R: Runtime>(app: &AppHandle<R>, safe_mode: bool, offline: bool) 
     if offline {
         tracing::info!("offline mode: update checks are off");
     }
-    if !updater_configured(app.config().plugins.0.get("updater")) {
-        tracing::info!("updater has no signing key yet; update checks are off in this build");
+    let section = app.config().plugins.0.get("updater");
+    if !updater_configured(section) {
+        tracing::info!("updater has no signing key; update checks are off in this build");
+        return;
+    }
+    if !checks_in_this_build(section, cfg!(debug_assertions)) {
+        tracing::info!("development build without a test feed: update checks are off");
         return;
     }
     let builder = match tauri_plugin_updater::Builder::new().header(
@@ -991,12 +1011,20 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_keys_keep_the_updater_off() {
+    fn the_shipping_key_turns_the_updater_on_and_placeholders_keep_it_off() {
         let conf: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
-        // Today's config (D16: no signing keys yet) must not load the updater.
-        assert!(!updater_configured(conf["plugins"].get("updater")));
+        let shipping = conf["plugins"].get("updater");
+        assert!(updater_configured(shipping), "the operator's key (D16)");
+        // A release build checks the public feeds, a development build does not.
+        assert!(checks_in_this_build(shipping, false));
+        assert!(!checks_in_this_build(shipping, true));
         assert!(!updater_configured(None));
+        let pending = json!({
+            "pubkey": "MINISIGN_PUBLIC_KEY_PENDING_AND_LONG_ENOUGH_TO_COUNT",
+            "endpoints": [PRIMARY_ENDPOINT]
+        });
+        assert!(!updater_configured(Some(&pending)));
         // The two feeds in the config are the primary and the GitHub fallback, in that order.
         assert_eq!(
             conf["plugins"]["updater"]["endpoints"],
@@ -1020,6 +1048,7 @@ mod tests {
             "endpoints": ["http://127.0.0.1:8765/latest.json"]
         });
         assert_eq!(updater_configured(Some(&loopback)), cfg!(debug_assertions));
+        assert!(checks_in_this_build(Some(&loopback), true));
         assert!(!endpoint_allowed("http://192.168.1.5:8765/latest.json"));
     }
 
