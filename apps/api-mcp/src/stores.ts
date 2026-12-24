@@ -57,8 +57,8 @@ export interface MemoryStoresOptions {
 }
 
 export function createMemoryStores(options: MemoryStoresOptions): Stores {
-  const ledger = new MemoryCreditLedger();
   const users = new MemoryUserStore();
+  const ledger = new MemoryCreditLedger(users);
   return {
     jobs: new MemoryJobStore({ ttl: options.ttl, now: options.now }),
     jobOutcomes: new MemoryJobOutcomeStore(),

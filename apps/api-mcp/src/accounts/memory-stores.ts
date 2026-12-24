@@ -1,3 +1,4 @@
+import type { MemoryPackCredits } from "../billing/memory-credit-ledger.js";
 import {
   EmailTakenError,
   type ApiKeyRecord,
@@ -11,7 +12,7 @@ import {
 } from "./types.js";
 
 /** Single-process account stores. Used when DATABASE_URL is unset; state is lost on restart. */
-export class MemoryUserStore implements UserStore {
+export class MemoryUserStore implements UserStore, MemoryPackCredits {
   private readonly byId = new Map<string, UserRecord>();
   private readonly idByEmail = new Map<string, string>();
   private readonly grants = new Map<string, { readonly userId: string; readonly kind: GrantKind }>();
@@ -113,10 +114,13 @@ export class MemoryUserStore implements UserStore {
     return true;
   }
 
-  async consumeBonus(id: string, credits: number): Promise<void> {
+  packCredits(id: string): number {
+    return this.byId.get(id)?.bonusCredits ?? 0;
+  }
+
+  takePackCredits(id: string, credits: number): void {
     const user = this.byId.get(id);
-    if (user === undefined || credits <= 0) return;
-    this.byId.set(id, { ...user, bonusCredits: Math.max(0, user.bonusCredits - credits) });
+    if (user !== undefined) this.byId.set(id, { ...user, bonusCredits: user.bonusCredits - credits });
   }
 
   async addExtraSeat(id: string): Promise<boolean> {

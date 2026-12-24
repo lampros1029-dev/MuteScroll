@@ -71,10 +71,8 @@ export interface UserStore {
   markEmailVerified(id: string, verifiedAt: number): Promise<boolean>;
   /** Deletes the user row. Related rows are removed by the caller (and by SQL cascade). */
   delete(id: string): Promise<boolean>;
-  /** Adds pack credits. False when the user does not exist. Does not change the plan. */
+  /** Adds pack credits. False when the user does not exist. Does not change the plan. The credit ledger spends them. */
   addBonusCredits(id: string, credits: number): Promise<boolean>;
-  /** Spends pack credits, never below zero. */
-  consumeBonus(id: string, credits: number): Promise<void>;
   /** Adds one extra seat. False when the user does not exist. Does not change the plan. */
   addExtraSeat(id: string): Promise<boolean>;
   /** Removes one extra seat, never below zero. */

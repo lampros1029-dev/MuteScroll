@@ -22,6 +22,7 @@ import { MediaWorkerError } from "../../src/worker/errors.js";
 import { delay, FakeWorker } from "../helpers/fake-worker.js";
 import { transcriptFixture } from "../helpers/fixtures.js";
 import { setOperator } from "../helpers/operator.js";
+import { packOf } from "../helpers/packs.js";
 
 const OCT_15 = Date.UTC(2026, 9, 15, 12);
 const DAY = 86_400_000;
@@ -57,7 +58,6 @@ describe("operator flag in the memory user store", () => {
       await users.setPassword(id, "scrypt$other");
       await users.markEmailVerified(id, OCT_15);
       await users.addBonusCredits(id, 500);
-      await users.consumeBonus(id, 1);
       await users.addExtraSeat(id);
       await users.removeExtraSeat(id);
       await users.claimGrant(`grant_${id}`, id, "pack", OCT_15);
@@ -128,22 +128,14 @@ describe("operator flag cannot be written by the application", () => {
 
 describe("Billing for an operator", () => {
   function setup(startingBonus = 0) {
-    let bonus = startingBonus;
-    let consumed = 0;
-    const ledger = new MemoryCreditLedger();
+    const packs = packOf(startingBonus);
+    const ledger = new MemoryCreditLedger(packs);
     const billing = new Billing({
       quota: new CreditQuota({ allowance: 5, windowMs: DAY, now: () => OCT_15 }),
       ledger,
       now: () => OCT_15,
-      bonus: {
-        get: async () => bonus,
-        consume: async (_userId, credits) => {
-          consumed += credits;
-          bonus = Math.max(0, bonus - credits);
-        },
-      },
     });
-    return { billing, ledger, bonus: () => bonus, consumed: () => consumed };
+    return { billing, ledger, bonus: () => packs.packCredits() };
   }
 
   /** Spends the whole monthly allowance of a free account, the state in which a member is refused. */
@@ -169,13 +161,12 @@ describe("Billing for an operator", () => {
   });
 
   it("leaves pack credits untouched however much an operator run costs", async () => {
-    const { billing, ledger, bonus, consumed } = setup(7);
+    const { billing, ledger, bonus } = setup(7);
     await spendMonthly(ledger, "usr_op");
     const outcome = await billing.hold(OPERATOR, "job_1");
     if (!outcome.ok) throw new Error("expected a hold");
     await outcome.hold.settle(40);
     expect(bonus()).toBe(7);
-    expect(consumed()).toBe(0);
   });
 
   it("settles once: a repeated settle neither releases nor charges twice, and a failed run costs nothing", async () => {
@@ -225,8 +216,8 @@ describe("Billing for an operator", () => {
     if (!accepted.ok) throw new Error("expected the pack credit to cover one run");
     expect(await billing.hold(MEMBER, "job_2")).toEqual({ ok: false, resetAt: nextPeriodStart(OCT_15) });
     await accepted.hold.settle(5);
-    // Capped at the budget, and the pack credit is spent.
-    expect(await ledger.used("usr_member", periodKey(OCT_15))).toBe(monthly + 1);
+    // Capped at what was left. The pack credit is spent, and is not plan usage as well.
+    expect(await ledger.used("usr_member", periodKey(OCT_15))).toBe(monthly);
     expect(bonus()).toBe(0);
   });
 });
