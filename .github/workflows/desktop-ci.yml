@@ -5,9 +5,9 @@ name: Desktop CI
 on:
   push:
     branches: ["desktop/**"]
-    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml"]
+    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml", ".gitattributes"]
   pull_request:
-    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml"]
+    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml", ".gitattributes"]
   workflow_dispatch:
 
 concurrency:
