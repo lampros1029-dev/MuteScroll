@@ -238,7 +238,7 @@ function copyDir(from, to) {
 }
 
 /** Runs one role. Returns { role, ok, detail, stderrTail, ms }. */
-export async function smokeRole(role, { exe, model, sde, sdeCpu, timeoutMs = 120000 }) {
+export async function smokeRole(role, { exe, model, sde, sdeCpu, timeoutMs = 120000, env = {} }) {
   const port = await freePort();
   const key = `smoke-${Math.random().toString(36).slice(2)}`;
   const args = roleArgs(role, { model, port, key });
@@ -246,7 +246,7 @@ export async function smokeRole(role, { exe, model, sde, sdeCpu, timeoutMs = 120
   const commandArgs = sde ? [`-${sdeCpu}`, "--", exe, ...args] : args;
   const started = Date.now();
   // Like msd-runtime: the runtime's own folder is the working directory, the model an absolute path.
-  const child = spawn(command, commandArgs, { cwd: path.dirname(exe), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const child = spawn(command, commandArgs, { cwd: path.dirname(exe), env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   let stderr = "";
   child.stdout.on("data", (d) => (stderr += d.toString()));
   child.stderr.on("data", (d) => (stderr += d.toString()));
@@ -341,13 +341,16 @@ async function main() {
     const sde = arg("sde");
     const sdeCpu = arg("sde-cpu", "snb");
     const expectCpu = arg("expect-cpu");
+    // b13465 logs "load_backend: loaded CPU backend from …ggml-cpu-<variant>.dll" only at
+    // verbosity 4; the environment variable keeps the flags exactly the ones msd-runtime passes.
+    const env = expectCpu ? { LLAMA_ARG_LOG_VERBOSITY: "4" } : {};
     let ok = true;
     for (const role of (arg("roles", "chat,embed")).split(",")) {
-      const r = await smokeRole(role, { exe, model, sde, sdeCpu, timeoutMs: Number(arg("timeout-s", sde ? 900 : 120)) * 1000 });
+      const r = await smokeRole(role, { exe, model, sde, sdeCpu, env, timeoutMs: Number(arg("timeout-s", sde ? 900 : 120)) * 1000 });
       console.log(`${r.ok ? "PASS" : "FAIL"} ${role}${sde ? ` under SDE -${sdeCpu}` : ""}: ${r.detail} (${(r.ms / 1000).toFixed(1)} s)`);
       for (const line of r.stderrTail) console.log(`    ${line}`);
       if (r.ok && expectCpu) {
-        const backend = r.log.split(/\r?\n/).filter((l) => /ggml-cpu|CPU backend|load_backend/i.test(l));
+        const backend = r.log.split(/\r?\n/).filter((l) => /loaded CPU backend|ggml-cpu-/i.test(l));
         for (const line of backend.slice(0, 4)) console.log(`    backend: ${line.trim()}`);
         if (!new RegExp(expectCpu, "i").test(backend.join("\n"))) {
           console.log(`FAIL ${role}: the server log does not show the ${expectCpu} CPU backend`);

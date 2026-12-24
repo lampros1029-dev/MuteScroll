@@ -1,6 +1,6 @@
 // Starts and stops the real app with a fake profile and the WebView2 debugging port.
 import { spawn, spawnSync } from "node:child_process";
-import { openSync } from "node:fs";
+import { openSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LOGS } from "./lib.mjs";
@@ -64,8 +64,16 @@ export async function startApp({ exe, env, cdpPort, args = [], tag = "run", read
       { encoding: "utf8", windowsHide: true, timeout: 60000 },
     );
     const dialog = (shot.stdout || "").trim().split(/\r?\n/).pop() || "";
+    // The window can be up with the debugging port silent: the WebView2 browser's flags, its
+    // listening ports and any Edge or WebView2 policy say why (tools/cdp-diag.ps1).
+    const diag = spawnSync(
+      "powershell",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(path.dirname(fileURLToPath(import.meta.url)), "tools", "cdp-diag.ps1"), "-AppPid", String(child.pid)],
+      { encoding: "utf8", windowsHide: true, timeout: 60000, env: { ...process.env, ...env } },
+    );
+    writeFileSync(path.join(LOGS, `start-cdp-${tag}-${stamp}.txt`), `${diag.stdout || ""}${diag.stderr || ""}`);
     child.kill();
-    throw new Error(`no tauri.localhost page on CDP port ${cdpPort} within ${readyMs / 1000} s; app dialog: ${dialog || "(none read)"}`);
+    throw new Error(`no tauri.localhost page on CDP port ${cdpPort} within ${readyMs / 1000} s; app dialog: ${dialog || "(none read)"}; ${(diag.stdout || "").trim().replace(/\r?\n/g, " | ").slice(0, 900)}`);
   }
   return child;
 }
