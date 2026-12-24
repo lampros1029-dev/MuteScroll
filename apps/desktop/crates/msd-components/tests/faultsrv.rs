@@ -933,19 +933,26 @@ fn manager_pause_resume_cancel_and_move() {
         dir.join("c1").exists(),
         "an unmarked old folder is left alone"
     );
-    // Outside %LOCALAPPDATA% the new folder is private: protected, no other accounts.
+    // Outside %LOCALAPPDATA% the new folder is private: protected, no other accounts. Inside it
+    // (the system temp folder, as on CI without MSD_TEST_TMP) the folder is already private to
+    // the user and is left as it is.
     #[cfg(windows)]
-    for path in [
-        dir.join("c2"),
-        dir.join("c2").join("models").join("embed.gguf"),
-    ] {
-        let sddl = msd_components::acl::dacl_sddl(&path).unwrap();
-        assert!(!sddl.contains(";AU)") && !sddl.contains(";BU)"), "{sddl}");
+    let made_private = !msd_components::acl::under_local_app_data(&dir);
+    #[cfg(windows)]
+    if made_private {
+        for path in [
+            dir.join("c2"),
+            dir.join("c2").join("models").join("embed.gguf"),
+        ] {
+            let sddl = msd_components::acl::dacl_sddl(&path).unwrap();
+            assert!(!sddl.contains(";AU)") && !sddl.contains(";BU)"), "{sddl}");
+        }
+        assert!(msd_components::acl::dacl_sddl(&dir.join("c2"))
+            .unwrap()
+            .starts_with("D:P"));
+    } else {
+        eprintln!("scratch folder is under %LOCALAPPDATA%: the private-folder checks were skipped");
     }
-    #[cfg(windows)]
-    assert!(msd_components::acl::dacl_sddl(&dir.join("c2"))
-        .unwrap()
-        .starts_with("D:P"));
     // A target inside the current folder (or around it) is refused before anything moves.
     let inside = dir.join("c2").join("models").join("deeper");
     let err = manager.move_to(&inside).unwrap_err();
@@ -967,7 +974,7 @@ fn manager_pause_resume_cancel_and_move() {
     assert!(!theirs.join(DATA_MARKER).exists());
     // Their folder keeps its own permissions; only our sub-folders are made private.
     #[cfg(windows)]
-    {
+    if made_private {
         let own = msd_components::acl::dacl_sddl(&theirs).unwrap();
         assert!(!own.starts_with("D:P"), "{own}");
         let ours = msd_components::acl::dacl_sddl(&theirs.join("models")).unwrap();

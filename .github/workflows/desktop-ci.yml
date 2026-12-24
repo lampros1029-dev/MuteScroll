@@ -80,7 +80,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
-        run: cargo test --workspace --locked --no-fail-fast
+        # Test scratch outside %LOCALAPPDATA% (the runner's TEMP is inside it), so the private
+        # folder checks for a moved models folder run here too.
+        env:
+          MSD_TEST_TMP: ${{ runner.temp }}\msd-test
+        run: |
+          New-Item -ItemType Directory -Force $env:MSD_TEST_TMP | Out-Null
+          cargo test --workspace --locked --no-fail-fast
       - name: Bridge release build
         run: cargo build --release --locked -p msd-bridge
       - name: Tauri debug build (no bundle)
