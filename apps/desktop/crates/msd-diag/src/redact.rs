@@ -49,6 +49,7 @@ impl Redactor {
             out = replace_ignore_case(&out, profile, "~");
         }
         out = users_path().replace_all(&out, "${1}<user>").into_owned();
+        out = account_sid().replace_all(&out, "<user SID>").into_owned();
         if let Some(name) = &self.user_name {
             out = replace_word_ignore_case(&out, name, "<user>");
         }
@@ -78,6 +79,13 @@ impl Redactor {
             .into_owned();
         out
     }
+}
+
+/// Windows account SIDs (`S-1-5-21-<machine>-<RID>`, and the `S-1-12-1-…` Entra ID form): a
+/// stable identifier of this user on this PC (the assistant pipe name carries one).
+fn account_sid() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bS-1-(?:5-21|12-1)(?:-\d+){2,}").expect("regex"))
 }
 
 /// `C:\Users\<name>\...` and `/Users/<name>/` style paths that were not the current profile.
@@ -154,6 +162,20 @@ fn replace_word_ignore_case(haystack: &str, word: &str, with: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_sids_are_removed() {
+        let r = Redactor::new(None, None);
+        let line = r"pipe listening pipe=\\.\pipe\mutescroll-library-S-1-5-21-937679900-1037104341-1736539740-1001";
+        let out = r.redact(line);
+        assert!(!out.contains("S-1-5-21"), "{out}");
+        assert!(out.ends_with("mutescroll-library-<user SID>"), "{out}");
+        assert!(!r
+            .redact("aad S-1-12-1-111-222-333-444 seen")
+            .contains("S-1-12-1-111"));
+        // Well-known short SIDs carry nothing about this user and stay readable.
+        assert!(r.redact("owner S-1-5-18").contains("S-1-5-18"));
+    }
 
     fn ada() -> Redactor {
         Redactor::new(Some(r"C:\Users\Ada"), Some("Ada"))

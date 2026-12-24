@@ -14,8 +14,8 @@ import { Table } from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { fill, plural, useCopy, type Copy } from "../../copy";
-import type { Library, Transcript } from "../../ipc/bindings";
-import { toLibrary, toOk, toPathResult } from "../../ipc/adapters";
+import type { Library, RestoreOutcome, Transcript } from "../../ipc/bindings";
+import { toLibrary, toOk, toPathResult, toRestoreOutcome } from "../../ipc/adapters";
 import { errorText, invokeCommand, invokeOptional } from "../../ipc/client";
 import { membersOf, useLibrary } from "../library";
 import { formatStamp } from "../time";
@@ -40,6 +40,10 @@ type LibraryTableRow = Record<string, unknown> & {
 
 type LibrariesProps = {
   onOpen: (id: string) => void;
+  /** "Search this library": opens Search on that library (null = every library). */
+  onSearch?: (libraryId: string | null) => void;
+  /** "Chat with this library": opens Ask on that library (null = every library). */
+  onAsk?: (libraryId: string | null) => void;
 };
 
 const ALL = "all";
@@ -82,6 +86,33 @@ export function librarySummary(
   return { count: library.transcript_count ?? members.length, totalMs: totalMs || null, languages };
 }
 
+/** What a restore brought back, one sentence per count the core reported. */
+export function restoreSummary(outcome: RestoreOutcome | null, copy: Copy): string[] {
+  if (!outcome || outcome.cancelled) {
+    return [];
+  }
+  const lines: string[] = [];
+  if (outcome.libraries != null) {
+    lines.push(plural(outcome.libraries, copy.restoreLibrariesOne, copy.restoreLibrariesOther));
+  }
+  if (outcome.transcripts != null) {
+    lines.push(plural(outcome.transcripts, copy.restoreTranscriptsOne, copy.restoreTranscriptsOther));
+  }
+  if (outcome.titles) {
+    lines.push(plural(outcome.titles, copy.restoreTitlesOne, copy.restoreTitlesOther));
+  }
+  const failed = outcome.failed?.length ?? 0;
+  if (failed > 0) {
+    lines.push(fill(copy.restoreFailedFiles, { count: failed }));
+  }
+  return lines;
+}
+
+/** The library a toolbar or menu action applies to: null for "All transcripts" (every library). */
+export function actionScope(library: Library | null): string | null {
+  return library && !library.is_default ? library.id : null;
+}
+
 function languageName(code: string, copy: Copy): string {
   return code === "el" ? copy.onboardingGreek : code === "en" ? copy.onboardingEnglish : code;
 }
@@ -109,7 +140,7 @@ export function packTargetLabel(target: string, copy: Copy): string {
   }
 }
 
-export function Libraries({ onOpen }: LibrariesProps) {
+export function Libraries({ onOpen, onSearch, onAsk }: LibrariesProps) {
   const copy = useCopy();
   const { transcripts, hasTranscripts, libraries, refresh } = useLibrary();
   const [view, setView] = useState<string>(ALL);
@@ -120,7 +151,7 @@ export function Libraries({ onOpen }: LibrariesProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [exported, setExported] = useState(false);
   const [backedUp, setBackedUp] = useState(false);
-  const [restored, setRestored] = useState(false);
+  const [restored, setRestored] = useState<string[] | null>(null);
   const [packTarget, setPackTarget] = useState<string>(PACK_TARGETS[0]);
 
   const selectedLibrary = libraries.find((item) => item.id === view) ?? null;
@@ -206,9 +237,12 @@ export function Libraries({ onOpen }: LibrariesProps) {
           size="lg"
           onClick={() => {
             setNotice(null);
+            setRestored(null);
             void invokeCommand<unknown>("backup_restore")
               .then((raw) => {
-                setRestored(toOk(raw));
+                if (toOk(raw)) {
+                  setRestored(restoreSummary(toRestoreOutcome(raw), copy));
+                }
                 void refresh();
               })
               .catch((error) => setNotice(errorText(error) || copy.librariesFailed));
@@ -222,7 +256,16 @@ export function Libraries({ onOpen }: LibrariesProps) {
       ) : null}
       {exported ? <Text as="p">{copy.librariesExported}</Text> : null}
       {backedUp ? <Text as="p">{copy.librariesBackupDone}</Text> : null}
-      {restored ? <Text as="p">{copy.librariesRestoreDone}</Text> : null}
+      {restored ? (
+        <VStack gap={1} role="status">
+          <Text as="p">{copy.librariesRestoreDone}</Text>
+          {restored.map((line) => (
+            <Text key={line} as="p" color="secondary">
+              {line}
+            </Text>
+          ))}
+        </VStack>
+      ) : null}
       {notice ? <Text as="p">{notice}</Text> : null}
       {libraries.length > 0 ? (
         <Table
@@ -251,13 +294,23 @@ export function Libraries({ onOpen }: LibrariesProps) {
               header: copy.librariesActions,
               renderCell: (row: LibraryTableRow) => {
                 const library = libraries.find((item) => item.id === row.id);
-                if (!library || library.is_default) {
+                if (!library) {
                   return null;
+                }
+                const scoped = [
+                  ...(onSearch ? [{ label: copy.librariesSearchThis, onClick: () => onSearch(actionScope(library)) }] : []),
+                  ...(onAsk ? [{ label: copy.librariesChatThis, onClick: () => onAsk(actionScope(library)) }] : []),
+                ];
+                if (library.is_default) {
+                  return scoped.length > 0 ? (
+                    <MoreMenu label={fill(copy.librariesActionsFor, { name: library.name })} items={scoped} />
+                  ) : null;
                 }
                 return (
                   <MoreMenu
                     label={fill(copy.librariesActionsFor, { name: library.name })}
                     items={[
+                      ...scoped,
                       {
                         label: copy.librariesManage,
                         onClick: () => {
@@ -290,6 +343,26 @@ export function Libraries({ onOpen }: LibrariesProps) {
         value={view}
         onChange={(value) => setView(typeof value === "string" ? value : ALL)}
       />
+      {selectedLibrary && hasTranscripts && (onSearch || onAsk) ? (
+        <HStack gap={3} wrap="wrap">
+          {onSearch ? (
+            <Button
+              label={copy.librariesSearchThis}
+              variant="secondary"
+              size="lg"
+              onClick={() => onSearch(actionScope(selectedLibrary))}
+            />
+          ) : null}
+          {onAsk ? (
+            <Button
+              label={copy.librariesChatThis}
+              variant="secondary"
+              size="lg"
+              onClick={() => onAsk(actionScope(selectedLibrary))}
+            />
+          ) : null}
+        </HStack>
+      ) : null}
       {rows.length > 0 ? (
         <Table
           data={rows}

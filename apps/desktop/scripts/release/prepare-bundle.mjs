@@ -181,6 +181,12 @@ export async function main(argv = process.argv.slice(2)) {
   const installDir = runtime?.install_dir ?? `runtime/llama-${tag}`;
   const staged = await stageRuntime(opt, runtime, path.join(stage, ...installDir.split("/")));
   if (!staged && opt.requireRuntime) throw new Error("runtime not found and --require-runtime was given");
+  // A release must start on a clean PC: llama-server imports these three DLLs (ULTRAPLAN 7.1).
+  if (staged?.missingVc.length && opt.requireRuntime) {
+    throw new Error(
+      `VC++ DLLs missing from the runtime: ${staged.missingVc.join(", ")} (pass --vc-redist-dir with a VS redist folder)`,
+    );
+  }
   const bridge = stageBridge(opt, path.join(stage, "bin"));
   const notices = opt.notices ? path.resolve(opt.notices) : null;
   if (notices && !existsSync(notices)) console.log(`notices: ${notices} does not exist yet; write it before tauri build`);
@@ -198,7 +204,11 @@ export async function main(argv = process.argv.slice(2)) {
   console.log(
     `runtime: ${staged ? `${staged.dir} (${staged.verified}; ${staged.dropped} files not needed by the server left out)` : "NOT BUNDLED (no runtime found)"}`,
   );
-  if (staged?.missingVc.length) console.log(`runtime: VC++ DLLs not bundled: ${staged.missingVc.join(", ")} (pass --vc-redist-dir)`);
+  if (staged?.missingVc.length) {
+    console.log(
+      `runtime: WARNING VC++ DLLs not bundled: ${staged.missingVc.join(", ")}. This installer needs the Microsoft Visual C++ runtime on the PC; release builds pass --vc-redist-dir --require-runtime.`,
+    );
+  }
   console.log(`bridge: ${bridge.source}`);
   console.log(`licence texts updated: ${licenses.length ? licenses.join(", ") : "none (already current)"}`);
   return overlayPath;

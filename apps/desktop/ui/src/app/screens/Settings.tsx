@@ -9,6 +9,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { Kbd } from "@astryxdesign/core/Kbd";
+import { Selector } from "@astryxdesign/core/Selector";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
@@ -16,7 +17,11 @@ import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { Switch } from "@astryxdesign/core/Switch";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
+import { fill as fillCopy, useCopy, type Copy } from "../../copy";
+import { toSettingsView, type SettingsView } from "../../ipc/adapters";
 import { inTauri, invokeCommand } from "../../ipc/client";
+import { notifySettingsChanged, SafeModeBanner } from "../SafeModeBanner";
+import { modelsFolder } from "../shell/components-model";
 import { useComponents } from "../shell/components-store";
 import { toHardwareProbe, type HardwareProbe } from "../shell/hardware";
 import { fill, useShellStrings, type ShellKey } from "../shell/strings";
@@ -87,6 +92,30 @@ export function validProxy(value: string): boolean {
 export function proxyPatch(value: string): { proxy_mode: "system" | "manual"; proxy_url: string } {
   const trimmed = value.trim();
   return trimmed ? { proxy_mode: "manual", proxy_url: trimmed } : { proxy_mode: "system", proxy_url: "" };
+}
+
+const MB = 1024 * 1024;
+
+/** Download speed caps (ULTRAPLAN 6.6: Off / 1 / 2 / 5 / 10 MB/s; the low steps fit slow lines). */
+export const DOWNLOAD_LIMITS_MB = [1, 2, 5, 10] as const;
+
+/** Selector options for the cap; a stored value that is not a step keeps its own option. */
+export function downloadLimitOptions(current: number | null, copy: Copy): Array<{ value: string; label: string }> {
+  const steps = DOWNLOAD_LIMITS_MB.map((mb) => mb * MB);
+  const values = current && !steps.includes(current) ? [...steps, current].sort((a, b) => a - b) : steps;
+  return [
+    { value: "0", label: copy.setDownloadLimitOff },
+    ...values.map((bps) => ({
+      value: String(bps),
+      label: fillCopy(copy.setDownloadLimitMbps, { n: Number((bps / MB).toFixed(1)) }),
+    })),
+  ];
+}
+
+/** The `settings_set` field for a Selector value: 0 means no limit. */
+export function downloadLimitPatch(value: string): { download_limit_bps: number } {
+  const bps = Number(value);
+  return { download_limit_bps: Number.isFinite(bps) && bps > 0 ? Math.floor(bps) : 0 };
 }
 
 async function appVersion(): Promise<string | null> {
@@ -166,6 +195,9 @@ const SHORTCUTS: Array<{ keys: string; label: "scPalette" | "scAsk" | "scAdd" | 
 
 export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: SettingsProps) {
   const s = useShellStrings();
+  const copy = useCopy();
+  const [view, setView] = useState<SettingsView | null>(null);
+  const [networkNote, setNetworkNote] = useState<string | null>(null);
   const language = useUiLanguage();
   const { rows, summary } = useComponents();
   const [theme, setTheme] = useState<ThemeMode>(storedTheme);
@@ -194,6 +226,7 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
         if (cancelled || !settings) {
           return;
         }
+        setView(toSettingsView(settings));
         if (isThemeMode(settings.theme)) {
           setTheme(settings.theme);
         }
@@ -245,13 +278,36 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
       });
   }
 
+  /** Saves one network field; the core's answer is what the screen shows next. */
+  function saveNetwork(patch: Record<string, unknown>) {
+    setNetworkNote(null);
+    void invokeCommand<Record<string, unknown> | null>("settings_set", patch)
+      .then((settings) => {
+        const next = toSettingsView(settings);
+        setView((current) => ({
+          ...(current ?? next),
+          downloadLimitBps: next.downloadLimitBps !== undefined ? next.downloadLimitBps : current?.downloadLimitBps,
+          offline: next.offline !== undefined ? next.offline : current?.offline,
+        }));
+        setNetworkNote(copy.setSavedHere);
+        notifySettingsChanged();
+      })
+      .catch((error: unknown) => {
+        // The core says why (in the app's language); the screen shows what is stored again.
+        setNetworkNote(typeof error === "string" && error ? error : copy.setSaveFailed);
+        void invokeCommand<unknown>("settings_get")
+          .then((settings) => setView(toSettingsView(settings)))
+          .catch(() => undefined);
+      });
+  }
+
   const chatRow = rows.find((row) => row.role === "chat" && row.status === "ready") ?? null;
   const device = !summary.chatReady
     ? s.setDeviceUnknown
     : probe?.chatDevice === "gpu"
       ? s.setDeviceGpu
       : s.setDeviceCpu;
-  const folder = modelsDir ?? rows.find((row) => row.folder)?.folder ?? null;
+  const folder = modelsDir ?? modelsFolder(rows);
 
   const general = (
     <VStack gap={4}>
@@ -361,6 +417,37 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
       <HStack>
         <Button label={s.setProxySave} variant="secondary" onClick={saveProxy} />
       </HStack>
+      {view && view.downloadLimitBps !== undefined ? (
+        <Selector
+          label={copy.setDownloadLimit}
+          description={copy.setDownloadLimitHint}
+          options={downloadLimitOptions(view.downloadLimitBps, copy)}
+          value={String(view.downloadLimitBps ?? 0)}
+          onChange={(value) => {
+            if (typeof value === "string") {
+              const patch = downloadLimitPatch(value);
+              setView((current) => (current ? { ...current, downloadLimitBps: patch.download_limit_bps || null } : current));
+              saveNetwork(patch);
+            }
+          }}
+        />
+      ) : null}
+      {view && view.offline !== undefined ? (
+        <Switch
+          label={copy.setOffline}
+          description={copy.setOfflineBody}
+          value={view.offline}
+          onChange={(checked) => {
+            setView((current) => (current ? { ...current, offline: checked } : current));
+            saveNetwork({ offline: checked });
+          }}
+        />
+      ) : null}
+      {networkNote ? (
+        <Text as="p" color="secondary" role="status">
+          {networkNote}
+        </Text>
+      ) : null}
     </VStack>
   );
 
@@ -403,7 +490,7 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
           void invokeCommand("settings_set", { advanced: checked }).catch(() => undefined);
         }}
       />
-      {advanced ? <Advanced headingLevel={3} /> : null}
+      {advanced ? <Advanced headingLevel={3} isEmbedded /> : null}
     </VStack>
   );
 
@@ -435,6 +522,7 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
           {s.setBody}
         </Text>
       </VStack>
+      <SafeModeBanner view={view} onRepair={onRepair} />
       <HStack gap={6} vAlign="start">
         <VStack width={208}>
           <List aria-label={s.setSections} density="compact">

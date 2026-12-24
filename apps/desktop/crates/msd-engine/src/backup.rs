@@ -1,8 +1,14 @@
 //! "Back up my libraries": one zip with the canonical sources, a consistent snapshot of
 //! `catalog.sqlite` (settings, chatbots, chats), the libraries with their sharing switches and
-//! members (`libraries.json`; they live in `corpus.sqlite`, which is not copied) and a manifest
-//! with sizes and SHA-256 hashes. Models are excluded; `corpus.sqlite` is rebuilt from the
-//! sources on restore.
+//! members plus the titles renamed in the app (`libraries.json`; they live in `corpus.sqlite`,
+//! which is not copied) and a manifest with sizes and SHA-256 hashes. Models are excluded;
+//! `corpus.sqlite` is rebuilt from the sources on restore.
+//!
+//! Restore never replaces a database file. The catalog is written through SQLite's backup API
+//! and the sources are imported through the open library, so the handles other threads keep
+//! (the cold-start warm-up reads `corpus.sqlite` for a few seconds after the library opens, the
+//! app keeps a second catalog connection) stay valid. While another connection holds a write
+//! lock, restore waits and tries again ([`BusyRetry`]) instead of failing.
 //!
 //! Restore checks every entry before anything changes: only `manifest.json`,
 //! `catalog.sqlite`, `libraries.json` and `sources/<name>.json` are accepted (no zip-slip, no
@@ -13,9 +19,9 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use msd_index::{library_name_norm, CatalogStore, DEFAULT_LIBRARY_ID};
 use msd_types::CanonicalTranscript;
@@ -46,6 +52,10 @@ pub struct LibrariesFile {
     pub version: u64,
     #[serde(default)]
     pub libraries: Vec<LibraryEntry>,
+    /// Transcript id (the `sources/<id>.json` stem) → the title the user gave it in the app.
+    /// Backups made before this field existed have none; older apps ignore it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub titles: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,13 +99,31 @@ pub fn libraries_snapshot(engine: &Engine) -> Option<LibrariesFile> {
     Some(LibrariesFile {
         version: 1,
         libraries: out,
+        titles: renamed_titles(engine),
     })
 }
 
+/// Titles renamed in the app (`title_override`), by transcript id.
+fn renamed_titles(engine: &Engine) -> BTreeMap<String, String> {
+    let Ok(store) = engine.store() else {
+        return BTreeMap::new();
+    };
+    store
+        .list_rows(None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| !row.title.is_empty() && row.title != row.original_title)
+        .map(|row| (row.id, row.title))
+        .collect()
+}
+
 const MAX_ENTRIES: usize = 200_000;
-const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+/// Restore holds the catalog and every source in memory, so the caps stay well below the RAM of
+/// an 8 GB PC: the catalog (libraries, settings, chats) up to 512 MiB, each source up to 64 MiB
+/// (imports are capped at 50 MB a file) and 2 GiB in all.
+const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestFile {
@@ -142,6 +170,54 @@ pub struct RestoreSummary {
     pub previous_catalog: Option<PathBuf>,
     /// User libraries restored (created, or matched by id or name).
     pub libraries: usize,
+    /// Titles renamed in the app that the restore brought back.
+    pub titles: usize,
+}
+
+/// How long a restore keeps trying while another connection holds a file it must write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusyRetry {
+    /// Give up after this long and report the error.
+    pub total: Duration,
+    /// Wait between tries.
+    pub pause: Duration,
+}
+
+impl Default for BusyRetry {
+    fn default() -> Self {
+        Self {
+            total: Duration::from_secs(30),
+            pause: Duration::from_millis(250),
+        }
+    }
+}
+
+/// A SQLite busy or locked error, or a Windows sharing violation (another handle has the file).
+pub fn is_busy(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "database is locked",
+        "database table is locked",
+        "database is busy",
+        "os error 32",
+        "os error 33",
+        "being used by another process",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+/// Run `op` again while it fails with a busy error, until `retry.total` has passed.
+fn retry_busy<T>(retry: BusyRetry, mut op: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    let deadline = Instant::now() + retry.total;
+    loop {
+        match op() {
+            Err(err) if is_busy(&err) && Instant::now() < deadline => {
+                std::thread::sleep(retry.pause);
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Backup schedule setting.
@@ -374,10 +450,11 @@ pub fn create_backup_from(
 /// Consistent copy of a (WAL-mode) SQLite file: checkpoint, then the online backup API.
 pub fn snapshot_sqlite(src: &Path, dest: &Path) -> Result<(), String> {
     let conn = Connection::open(src).map_err(|err| err.to_string())?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))
+    conn.busy_timeout(Duration::from_secs(5))
         .map_err(|err| err.to_string())?;
-    // A busy checkpoint is fine: the backup API still reads a consistent snapshot.
-    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    // PASSIVE never waits for readers (a TRUNCATE would wait out the busy timeout while one
+    // holds a snapshot). The backup API reads the WAL too, so the copy is complete either way.
+    let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
     let _ = fs::remove_file(dest);
     conn.backup(MAIN_DB, dest, NO_PROGRESS)
         .map_err(|err| format!("The catalog could not be copied: {err}"))
@@ -626,11 +703,22 @@ fn printable(name: &str) -> String {
 
 /// Restore a backup into `engine`: replace the catalog (after keeping a copy of the current
 /// one in `previous_dir`), re-import every source so search is rebuilt, then bring back the
-/// libraries, their sharing switches and members. Transcripts already on this PC stay.
+/// libraries, their sharing switches and members, and the renamed titles. Transcripts already
+/// on this PC stay. Busy files are waited for ([`BusyRetry::default`]).
 pub fn restore_backup(
     engine: &Engine,
     src: &Path,
     previous_dir: &Path,
+) -> Result<RestoreSummary, String> {
+    restore_backup_with(engine, src, previous_dir, BusyRetry::default())
+}
+
+/// [`restore_backup`] with an explicit wait for busy files.
+pub fn restore_backup_with(
+    engine: &Engine,
+    src: &Path,
+    previous_dir: &Path,
+    retry: BusyRetry,
 ) -> Result<RestoreSummary, String> {
     let contents = read_backup(src)?;
     let mut summary = RestoreSummary {
@@ -640,13 +728,14 @@ pub fn restore_backup(
         catalog_restored: false,
         previous_catalog: None,
         libraries: 0,
+        titles: 0,
     };
     let live_catalog = engine
         .catalog()
         .map(|catalog| catalog.path().to_path_buf())
         .filter(|path| path.is_file());
     if let (Some(bytes), Some(live)) = (&contents.catalog, live_catalog) {
-        let (restored, previous) = restore_catalog(&live, bytes, previous_dir)?;
+        let (restored, previous) = restore_catalog_with(&live, bytes, previous_dir, retry)?;
         summary.catalog_restored = restored;
         summary.previous_catalog = previous;
     }
@@ -661,7 +750,22 @@ pub fn restore_backup(
                 continue;
             }
         };
-        let item = engine.import_file_bytes(&format!("{stem}.json"), &payload, None);
+        let file_name = format!("{stem}.json");
+        let item = retry_busy(retry, || {
+            let item = engine.import_file_bytes(&file_name, &payload, None);
+            match item.reason.as_deref() {
+                Some(reason) if item.verdict == "rejected" && is_busy(reason) => {
+                    Err(reason.to_string())
+                }
+                _ => Ok(item),
+            }
+        })
+        .unwrap_or_else(|reason| msd_types::api::ImportItem {
+            file: file_name.clone(),
+            verdict: "rejected".to_string(),
+            reason: Some(reason),
+            ..Default::default()
+        });
         if item.verdict == "rejected" {
             summary.failed.push(name.clone());
             continue;
@@ -683,8 +787,36 @@ pub fn restore_backup(
         if let Some(catalog) = engine.catalog() {
             remap_chatbot_libraries(catalog, &renamed);
         }
+        summary.titles = restore_titles(engine, &libraries.titles, &ids);
     }
     Ok(summary)
+}
+
+/// Give restored transcripts the titles they had in the app. A transcript this PC already
+/// renamed keeps its own title. Returns how many titles changed.
+pub fn restore_titles(
+    engine: &Engine,
+    titles: &BTreeMap<String, String>,
+    transcript_ids: &HashMap<String, String>,
+) -> usize {
+    let mut restored = 0;
+    for (old, title) in titles {
+        let here = transcript_ids.get(old).unwrap_or(old);
+        let row = match engine.store() {
+            Ok(store) => store.transcript_row(here).ok().flatten(),
+            Err(_) => None,
+        };
+        let Some(row) = row else {
+            continue;
+        };
+        if row.title != row.original_title || row.title == *title {
+            continue;
+        }
+        if engine.set_transcript_title(here, Some(title)).is_ok() {
+            restored += 1;
+        }
+    }
+    restored
 }
 
 /// Recreate the libraries of a backup. A library that already exists here (same id, or the same
@@ -773,10 +905,21 @@ pub fn restore_catalog(
     bytes: &[u8],
     previous_dir: &Path,
 ) -> Result<(bool, Option<PathBuf>), String> {
+    restore_catalog_with(live, bytes, previous_dir, BusyRetry::default())
+}
+
+/// [`restore_catalog`] that waits while another connection holds the catalog. Each try is one
+/// SQLite backup transaction: a try that meets a lock rolls back whole, so a retry starts clean.
+pub fn restore_catalog_with(
+    live: &Path,
+    bytes: &[u8],
+    previous_dir: &Path,
+    retry: BusyRetry,
+) -> Result<(bool, Option<PathBuf>), String> {
     fs::create_dir_all(previous_dir).map_err(io_message)?;
     let ts = now_ms();
     let previous = previous_dir.join(format!("catalog-before-restore-{ts}.sqlite"));
-    snapshot_sqlite(live, &previous)?;
+    retry_busy(retry, || snapshot_sqlite(live, &previous))?;
     let staged = previous_dir.join(format!("catalog-restore-{ts}.partial"));
     fs::write(&staged, bytes).map_err(io_message)?;
     let result = (|| {
@@ -788,11 +931,14 @@ pub fn restore_catalog(
         if ok != "ok" {
             return Err("The catalog in this backup is damaged.".to_string());
         }
-        let mut conn = Connection::open(live).map_err(|err| err.to_string())?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|err| err.to_string())?;
-        conn.restore(MAIN_DB, &staged, NO_PROGRESS)
-            .map_err(|err| format!("The catalog could not be restored: {err}"))
+        retry_busy(retry, || {
+            let mut conn = Connection::open(live).map_err(|err| err.to_string())?;
+            // Short per try: the retry loop does the long wait.
+            conn.busy_timeout(Duration::from_millis(500))
+                .map_err(|err| err.to_string())?;
+            conn.restore(MAIN_DB, &staged, NO_PROGRESS)
+                .map_err(|err| format!("The catalog could not be restored: {err}"))
+        })
     })();
     let _ = fs::remove_file(&staged);
     result.map(|_| (true, Some(previous)))
@@ -947,6 +1093,9 @@ mod tests {
         engine
             .set_library_shared(DEFAULT_LIBRARY_ID, false)
             .unwrap();
+        engine
+            .set_transcript_title(&first_id, Some("Founders' talk"))
+            .unwrap();
         let catalog = engine.catalog().unwrap();
         let key = format!("{CHATBOT_LIBRARIES_PREFIX}ask-my-transcripts");
         catalog
@@ -966,6 +1115,11 @@ mod tests {
             .unwrap();
         assert_eq!(entry.transcripts, vec![second_id.clone()]);
         assert!(!entry.shared);
+        // Only the renamed transcript is listed, with the title from the app.
+        assert_eq!(
+            listed.titles,
+            BTreeMap::from([(first_id.clone(), "Founders' talk".to_string())])
+        );
         assert!(contents
             .manifest
             .files
@@ -978,6 +1132,15 @@ mod tests {
         let outcome = restore_backup(&fresh, &zip_path, &root.join("prev")).unwrap();
         assert_eq!(outcome.imported, 2);
         assert_eq!(outcome.libraries, 1);
+        assert_eq!(outcome.titles, 1);
+        assert_eq!(
+            fresh.transcript(&first_id).unwrap().unwrap().title,
+            "Founders' talk"
+        );
+        assert_ne!(
+            fresh.transcript(&second_id).unwrap().unwrap().title,
+            "Founders' talk"
+        );
         let libs = fresh.list_libraries().unwrap();
         let all = libs.iter().find(|l| l.id == DEFAULT_LIBRARY_ID).unwrap();
         assert!(!all.shared);
@@ -997,9 +1160,18 @@ mod tests {
                 .unwrap();
         assert_eq!(scope, vec![back.id.clone()]);
 
-        // Restoring again onto the same PC reuses the library instead of failing on the name.
+        // Restoring again onto the same PC reuses the library instead of failing on the name,
+        // and a title this PC gave the transcript since then stays.
+        fresh
+            .set_transcript_title(&first_id, Some("Renamed here"))
+            .unwrap();
         let again = restore_backup(&fresh, &zip_path, &root.join("prev")).unwrap();
         assert!(again.failed.is_empty());
+        assert_eq!(again.titles, 0);
+        assert_eq!(
+            fresh.transcript(&first_id).unwrap().unwrap().title,
+            "Renamed here"
+        );
         let count = fresh
             .list_libraries()
             .unwrap()
@@ -1012,6 +1184,120 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn busy_errors_are_recognised() {
+        for busy in [
+            "The catalog could not be restored: database is locked",
+            "database table is locked",
+            "The process cannot access the file because it is being used by another process. (os error 32)",
+        ] {
+            assert!(is_busy(busy), "{busy}");
+        }
+        assert!(!is_busy("The catalog in this backup is damaged."));
+        assert!(!is_busy("No transcript lines were found in this file."));
+    }
+
+    /// Restore right after the library opens (the cold-start warm-up thread still reading
+    /// `corpus.sqlite`), with a reader holding a snapshot of both databases for the whole
+    /// restore and writers holding the catalog for 2.5 s (longer than one try of the catalog
+    /// copy) and the corpus for 8.5 s (the first import try gives up after the library's own
+    /// 5 s busy timeout). The restore waits for them instead of failing.
+    #[test]
+    fn restore_waits_for_busy_databases_while_the_library_is_open() {
+        use rusqlite::OpenFlags;
+        use std::sync::mpsc;
+        let root = scratch("busy");
+        let source = Engine::open(root.join("data")).unwrap();
+        let first = source.import_file_bytes("clip.txt", CLIP, None);
+        let first_id = first.transcript.unwrap().id;
+        source
+            .catalog()
+            .unwrap()
+            .set_setting("theme", "dark")
+            .unwrap();
+        let zip_path = root.join("backup.zip");
+        create_backup(&source, &zip_path).unwrap();
+        drop(source);
+
+        let here = root.join("fresh");
+        // `Engine::open` starts the warm-up thread (embed_worker is on by default).
+        let target = Engine::open(&here).unwrap();
+        assert!(crate::engine::EngineOptions::default().embed_worker);
+        let corpus = msd_types::paths::corpus_db(&here);
+        let catalog = msd_types::paths::catalog_db(&here);
+        let reader_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let corpus_reader = Connection::open_with_flags(&corpus, reader_flags).unwrap();
+        corpus_reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = corpus_reader
+            .query_row("SELECT COUNT(*) FROM transcript", [], |row| row.get(0))
+            .unwrap();
+        let catalog_reader = Connection::open_with_flags(&catalog, reader_flags).unwrap();
+        catalog_reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = catalog_reader
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
+            .unwrap();
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let mut holders = Vec::new();
+        for (path, hold_ms) in [(catalog.clone(), 2_500u64), (corpus.clone(), 8_500u64)] {
+            let ready = ready_tx.clone();
+            holders.push(std::thread::spawn(move || {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                ready.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(hold_ms));
+                conn.execute_batch("COMMIT").unwrap();
+            }));
+        }
+        ready_rx.recv().unwrap();
+        ready_rx.recv().unwrap();
+
+        let started = Instant::now();
+        let retry = BusyRetry {
+            total: Duration::from_secs(30),
+            pause: Duration::from_millis(100),
+        };
+        let outcome = restore_backup_with(&target, &zip_path, &root.join("prev"), retry).unwrap();
+        let waited = started.elapsed();
+        for holder in holders {
+            holder.join().unwrap();
+        }
+        assert!(outcome.catalog_restored);
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.imported, 1);
+        assert!(
+            waited >= Duration::from_millis(8_400),
+            "restore returned after {waited:?}, before the corpus lock was released"
+        );
+        assert!(target.transcript(&first_id).unwrap().is_some());
+        assert_eq!(
+            target
+                .catalog()
+                .unwrap()
+                .setting("theme")
+                .unwrap()
+                .as_deref(),
+            Some("dark")
+        );
+        assert!(!target.search("kept the words").results.is_empty());
+
+        // With no time to wait, the same lock is reported instead of hanging.
+        let holder = Connection::open(&catalog).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let quick = BusyRetry {
+            total: Duration::ZERO,
+            pause: Duration::from_millis(10),
+        };
+        let err = restore_backup_with(&target, &zip_path, &root.join("prev"), quick).unwrap_err();
+        assert!(is_busy(&err), "{err}");
+        holder.execute_batch("COMMIT").unwrap();
+        drop(holder);
+        drop(corpus_reader);
+        drop(catalog_reader);
+        drop(target);
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let file = fs::File::create(path).unwrap();
         let mut zip = ZipWriter::new(file);
@@ -1021,6 +1307,34 @@ mod tests {
             zip.write_all(bytes).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn a_catalog_declared_larger_than_the_cap_is_refused_before_it_is_read() {
+        let root = scratch("cap");
+        let zip_path = root.join("big.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("manifest.json", br#"{"version":1}"#),
+                (CATALOG_NAME, b"SQLite format 3\0tiny"),
+            ],
+        );
+        let mut bytes = fs::read(&zip_path).unwrap();
+        // Patch the central-directory record of the catalog to claim 600 MiB.
+        let needle = CATALOG_NAME.as_bytes();
+        let record = (0..bytes.len() - 46)
+            .find(|&i| {
+                bytes[i..i + 4] == *b"PK\x01\x02"
+                    && bytes.get(i + 46..i + 46 + needle.len()) == Some(needle)
+            })
+            .unwrap();
+        let huge = (600u32 * 1024 * 1024).to_le_bytes();
+        bytes[record + 24..record + 28].copy_from_slice(&huge);
+        fs::write(&zip_path, &bytes).unwrap();
+        let err = read_backup(&zip_path).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

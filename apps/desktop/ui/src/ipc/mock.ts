@@ -8,7 +8,7 @@
 import type {
   ChatbotProfile,
   CommandName,
-  ComponentState,
+  ComponentRow,
   ConnectionLogEntry,
   DiagReport,
   EventName,
@@ -16,10 +16,12 @@ import type {
   OptionalCommandName,
   Segment,
   Settings,
+  SystemProbe,
   Transcript,
 } from "./bindings";
 import { COMMANDS, EVENTS, OPTIONAL_COMMANDS } from "./bindings";
 import { stampFromMs } from "./adapters";
+import { CORE_TEXT } from "./core-text";
 
 // ---------------------------------------------------------------------------
 // Event bus
@@ -168,6 +170,9 @@ export function resetMock() {
   commit();
   save(CHATBOT_KEY, chatbots);
   save(CHATS_KEY, chats);
+  settings = defaultSettings();
+  save(SETTINGS_KEY, settings);
+  jobs = freshJobs();
 }
 
 function arg<T>(args: unknown, key: string): T | undefined {
@@ -526,6 +531,8 @@ type StoredTurn = {
   status: string;
   kind: string;
   created_at: string;
+  /** Kept like the core's chat history (`ChatMessageView.badges`); older stored turns have none. */
+  badges?: Badge[];
 };
 
 let chats: StoredTurn[] = load<StoredTurn[]>(CHATS_KEY, []).filter(
@@ -621,6 +628,7 @@ function persist(done: Done, question: string) {
       status: done.status,
       kind: done.kind,
       created_at: new Date().toISOString(),
+      badges: done.badges,
     },
   ]);
 }
@@ -749,6 +757,20 @@ function ask(args: unknown): Promise<Done> {
   if (!question) {
     return Promise.resolve(finishFields({ ...base, status: "empty", text: "", sources: [], label: "", confidence: "none" }));
   }
+  if (noModel()) {
+    // Like lane L3 with no answer model ready: no model call, the core's own sentence.
+    return Promise.resolve(
+      finishFields({
+        ...base,
+        status: "no_model",
+        text: base.language === "el" ? CORE_TEXT.noModelEl : CORE_TEXT.noModelEn,
+        sources: [],
+        label: "",
+        model: null,
+        confidence: "none",
+      } as DoneCore),
+    );
+  }
   if (summary) {
     const target = state.transcripts.find((item) => item.id === transcriptId) ?? state.transcripts[0];
     if (!target) {
@@ -786,7 +808,8 @@ function ask(args: unknown): Promise<Done> {
       finishFields({
         ...base,
         status: "refused",
-        text: "Your transcripts don't cover this.",
+        // The core answers in the question's language.
+        text: /[\u0370-\u03ff]/.test(question) ? CORE_TEXT.refusalEl : CORE_TEXT.refusalEn,
         sources: [],
         closest: search({ query: "said" }, 2).map(toSource),
         label: "",
@@ -798,9 +821,15 @@ function ask(args: unknown): Promise<Done> {
   const fallback = search({ query: "every answer shows" }, 1);
   const cited = (hits.length > 0 && pricing ? hits : fallback.length > 0 ? fallback : hits).map(toSource);
   const low = bot.strictness === "balanced" && hits.length === 0;
+  // Lane L3 adds `truncated` when the answer hits the length limit for this PC's model.
+  const long = /\b(everything|in detail)\b|αναλυτικά/i.test(question);
+  const badges = long
+    ? [{ kind: "truncated", detail: "This answer reached the length limit on this PC and may be cut short.", value: null }]
+    : [];
   return stream(
     finishFields({
       ...base,
+      badges,
       status: "answered",
       text: pricing
         ? "Pricing stays the same for the first 1,000 people. [1]"
@@ -865,8 +894,9 @@ function conversationMessages(conversationId: string | undefined) {
         status: turn.status,
         kind: turn.kind,
         confidence: "medium",
-        badges: [],
+        badges: turn.badges ?? [],
         model: MODEL,
+        created_at: turn.created_at,
       },
     ]);
 }
@@ -887,7 +917,68 @@ function copyAnswerText(conversationId: string | undefined): string {
 // ---------------------------------------------------------------------------
 // Components (owned by the Components screen; kept as before)
 
-let settings: Settings = { theme: "system", model: "starter" };
+const SETTINGS_KEY = "ms_mock_settings";
+/** Browser tests set this key to "1" to start the preview in safe mode (lane L5). */
+const SAFE_MODE_KEY = "ms_mock_safe_mode";
+
+/** Lane L5's `Settings`, plus the network and onboarding fields (G2). Kept across reloads like the core's catalog. */
+function defaultSettings(): Settings {
+  return {
+    theme: "system",
+    model: "starter",
+    language: "en",
+    advanced: false,
+    proxy_mode: "system",
+    proxy_url: null,
+    models_dir: null,
+    backup_schedule: "off",
+    backup_folder: null,
+    backup_last_at: null,
+    download_limit_bps: null,
+    offline: false,
+    onboarded: false,
+    onboarding_step: 0,
+  };
+}
+
+let settings: Settings = { ...defaultSettings(), ...load<Partial<Settings>>(SETTINGS_KEY, {}) };
+
+function settingsView(): Settings {
+  const safe = storage()?.getItem(SAFE_MODE_KEY) === "1";
+  return {
+    ...settings,
+    safe_mode: safe,
+    safe_mode_banner: safe
+      ? settings.language === "el"
+        ? "Το MuteScroll Desktop ξεκίνησε σε ασφαλή λειτουργία μετά από ένα πρόβλημα. Οι βιβλιοθήκες σου είναι ασφαλείς."
+        : "MuteScroll Desktop started in safe mode after a problem. Your libraries are safe."
+      : null,
+  };
+}
+
+/** `settings_set`: only known fields, validated like `apply_patch`; 0 clears the download limit. */
+export function applySettingsPatch(current: Settings, args: unknown): Settings {
+  const next = { ...current };
+  const patch = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
+  if (patch.theme === "system" || patch.theme === "light" || patch.theme === "dark") next.theme = patch.theme;
+  if (patch.model === "starter" || patch.model === "larger") next.model = patch.model;
+  if (patch.language === "en" || patch.language === "el") next.language = patch.language;
+  if (typeof patch.advanced === "boolean") next.advanced = patch.advanced;
+  if (patch.proxy_mode === "system" || patch.proxy_mode === "none" || patch.proxy_mode === "manual") next.proxy_mode = patch.proxy_mode;
+  if (typeof patch.proxy_url === "string") next.proxy_url = patch.proxy_url.trim() || null;
+  if (typeof patch.models_dir === "string") next.models_dir = patch.models_dir.trim() || null;
+  if (typeof patch.download_limit_bps === "number" && Number.isFinite(patch.download_limit_bps)) {
+    next.download_limit_bps = patch.download_limit_bps > 0 ? Math.floor(patch.download_limit_bps) : null;
+  }
+  if (typeof patch.offline === "boolean") next.offline = patch.offline;
+  if (typeof patch.onboarded === "boolean") next.onboarded = patch.onboarded;
+  if (typeof patch.onboarding_step === "number" && Number.isInteger(patch.onboarding_step)) {
+    next.onboarding_step = Math.min(Math.max(0, patch.onboarding_step), 2);
+  }
+  return next;
+}
+
+const COMPONENTS_ROOT = "C:\\Users\\you\\AppData\\Local\\MuteScrollDesktop\\components";
 
 type MockJob = {
   id: string;
@@ -895,23 +986,139 @@ type MockJob = {
   progress: number;
   received: number;
   total: number;
+  name: string;
+  purpose: string;
+  role: string;
+  version: string | null;
+  model_name: string | null;
+  license: string | null;
+  source_host: string | null;
+  folder: string | null;
+  url: string | null;
 };
 
-let jobs: MockJob[] = [
-  { id: "search", status: "ready", progress: 100, received: 1, total: 1 },
-  { id: "embed", status: "queued", progress: 0, received: 0, total: 100 },
-  { id: "answers", status: "queued", progress: 0, received: 0, total: 100 },
-];
-
-function snapshotJobs(): ComponentState[] {
-  return jobs.map((job) => ({
-    id: job.id,
-    status: job.status,
-    progress: job.progress,
-    received: job.received,
-    total: job.total,
-  }));
+/** Lane L2's rows: the built-in search row, then `resources/components.toml` (sizes in bytes). */
+function freshJobs(): MockJob[] {
+  return [
+    {
+      id: "search",
+      status: "ready",
+      progress: 100,
+      received: 1,
+      total: 1,
+      name: "Keyword search",
+      purpose: "Finds exact words in your transcripts. Works right away.",
+      role: "search",
+      version: null,
+      model_name: null,
+      license: null,
+      source_host: null,
+      folder: null,
+      url: null,
+    },
+    {
+      id: "runtime",
+      status: "queued",
+      progress: 0,
+      received: 0,
+      total: 31_011_026,
+      name: "Answer engine",
+      purpose: "Runs the search and answer models on this PC.",
+      role: "runtime",
+      version: "b13465",
+      model_name: null,
+      license: "MIT",
+      source_host: "github.com",
+      folder: `${COMPONENTS_ROOT}\\runtime\\llama-b13465`,
+      url: "https://github.com/ggml-org/llama.cpp/releases/download/b13465/llama-b13465-bin-win-vulkan-x64.zip",
+    },
+    {
+      id: "embed",
+      status: "queued",
+      progress: 0,
+      received: 0,
+      total: 309_855_456,
+      name: "Meaning search",
+      purpose: "Finds passages by meaning, in Greek and English.",
+      role: "embed",
+      version: "embeddinggemma-2 Q8_0 @ 6ea3e3a",
+      model_name: "EmbeddingGemma-2",
+      license: "Apache-2.0",
+      source_host: "huggingface.co",
+      folder: `${COMPONENTS_ROOT}\\models`,
+      url: "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/6ea3e3a309d12a4779cfda98b8c19800d2d5da71/embeddinggemma-2-Q8_0.gguf",
+    },
+    {
+      id: "answers",
+      status: "queued",
+      progress: 0,
+      received: 0,
+      total: 1_280_835_840,
+      name: "Answer model · starter",
+      purpose: "Writes short answers from your transcripts, with timestamps.",
+      role: "chat",
+      version: "Qwen3.5-2B Q4_K_M @ f6d5376",
+      model_name: MODEL,
+      license: "Apache-2.0",
+      source_host: "huggingface.co",
+      folder: `${COMPONENTS_ROOT}\\models`,
+      url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
+    },
+  ];
 }
+
+let jobs: MockJob[] = freshJobs();
+
+function jobRow(job: MockJob): ComponentRow {
+  // Like the core: a download resumed while offline mode is on waits with the `offline` kind.
+  const offlineWait = job.status === "waiting" && settings.offline;
+  return {
+    ...job,
+    role: job.role as ComponentRow["role"],
+    speed_bps: job.status === "downloading" ? 12 * 1024 * 1024 : null,
+    eta_secs: null,
+    error: offlineWait ? "Offline mode is on." : null,
+    error_kind: offlineWait ? "offline" : null,
+  };
+}
+
+function snapshotJobs(): ComponentRow[] {
+  return jobs.map(jobRow);
+}
+
+/** Lane L2's `SystemProbe` for a 16 GB PC with one discrete graphics card. */
+const PROBE: SystemProbe = {
+  memory_gb: 16,
+  search_ready: true,
+  ram_total_mb: 16_384,
+  ram_available_mb: 6_144,
+  cpu_name: "AMD Ryzen 5 5600 6-Core Processor",
+  physical_cores: 6,
+  logical_cpus: 12,
+  avx: true,
+  avx2: true,
+  avx512: false,
+  gpus: [
+    {
+      name: "NVIDIA GeForce GTX 1660 SUPER",
+      vendor_id: 0x10de,
+      device_id: 0x21c4,
+      dedicated_vram_mb: 6_144,
+      budget_mb: 5_632,
+      usage_mb: 512,
+      discrete: true,
+      software: false,
+    },
+  ],
+  tier: "t3",
+  tier_reason: "A graphics card with 6 GB of its own memory runs answers.",
+  chat_device: "gpu",
+  free_disk_bytes: 44 * 1024 * 1024 * 1024,
+  emulated: false,
+  runtime_ready: false,
+  embed_ready: false,
+  answers_ready: false,
+};
 
 function findJob(id: string): MockJob {
   return jobs.find((job) => job.id === id) ?? jobs[0];
@@ -919,8 +1126,14 @@ function findJob(id: string): MockJob {
 
 function tickDownloads() {
   jobs = jobs.map((job) => {
+    if (job.status === "downloading" && settings.offline) {
+      return { ...job, status: "waiting" };
+    }
+    if (job.status === "waiting" && !settings.offline) {
+      return { ...job, status: "downloading" };
+    }
     if (job.status === "downloading") {
-      const received = Math.min(job.total, job.received + 34);
+      const received = Math.min(job.total, job.received + Math.ceil(job.total * 0.34));
       const progress = job.total === 0 ? 0 : Math.round((received * 100) / job.total);
       return {
         ...job,
@@ -938,6 +1151,23 @@ function tickDownloads() {
 
 function asComponentId(args: unknown): string {
   return argString(args, "id") ?? "search";
+}
+
+/**
+ * Browser tests set this key to "1" for a PC with no answer model ready (Download later, or the
+ * download paused or failed): `chat_status` is not ready and `chat_ask` answers `no_model`.
+ */
+const NO_MODEL_KEY = "ms_mock_no_model";
+
+function noModel(): boolean {
+  return storage()?.getItem(NO_MODEL_KEY) === "1";
+}
+
+/** Browser tests list assistant ids here whose entry points at a helper that is gone (lane L4 `needs_repair`). */
+const NEEDS_REPAIR_KEY = "ms_mock_needs_repair";
+
+function needsRepair(): string[] {
+  return load<string[]>(NEEDS_REPAIR_KEY, []).filter((item) => typeof item === "string");
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,7 +1326,15 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
         bytes: 2048,
       } as T;
     case "backup_restore":
-      return { cancelled: false, transcripts: state.transcripts.length, imported: 0, failed: [], catalog_restored: true } as T;
+      return {
+        cancelled: false,
+        transcripts: state.transcripts.length,
+        imported: 0,
+        failed: [],
+        catalog_restored: true,
+        libraries: state.libraries.filter((item) => !item.is_default).length,
+        titles: 0,
+      } as T;
     case "backup_set_schedule":
       return { schedule: argString(args, "schedule") ?? "weekly", folder: null, last_at: null, cancelled: false } as T;
     case "assistants_set_allowed": {
@@ -1162,7 +1400,7 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
         results,
         confidence: results.length === 0 ? "none" : results[0].score === 1 ? "high" : "medium",
         search_mode: "keyword_only",
-        note: results.length === 0 ? "No confident match in your transcripts." : null,
+        note: results.length === 0 ? CORE_TEXT.noMatchNote : null,
         took_ms: 3,
       } as T;
     }
@@ -1172,7 +1410,7 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
       return stopStream(argString(args, "request_id")) as T;
     case "chat_status":
       return {
-        ready: true,
+        ready: !noModel(),
         model: MODEL,
         label: `AI answer from ${MODEL} on this PC`,
         context_tokens: 8192,
@@ -1239,25 +1477,35 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
     }
     case "components_start":
     case "components_resume": {
+      // Like lane L2: without an id every component that is not ready is queued, and the answer-model row comes back.
+      if (command === "components_start" && !argString(args, "id")) {
+        for (const job of jobs) {
+          if (job.id !== "search" && job.status !== "ready") {
+            job.status = "downloading";
+          }
+        }
+        return jobRow(findJob("answers")) as T;
+      }
       const job = findJob(asComponentId(args));
       if (job.id !== "search") {
         job.status = "downloading";
         job.progress = job.progress || 0;
       }
-      return { ...job } as T;
+      return jobRow(job) as T;
     }
     case "components_pause": {
       const job = findJob(asComponentId(args));
       if (job.status === "downloading") {
         job.status = "paused";
       }
-      return { ...job } as T;
+      return jobRow(job) as T;
     }
     case "components_verify": {
       const job = findJob(asComponentId(args));
       job.status = "ready";
       job.progress = 100;
-      return { ...job } as T;
+      job.received = job.total;
+      return jobRow(job) as T;
     }
     case "components_cancel": {
       const job = findJob(asComponentId(args));
@@ -1266,14 +1514,21 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
         job.progress = 0;
         job.received = 0;
       }
-      return { ...job } as T;
+      return jobRow(job) as T;
     }
     case "components_remove":
     case "components_move":
     case "components_import_file":
-      return { ...findJob(asComponentId(args)) } as T;
+      return jobRow(findJob(asComponentId(args))) as T;
     case "system_probe":
-      return { memory_gb: 16, search_ready: true } as T;
+      return {
+        ...PROBE,
+        runtime_ready: findJob("runtime").status === "ready",
+        embed_ready: findJob("embed").status === "ready",
+        answers_ready: findJob("answers").status === "ready",
+      } as T;
+    case "app_take_screen":
+      return null as T;
     case "runtime_status":
       return {
         embed: "ready",
@@ -1284,14 +1539,11 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
         message: null,
       } as T;
     case "settings_get":
-      return settings as T;
+      return settingsView() as T;
     case "settings_set": {
-      const next = (args && typeof args === "object" ? args : {}) as Partial<Settings>;
-      settings = {
-        theme: next.theme ?? settings.theme,
-        model: next.model ?? settings.model,
-      };
-      return settings as T;
+      settings = applySettingsPatch(settings, args);
+      save(SETTINGS_KEY, settings);
+      return settingsView() as T;
     }
     case "connect_detect":
       return [
@@ -1300,7 +1552,12 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
         { id: "cursor", label: "Cursor", found: true },
         { id: "vscode", label: "VS Code", found: false },
         { id: "claude-desktop", label: "Claude Desktop", found: true },
-      ].map((item) => ({ ...item, connected: Boolean(state.connected[item.id]), config: null })) as T;
+      ].map((item) => ({
+        ...item,
+        connected: Boolean(state.connected[item.id]),
+        needs_repair: needsRepair().includes(item.id),
+        config: null,
+      })) as T;
     case "connect_preview": {
       const client = argString(args, "client") ?? "claude-code";
       const method = client === "claude-code" ? "cli" : client === "codex" ? "file_merge" : client === "claude-desktop" ? "bundle" : "deeplink";
@@ -1337,6 +1594,10 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
       }
       state.connected[client] = true;
       state.allowAssistants = true;
+      save(
+        NEEDS_REPAIR_KEY,
+        needsRepair().filter((id) => id !== client),
+      );
       state.log.unshift({ client, tool: null, at: new Date().toISOString(), allowed: true, query_len: null });
       commit();
       return {

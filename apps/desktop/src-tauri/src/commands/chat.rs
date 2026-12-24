@@ -5,11 +5,17 @@
 //! `chat://sources` (passages about to be read), `chat://status` (queued, reading, slow),
 //! `chat://progress` (summary steps, `done` of `total`), `chat://delta` (streamed text) and
 //! `chat://done` (the finished answer, its sources, checks and the AI label). The command also
-//! returns the same `ChatDone`. `chat_stop` cancels within about 2 s. Chats stay on this PC in
+//! returns the same `ChatDone`. `chat_stop` cancels within about 2 s, also while the model still
+//! reads the prompt (the runtime drops the request then). Chats stay on this PC in
 //! catalog.sqlite.
+//!
+//! While an answer or summary runs, the app counts as busy (`headless::begin`), and background
+//! embedding pauses; it resumes when the last answer ends, except in safe mode, where it stays
+//! off.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use msd_engine::Engine;
 use msd_index::{CatalogStore, MessageRecord};
@@ -301,6 +307,71 @@ enum Plan {
     Done(ChatDone),
 }
 
+/// Background embedding is paused while answers stream on an engine (ULTRAPLAN §3, embed
+/// queue). The pause is counted per engine, so overlapping answers (one running, one queued)
+/// resume it only when the last one ends. In safe mode it is never resumed (plan 7.7: no
+/// background embedding there).
+pub struct EmbedPause<'a> {
+    key: usize,
+    safe_mode: bool,
+    set_paused: Box<dyn Fn(bool) + 'a>,
+}
+
+fn pause_counts() -> &'static Mutex<HashMap<usize, usize>> {
+    static COUNTS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl<'a> EmbedPause<'a> {
+    /// Pause through `set_paused(true)` unless another answer on `key` already did.
+    pub fn begin(key: usize, safe_mode: bool, set_paused: impl Fn(bool) + 'a) -> Self {
+        let mut counts = pause_counts()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let active = counts.entry(key).or_insert(0);
+        *active += 1;
+        if *active == 1 {
+            set_paused(true);
+        }
+        Self {
+            key,
+            safe_mode,
+            set_paused: Box::new(set_paused),
+        }
+    }
+
+    /// The pause for `engine`, with this process's safe-mode switch.
+    pub fn for_engine(engine: &'a Mutex<Engine>) -> Self {
+        let key = engine as *const Mutex<Engine> as usize;
+        Self::begin(key, crate::setup::mode().safe_mode, move |paused| {
+            if let Ok(guard) = engine.lock() {
+                guard.pause_embedding(paused);
+            }
+        })
+    }
+}
+
+impl Drop for EmbedPause<'_> {
+    fn drop(&mut self) {
+        let mut counts = pause_counts()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let last = match counts.get_mut(&self.key) {
+            Some(active) => {
+                *active = active.saturating_sub(1);
+                *active == 0
+            }
+            None => true,
+        };
+        if last {
+            counts.remove(&self.key);
+            if !self.safe_mode {
+                (self.set_paused)(false);
+            }
+        }
+    }
+}
+
 /// Run one question (or summary) to the end. Blocking; call it off the main thread.
 pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone {
     let request_id = if args.request_id.trim().is_empty() {
@@ -427,6 +498,8 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
                 Lang::En => "Waiting for the previous answer to finish.",
                 Lang::El => "Περιμένει να τελειώσει η προηγούμενη απάντηση.",
             };
+            // The app stays open (tray) while this answer is queued or streams.
+            let _busy = crate::headless::begin(if summary { "summary" } else { "answer" });
             let mut on_queued = || {
                 sink.emit(
                     EVENT_STATUS,
@@ -452,6 +525,7 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
                 sink.emit(EVENT_DONE, to_value(&done));
                 return done;
             };
+            let _embed_pause = EmbedPause::for_engine(env.engine);
             let mut on_event = |event: Event<'_>| match event {
                 Event::Sources {
                     sources,
@@ -520,6 +594,11 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
         }
     };
     done.chatbot_id = profile.id.clone();
+    // A follow-up keeps its chat even when this turn is not saved (for example a refusal of
+    // an empty question): the UI sends this id back with the next question.
+    if done.conversation_id.is_none() {
+        done.conversation_id = args.conversation_id.clone().filter(|id| !id.is_empty());
+    }
     if args.persist && done.status != "empty" && !question.is_empty() {
         if let Some(store) = env.catalog {
             if let Ok(guard) = store.lock() {
@@ -1131,6 +1210,108 @@ mod tests {
         let named = run_ask(&env, args(&format!("Summarize «{other}»"), "s3"), &NoSink);
         assert_eq!(named.status, "answered", "{titles:?} {named:?}");
         assert_eq!(named.sources[0].title, other);
+    }
+
+    #[test]
+    fn embedding_pause_is_counted_and_safe_mode_never_resumes_it() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let record = |calls: &Arc<Mutex<Vec<bool>>>| {
+            let calls = Arc::clone(calls);
+            move |paused: bool| calls.lock().unwrap().push(paused)
+        };
+        // Two answers on one engine: paused once, resumed when the second ends.
+        let key = 0x5eed_0001;
+        let first = EmbedPause::begin(key, false, record(&calls));
+        let second = EmbedPause::begin(key, false, record(&calls));
+        assert_eq!(*calls.lock().unwrap(), vec![true]);
+        drop(first);
+        assert_eq!(*calls.lock().unwrap(), vec![true], "one answer still runs");
+        drop(second);
+        assert_eq!(*calls.lock().unwrap(), vec![true, false]);
+
+        // Safe mode: paused, never resumed.
+        let safe_calls = Arc::new(Mutex::new(Vec::new()));
+        let safe = EmbedPause::begin(0x5eed_0002, true, record(&safe_calls));
+        drop(safe);
+        assert_eq!(*safe_calls.lock().unwrap(), vec![true]);
+    }
+
+    #[test]
+    fn a_streaming_answer_keeps_the_app_busy_and_embedding_paused() {
+        let fake = Arc::new(
+            FakeChatModel::new("m", 4096)
+                .with_replies(["The price is 20 euros per seat [1]."])
+                .with_piece_delay(Duration::from_millis(15)),
+        );
+        let (engine, store, model) = setup(Some(fake));
+        let gate = GenerationGate::default();
+        let env = AskEnv {
+            engine: &engine,
+            catalog: Some(&store),
+            model,
+            gate: &gate,
+            limits: None,
+        };
+        let key = &engine as *const Mutex<Engine> as usize;
+        struct Watch {
+            key: usize,
+            seen: Mutex<Option<(bool, usize)>>,
+        }
+        impl ChatSink for Watch {
+            fn emit(&self, event: &str, _: serde_json::Value) {
+                if event == EVENT_DELTA {
+                    let mut seen = self.seen.lock().unwrap();
+                    if seen.is_none() {
+                        let paused = pause_counts()
+                            .lock()
+                            .unwrap()
+                            .get(&self.key)
+                            .copied()
+                            .unwrap_or(0);
+                        *seen = Some((crate::headless::keeps_running_in_tray(), paused));
+                    }
+                }
+            }
+        }
+        let watch = Watch {
+            key,
+            seen: Mutex::new(None),
+        };
+        let done = run_ask(&env, args("What is the price per seat?", "busy-1"), &watch);
+        assert_eq!(done.status, "answered", "{done:?}");
+        let (busy, paused) = watch.seen.lock().unwrap().expect("text streamed");
+        assert!(
+            busy,
+            "closing the window hides it to the tray while it streams"
+        );
+        assert_eq!(paused, 1, "embedding is paused while it streams");
+        assert!(
+            !pause_counts().lock().unwrap().contains_key(&key),
+            "and resumed afterwards"
+        );
+    }
+
+    #[test]
+    fn the_conversation_id_comes_back_even_when_the_turn_is_not_saved() {
+        let (engine, store, _) = setup(None);
+        let gate = GenerationGate::default();
+        let env = AskEnv {
+            engine: &engine,
+            catalog: Some(&store),
+            model: None,
+            gate: &gate,
+            limits: None,
+        };
+        let mut ask = args("What is the price per seat?", "cid-1");
+        ask.persist = false;
+        ask.conversation_id = Some("c-follow-up".into());
+        let sink = Collect::default();
+        let done = run_ask(&env, ask, &sink);
+        assert_eq!(done.conversation_id.as_deref(), Some("c-follow-up"));
+        let events = sink.0.lock().unwrap();
+        let (name, payload) = events.last().unwrap();
+        assert_eq!(name, EVENT_DONE);
+        assert_eq!(payload["conversation_id"], "c-follow-up");
     }
 
     #[test]

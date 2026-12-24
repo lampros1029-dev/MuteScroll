@@ -109,10 +109,12 @@ pub(crate) fn status_text(kind: &str, lang: Lang, count: usize) -> String {
     }
 }
 
+/// No answer model is ready. True whether it is downloading, paused, failed or not downloaded
+/// (the app's Ask screen replaces it with the download state and its buttons).
 pub fn no_model_text(lang: Lang) -> &'static str {
     match lang {
-        Lang::En => "Your chatbot is getting ready. You can search now.",
-        Lang::El => "Το chatbot σου ετοιμάζεται. Μπορείς ήδη να κάνεις αναζήτηση.",
+        Lang::En => "The answer model is not ready on this PC yet. Search works now.",
+        Lang::El => "Το μοντέλο απαντήσεων δεν είναι ακόμη έτοιμο σε αυτόν τον υπολογιστή. Η αναζήτηση λειτουργεί ήδη.",
     }
 }
 
@@ -445,6 +447,10 @@ fn answer_inner(
     }
     done.cited = cited_sources(&done.text, packed.len());
     done.badges.extend(verify_answer(&done.text, &packed, lang));
+    // Quote and open each cited source at the line the answer used, not the window's start.
+    if done.status != "refused" {
+        crate::focus::focus_cited(&done.text, &mut done.sources, &done.cited);
+    }
     if low_confidence && done.status == "answered" {
         done.badges
             .push(badge("low_confidence", low_confidence_text(lang)));

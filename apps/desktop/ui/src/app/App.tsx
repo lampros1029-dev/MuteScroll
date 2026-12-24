@@ -3,13 +3,14 @@ import { InternationalizationProvider } from "@astryxdesign/core/i18n";
 import elGR from "@astryxdesign/core/locales/el-GR.generated.js";
 import { Theme } from "@astryxdesign/core/theme";
 import { defaultThemeSlug, themes } from "../astryx-themes";
+import { toSettingsView } from "../ipc/adapters";
 import type { Settings } from "../ipc/bindings";
 import { invokeCommand } from "../ipc/client";
 import { LibraryProvider, useLibrary } from "./library";
-import { Onboarding, type OnboardingExit } from "./screens/Onboarding";
+import { Onboarding, restoreOnboardingStep, storedOnboardingStep, type OnboardingExit } from "./screens/Onboarding";
 import { Splash, type HealthResult } from "./screens/Splash";
 import { ComponentsProvider } from "./shell/components-store";
-import { screenAfterOnboarding } from "./shell/navigation";
+import { resolveOnboarding, screenAfterOnboarding } from "./shell/navigation";
 import { ShellSideNav, type Screen } from "./shell/page";
 import { ThemeModeProvider } from "./shell/stage";
 import {
@@ -43,7 +44,7 @@ function markOnboarded() {
 type Phase =
   | { kind: "splash" }
   | { kind: "onboarding" }
-  | { kind: "app"; screen: Screen; problem?: string | null; safeMode?: boolean };
+  | { kind: "app"; screen: Screen; problem?: string | null; problemKind?: string | null; safeMode?: boolean };
 
 /** Splash → onboarding (first start) → the app frame. Inside the providers, so a deep link can open the Reader. */
 function Phases({ onThemeChange }: { onThemeChange: (theme: ThemeMode) => void }) {
@@ -62,12 +63,31 @@ function Phases({ onThemeChange }: { onThemeChange: (theme: ThemeMode) => void }
     }
   }, [openRequest, phase.kind, selected]);
 
-  const afterSplash = useCallback((health: HealthResult) => {
+  const afterSplash = useCallback((health: HealthResult, settings: unknown) => {
     if (!health.healthy) {
-      setPhase({ kind: "app", screen: "repair", problem: health.message, safeMode: health.safeMode === true });
+      setPhase({
+        kind: "app",
+        screen: "repair",
+        problem: health.message,
+        problemKind: health.kind ?? null,
+        safeMode: health.safeMode === true,
+      });
       return;
     }
-    setPhase(onboarded() ? { kind: "app", screen: "home" } : { kind: "onboarding" });
+    // The core keeps `onboarded` / `onboarding_step` too (settings_set), so a reset WebView
+    // profile does not repeat onboarding; localStorage stays the fallback.
+    const view = settings ? toSettingsView(settings) : null;
+    const state = resolveOnboarding(
+      { onboarded: onboarded(), step: storedOnboardingStep() },
+      view ? { onboarded: view.onboarded, onboardingStep: view.onboardingStep } : null,
+    );
+    if (state.onboarded) {
+      markOnboarded();
+      setPhase({ kind: "app", screen: "home" });
+      return;
+    }
+    restoreOnboardingStep(state.step);
+    setPhase({ kind: "onboarding" });
   }, []);
 
   const finishOnboarding = useCallback((exit: OnboardingExit) => {
@@ -84,6 +104,7 @@ function Phases({ onThemeChange }: { onThemeChange: (theme: ThemeMode) => void }
         <ShellSideNav
           initialScreen={phase.screen}
           startupProblem={phase.problem ?? null}
+          startupProblemKind={phase.problemKind ?? null}
           safeMode={phase.safeMode === true}
           onThemeChange={onThemeChange}
         />

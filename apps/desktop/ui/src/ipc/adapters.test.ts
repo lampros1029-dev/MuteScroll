@@ -149,6 +149,19 @@ describe("search", () => {
     expect(toSearchResponse(null)).toEqual({ results: [], confidence: "none", search_mode: "keyword", note: null });
   });
 
+  it("names every speaker of a passage, not only the first", () => {
+    const [both, one, none] = toSearchResponse({
+      results: [
+        { id: "a", transcript_id: "t", text: "x", speakers: ["Speaker 1", "Speaker 2"] },
+        { id: "b", transcript_id: "t", text: "y", speakers: ["Speaker 2"] },
+        { id: "c", transcript_id: "t", text: "z", speakers: [] },
+      ],
+    }).results;
+    expect(both.speaker).toBe("Speaker 1, Speaker 2");
+    expect(one.speaker).toBe("Speaker 2");
+    expect(none.speaker).toBeNull();
+  });
+
   it("builds source links only for https sources, with t= seconds", () => {
     expect(sourceLink({ source_url: "https://example.org/watch?v=1", start_ms: 754_000 })).toBe(
       "https://example.org/watch?v=1&t=754",
@@ -220,8 +233,11 @@ describe("chatbots", () => {
 describe("connect", () => {
   it("reads detection rows, previews, results and self-tests", () => {
     expect(toDetected([{ id: "claude", found: true }, { client: "codex", detected: false, configured: true }])).toEqual([
-      { id: "claude", found: true, connected: undefined },
-      { id: "codex", found: false, connected: true },
+      { id: "claude", found: true, connected: undefined, needs_repair: false },
+      { id: "codex", found: false, connected: true, needs_repair: false },
+    ]);
+    expect(toDetected([{ id: "cursor", label: "Cursor", found: true, connected: true, needs_repair: true, config: null }])).toEqual([
+      { id: "cursor", label: "Cursor", found: true, connected: true, needs_repair: true },
     ]);
     expect(toPreview("claude mcp add ...")).toMatchObject({ snippet: "claude mcp add ..." });
     expect(toPreview({ summary: "Adds one entry", diff: "+ x", path: "C:\\c.json" })).toMatchObject({

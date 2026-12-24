@@ -11,6 +11,7 @@ import { toChatTurns } from "../../ipc/adapters";
 import type { ChatTurn } from "../../ipc/bindings";
 import { invokeCommand } from "../../ipc/client";
 import { useLibrary } from "../library";
+import { SafeModeBanner, useSettingsView } from "../SafeModeBanner";
 import { useComponents } from "../shell/components-store";
 import type { PanelSummary } from "../shell/components-model";
 import { fill, useShellStrings, type ShellStrings } from "../shell/strings";
@@ -25,6 +26,8 @@ type HomeProps = {
   onConnect?: () => void;
   onComponents?: () => void;
   onOpen: (id: string) => void;
+  /** Opens Repair from the safe-mode banner. */
+  onRepair?: () => void;
 };
 
 type Readiness = {
@@ -55,8 +58,9 @@ export function chatbotReadiness(summary: PanelSummary, hasRows: boolean, s: She
   return { status: "info", title: s.homeChatbotNeedsDownload };
 }
 
-export function Home({ onAdd, onSearch, onAsk, onConnect, onComponents, onOpen }: HomeProps) {
+export function Home({ onAdd, onSearch, onAsk, onConnect, onComponents, onOpen, onRepair }: HomeProps) {
   const s = useShellStrings();
+  const settings = useSettingsView();
   const { transcripts, hasTranscripts, loadSample, busy } = useLibrary();
   const { rows, summary } = useComponents();
   const [chats, setChats] = useState<ChatTurn[]>([]);
@@ -89,6 +93,8 @@ export function Home({ onAdd, onSearch, onAsk, onConnect, onComponents, onOpen }
           {s.privacy}
         </Text>
       </VStack>
+
+      <SafeModeBanner view={settings} onRepair={onRepair} />
 
       {readiness ? (
         <Banner
@@ -124,7 +130,6 @@ export function Home({ onAdd, onSearch, onAsk, onConnect, onComponents, onOpen }
               <ListItem
                 key={item.id}
                 label={item.title}
-                description={s.homeRecentReady}
                 onClick={() => onOpen(item.id)}
               />
             ))}

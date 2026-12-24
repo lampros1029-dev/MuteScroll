@@ -1,0 +1,286 @@
+//! Private folder permissions for a components folder moved outside `%LOCALAPPDATA%`.
+//!
+//! A folder made on another drive inherits that drive's ACL; on a non-system NTFS drive the root
+//! usually grants `Authenticated Users: Modify`, so another local account could drop a DLL next
+//! to `llama-server.exe`. [`make_private`] sets a protected DACL (this user, SYSTEM and
+//! Administrators, full control, inherited by everything inside) and Windows propagates it to
+//! the files already there.
+
+use std::path::Path;
+
+/// True when `path` is under this user's `%LOCALAPPDATA%` (already private to the user).
+pub fn under_local_app_data(path: &Path) -> bool {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return false;
+    };
+    let local = Path::new(&local);
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    crate::manager::resolved(path).starts_with(canon(local))
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+        ProgressInvokeNever, TreeSetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        TREE_SEC_INFO_RESET,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn wide_path(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// Reads a LocalAlloc'd NUL-terminated UTF-16 string and frees it.
+    ///
+    /// # Safety
+    /// `text` must be a valid NUL-terminated string allocated with LocalAlloc.
+    unsafe fn take_wide(text: *mut u16) -> String {
+        let mut len = 0usize;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text as *mut c_void);
+        out
+    }
+
+    pub fn current_user_sid() -> io::Result<String> {
+        // SAFETY: plain Win32 calls with buffers sized by the API; the token handle and the
+        // LocalAlloc'd string are released before returning.
+        unsafe {
+            let mut token: HANDLE = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut needed = 0u32;
+            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+            let mut buffer = vec![0u8; needed.max(64) as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr() as *mut c_void,
+                buffer.len() as u32,
+                &mut needed,
+            );
+            let error = io::Error::last_os_error();
+            CloseHandle(token);
+            if ok == 0 {
+                return Err(error);
+            }
+            let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+            let mut text: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(take_wide(text))
+        }
+    }
+
+    pub fn make_private(path: &Path) -> Result<(), String> {
+        let sid = current_user_sid().map_err(|e| format!("Could not read the user SID: {e}"))?;
+        // Protected (no inheritance from the drive), full control for this user, SYSTEM and
+        // Administrators, inherited by sub-folders and files.
+        let sddl = wide(&format!(
+            "D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        ));
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: valid NUL-terminated SDDL; the descriptor is freed below.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "Could not build the folder permissions: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut dacl: *mut ACL = null_mut();
+        // SAFETY: `descriptor` came from the call above; `dacl` points into it.
+        let got = unsafe {
+            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+        };
+        let result = if got == 0 || present == 0 {
+            Err("Could not build the folder permissions.".to_string())
+        } else {
+            let name = wide_path(path);
+            // SAFETY: `name` is NUL-terminated; `dacl` stays valid until LocalFree below.
+            // TREE_SEC_INFO_RESET walks the whole tree: plain SetNamedSecurityInfoW skips the
+            // propagation when the folder's own DACL is already the same, which left files
+            // renamed in from another folder with that folder's inherited permissions.
+            let status = unsafe {
+                TreeSetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    dacl,
+                    null_mut(),
+                    TREE_SEC_INFO_RESET,
+                    None,
+                    ProgressInvokeNever,
+                    std::ptr::null(),
+                )
+            };
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Could not make the folder private: {}",
+                    io::Error::from_raw_os_error(status as i32)
+                ))
+            }
+        };
+        // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        unsafe { LocalFree(descriptor) };
+        result
+    }
+
+    pub fn dacl_sddl(path: &Path) -> Result<String, String> {
+        let name = wide_path(path);
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: NUL-terminated name; out pointers are valid; the descriptor is freed below.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32).to_string());
+        }
+        let mut text: *mut u16 = null_mut();
+        // SAFETY: `descriptor` came from GetNamedSecurityInfoW; `text` is freed by take_wide.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                null_mut(),
+            )
+        };
+        let out = if ok == 0 {
+            Err(io::Error::last_os_error().to_string())
+        } else {
+            // SAFETY: LocalAlloc'd, NUL-terminated.
+            Ok(unsafe { take_wide(text) })
+        };
+        // SAFETY: allocated by GetNamedSecurityInfoW.
+        unsafe { LocalFree(descriptor) };
+        out
+    }
+}
+
+/// Protected DACL on `path` (this user, SYSTEM, Administrators), propagated to what is inside.
+#[cfg(windows)]
+pub fn make_private(path: &Path) -> Result<(), String> {
+    win::make_private(path)
+}
+
+#[cfg(not(windows))]
+pub fn make_private(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// The folder's DACL as SDDL (tests and diagnostics).
+#[cfg(windows)]
+pub fn dacl_sddl(path: &Path) -> Result<String, String> {
+    win::dacl_sddl(path)
+}
+
+#[cfg(windows)]
+pub fn current_user_sid() -> Result<String, String> {
+    win::current_user_sid().map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_private_folder_keeps_out_every_other_account() {
+        let dir = crate::scratch_dir().join(format!("acl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        std::fs::write(dir.join("runtime").join("ggml-base.dll"), b"x").unwrap();
+        make_private(&dir).unwrap();
+        // A file renamed in later keeps its old permissions until the folder is made private
+        // again, even though the folder's own DACL does not change.
+        let outside = dir.with_file_name(format!("acl-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("ggml-cpu.dll"), b"y").unwrap();
+        std::fs::rename(
+            outside.join("ggml-cpu.dll"),
+            dir.join("runtime").join("ggml-cpu.dll"),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&outside);
+        make_private(&dir).unwrap();
+        let sid = current_user_sid().unwrap();
+        for path in [
+            dir.clone(),
+            dir.join("runtime"),
+            dir.join("runtime").join("ggml-base.dll"),
+            dir.join("runtime").join("ggml-cpu.dll"),
+        ] {
+            let sddl = dacl_sddl(&path).unwrap();
+            assert!(sddl.contains(&sid), "{sddl}");
+            // Only this user, SYSTEM and Administrators: no Authenticated Users (AU), Users (BU),
+            // Everyone (WD) or other accounts.
+            for other in [";AU)", ";BU)", ";WD)"] {
+                assert!(!sddl.contains(other), "{}: {sddl}", path.display());
+            }
+            let trustees: Vec<&str> = sddl
+                .split('(')
+                .skip(1)
+                .filter_map(|ace| ace.trim_end_matches(')').rsplit(';').next())
+                .collect();
+            assert!(
+                trustees
+                    .iter()
+                    .all(|t| *t == sid || *t == "SY" || *t == "BA"),
+                "{}: {sddl}",
+                path.display()
+            );
+        }
+        assert!(
+            dacl_sddl(&dir).unwrap().starts_with("D:P"),
+            "the folder is protected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

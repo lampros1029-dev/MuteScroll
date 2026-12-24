@@ -43,6 +43,38 @@ pub fn downloads_continue_notice(language: &str) -> &'static str {
     }
 }
 
+/// An assistant's self-reported name, safe to show: no control characters, one line, at most
+/// 48 characters.
+pub fn display_client_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut name: String = cleaned.chars().take(48).collect();
+    if cleaned.chars().count() > 48 {
+        name.push('…');
+    }
+    if name.is_empty() {
+        "An assistant".to_string()
+    } else {
+        name
+    }
+}
+
+/// The notification shown when an assistant asks to search and no window is in view.
+pub fn approval_notice(language: &str, client: &str) -> String {
+    if language == "el" {
+        format!(
+            "Το «{client}» ζήτησε από το MuteScroll Desktop να ψάξει στις βιβλιοθήκες σου. Κάνε κλικ για να απαντήσεις."
+        )
+    } else {
+        format!("«{client}» asked MuteScroll Desktop to search your libraries. Click to answer.")
+    }
+}
+
 /// Create the tray icon. Safe to call once per process.
 pub fn create(app: &AppHandle, headless: bool, language: &str) -> tauri::Result<()> {
     let text = labels(language);
@@ -93,5 +125,22 @@ mod tests {
         assert!(tray_tooltip(true, "en").contains("Serving your assistants"));
         assert_eq!(tray_tooltip(false, "el"), "MuteScroll Desktop");
         assert!(downloads_continue_notice("en").contains("background"));
+    }
+
+    #[test]
+    fn approval_notice_in_english_and_greek_with_a_safe_name() {
+        assert_eq!(
+            approval_notice("en", "Claude"),
+            "«Claude» asked MuteScroll Desktop to search your libraries. Click to answer."
+        );
+        assert!(approval_notice("el", "Claude").starts_with("Το «Claude» ζήτησε"));
+        assert_eq!(display_client_name("  Claude\n\u{7}Code "), "Claude Code");
+        assert_eq!(display_client_name("\t"), "An assistant");
+        let long = "x".repeat(80);
+        assert_eq!(display_client_name(&long).chars().count(), 49);
+        for language in ["en", "el"] {
+            let text = approval_notice(language, "Claude").to_lowercase();
+            assert!(!text.contains("any "), "{text}");
+        }
     }
 }

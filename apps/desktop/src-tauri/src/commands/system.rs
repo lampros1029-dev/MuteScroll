@@ -61,3 +61,11 @@ pub fn system_probe() -> Result<SystemProbe, String> {
 pub fn runtime_status() -> Result<RuntimeStatus, String> {
     Ok(msd_runtime::status())
 }
+
+/// `app_take_screen`: the screen the app was opened for, once (`"connect"` after a click on
+/// "«X» asked to search your libraries"), else `null`. The page calls it when it starts; a page
+/// that is already running gets the `app://screen` event instead.
+#[tauri::command]
+pub fn app_take_screen() -> Result<Option<String>, String> {
+    Ok(crate::setup::take_pending_screen())
+}

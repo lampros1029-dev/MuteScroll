@@ -33,6 +33,7 @@ describe("health splash", () => {
     expect(healthFrom(true, { embed: "ready", chat: "failed", message: "Windows blocked it." })).toEqual({
       healthy: false,
       message: "Windows blocked it.",
+      kind: null,
     });
     expect(healthFrom(true, { embed: "waiting", chat: "waiting" }).healthy).toBe(true);
   });
@@ -56,14 +57,14 @@ describe("Home and Components lines", () => {
       row.role === "chat" ? { ...row, status: "downloading" as const, progress: 62 } : row,
     );
     expect(chatbotReadiness(summarize(downloading), true, en)?.title).toBe(
-      "Your chatbot is getting ready · 62%. You can search now.",
+      "Answers are getting ready · 62%. You can search now.",
     );
     const checking = ROWS.map((row) =>
       row.role === "chat" ? { ...row, status: "verifying" as const, received: row.total, progress: 100 } : row,
     );
     expect(chatbotReadiness(summarize(checking), true, en)?.title).toBe(en.homeChatbotVerifying);
     const ready = ROWS.map((row) => ({ ...row, status: "ready" as const, received: row.total }));
-    expect(chatbotReadiness(summarize(ready), true, en)?.title).toBe("Your chatbot is ready.");
+    expect(chatbotReadiness(summarize(ready), true, en)?.title).toBe("Answers are ready.");
   });
 
   it("writes the download header without a time until one is measured", () => {
@@ -78,9 +79,9 @@ describe("Home and Components lines", () => {
 });
 
 describe("Advanced model choice", () => {
-  it("offers the starter and the larger model, local first", () => {
+  it("offers only the answer models the manifest lists (no larger one until it ships)", () => {
     const options = modelOptions(ROWS, en);
-    expect(options.map((option) => option.value)).toEqual(["starter", "larger"]);
+    expect(options.map((option) => option.value)).toEqual(["starter"]);
     expect(options[0].label).toBe("Starter model (recommended) · Qwen3.5-2B");
   });
 

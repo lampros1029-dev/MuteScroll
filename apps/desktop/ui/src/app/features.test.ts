@@ -9,12 +9,22 @@ import {
   answerParts,
   applyDone,
   citationLabel,
+  defaultScopeLabel,
   isRefusal,
+  quotedLines,
+  stoppedNote,
   visibleBadges,
   type Turn,
 } from "./screens/Ask";
 import { DEFAULT_CHATBOT, newChatbotId, profileForSave } from "./screens/Chatbot";
-import { assistantName, ASSISTANT_IDS, MORE_ASSISTANTS, normalizeClientId } from "./screens/Connect";
+import {
+  assistantName,
+  ASSISTANT_IDS,
+  logClientName,
+  logTime,
+  MORE_ASSISTANTS,
+  normalizeClientId,
+} from "./screens/Connect";
 import { articlesFor, filterArticles, shortcuts } from "./screens/Help";
 import { hoursText, librarySummary, statusText } from "./screens/Libraries";
 import { citedPassage, focusFromStamp, focusIndex, markUncertain, segmentAt } from "./screens/Reader";
@@ -96,6 +106,32 @@ describe("Ask", () => {
     expect(answerForCopy(turn, () => "Talk", copy)).toBe(
       `A [1]\n\nAI answer from Qwen3.5-2B on this PC\n\n[1] Talk @ 12:34: “q”\n\n${copy.copyFooter}`,
     );
+  });
+});
+
+describe("Ask details from the real app (24 Dec)", () => {
+  it("says nothing was written when Stop came before the first word", () => {
+    expect(stoppedNote({ answer: "" }, copy)).toBe(copy.askStoppedEmpty);
+    expect(stoppedNote({ answer: "  " }, copyEl)).toBe(copyEl.askStoppedEmpty);
+    expect(stoppedNote({ answer: "Half an answer" }, copy)).toBe(copy.askStoppedNote);
+  });
+
+  it("keeps one quoted line per segment", () => {
+    expect(quotedLines("[00:00] Speaker 1: a\n[00:10] Speaker 2: b\n\n")).toEqual([
+      "[00:00] Speaker 1: a",
+      "[00:10] Speaker 2: b",
+    ]);
+  });
+
+  it("names a chat profile's libraries where it answers from", () => {
+    const libraries = [
+      { id: "lib_k", name: "Kitchen" },
+      { id: "lib_s", name: "Sample library" },
+    ];
+    expect(defaultScopeLabel({ libraries: ["lib_k"] }, libraries, "All libraries")).toBe("Kitchen");
+    expect(defaultScopeLabel({ libraries: ["lib_k", "lib_s"] }, libraries, "All libraries")).toBe("Kitchen, Sample library");
+    expect(defaultScopeLabel({ libraries: [] }, libraries, "All libraries")).toBe("All libraries");
+    expect(defaultScopeLabel({ libraries: ["gone"] }, libraries, "All libraries")).toBe("All libraries");
   });
 });
 
@@ -239,6 +275,17 @@ describe("Connect", () => {
     ]);
     expect(normalizeClientId("claude")).toBe("claude-code");
     expect(MORE_ASSISTANTS).not.toContain("Grok");
+  });
+
+  it("names each assistant in the Connections log and writes the time in the app's language", () => {
+    expect(logClientName("codex", copy)).toBe("Codex");
+    expect(logClientName("E2E  Test\nClient", copy)).toBe("E2E Test Client");
+    expect(logClientName("   ", copy)).toBe("More assistants");
+    const at = "2026-12-24T04:41:24Z";
+    expect(logTime(at, "en")).not.toMatch(/π\.μ\.|μ\.μ\./);
+    expect(logTime(at, "en")).toMatch(/2026/);
+    expect(logTime(at, "el")).toMatch(/2026/);
+    expect(logTime("not a date", "en")).toBe("not a date");
   });
 });
 

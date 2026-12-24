@@ -1,7 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
-import { ChatMessage, ChatMessageBubble, ChatMessageList, ChatSystemMessage } from "@astryxdesign/core/Chat";
+import {
+  ChatMessage,
+  ChatMessageBubble,
+  ChatMessageList,
+  ChatMessageMetadata,
+  ChatSystemMessage,
+} from "@astryxdesign/core/Chat";
 import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Heading } from "@astryxdesign/core/Heading";
@@ -40,12 +46,49 @@ import {
 } from "../../ipc/adapters";
 import { errorText, invokeCommand, invokeOptional, listenEvent, type Unlisten } from "../../ipc/client";
 import { useLibrary } from "../library";
-import { DEFAULT_CHATBOT } from "./Chatbot";
+import { useSettingsView } from "../SafeModeBanner";
+import { useComponents } from "../shell/components-store";
+import type { ComponentRow, PanelSummary } from "../shell/components-model";
+import { useShellStrings, type ShellStrings } from "../shell/strings";
+import { useUiLanguage } from "../theme";
+import { DEFAULT_CHATBOT, localizeChatbot, starterTitles } from "./Chatbot";
+import { chatbotReadiness } from "./Home";
 import { citedPassage, CopyButton, OpenSourceButton } from "./Reader";
 
 type AskProps = {
   onOpen: (id: string, timestamp?: string) => void;
+  /** Library to ask about when the screen opens ("Chat with this library"). */
+  initialLibrary?: string | null;
+  /** Opens Components ("Show downloads") while answers wait for the answer model. */
+  onComponents?: () => void;
+  /** Opens Search with this text ("Search instead"). */
+  onSearch?: (text: string) => void;
 };
+
+export type AnswerReadiness = { status: "info" | "warning" | "success"; title: string };
+
+/**
+ * Why answers cannot run yet, the same states Home shows (plan 6.4/6.9): the model downloads,
+ * is paused, failed, waits for offline mode, needs a download, or is on disk and starting.
+ */
+export function answerReadiness(
+  summary: PanelSummary,
+  rows: readonly ComponentRow[],
+  s: ShellStrings,
+  offline: boolean,
+): AnswerReadiness {
+  if (summary.chatReady) {
+    return { status: "info", title: s.homeChatbotStarting };
+  }
+  if (offline) {
+    return { status: "warning", title: s.homeChatbotOffline };
+  }
+  if (summary.chatStatus === "failed") {
+    return { status: "warning", title: s.homeChatbotFailed };
+  }
+  const line = chatbotReadiness(summary, rows.length > 0, s);
+  return line && line.status !== "success" ? line : { status: "info", title: s.homeChatbotNeedsDownload };
+}
 
 type TurnStatus = "streaming" | "done" | "error";
 
@@ -72,6 +115,11 @@ export type Turn = {
   note?: string | null;
   lowConfidence?: boolean;
   conversationId?: string | null;
+  /** The chat profile that answered (`ChatDone.chatbot_id`). */
+  chatbotId?: string | null;
+  /** `en` or `el`: the language the answer is written in. */
+  language?: string | null;
+  model?: string | null;
 };
 
 const ALL = "all";
@@ -143,16 +191,94 @@ export function answerForCopy(turn: Turn, titleOf: (id: string) => string, copy:
   return [turn.answer, "", turn.label ?? copy.askAi, ...(sources.length > 0 ? ["", ...sources] : []), "", copy.copyFooter].join("\n");
 }
 
-/** Badges worth a line of their own. Low confidence and Stop have their own wording. */
+/**
+ * What "Answer from" means before the user picks a library: a chat profile with libraries answers
+ * only from those (the core uses them when no library is sent), so the option names them.
+ */
+export function defaultScopeLabel(
+  chatbot: Pick<ChatbotProfile, "libraries">,
+  libraries: readonly { id: string; name: string }[],
+  allLabel: string,
+): string {
+  const names = (chatbot.libraries ?? [])
+    .map((id) => libraries.find((item) => item.id === id)?.name)
+    .filter((name): name is string => Boolean(name));
+  return names.length > 0 ? names.join(", ") : allLabel;
+}
+
+/** The line under a stopped answer: it says nothing was written when Stop came before the first word. */
+export function stoppedNote(turn: Pick<Turn, "answer">, copy: Pick<Copy, "askStoppedNote" | "askStoppedEmpty">): string {
+  return turn.answer.trim() ? copy.askStoppedNote : copy.askStoppedEmpty;
+}
+
+/** A quoted passage keeps one line per timestamped segment, as the core sends it. */
+export function quotedLines(text: string): string[] {
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+/** The lines of the whole passage window that are not already quoted (for "Show the whole passage"). */
+export function moreLines(text: string, context: string | undefined): string[] {
+  if (!context) {
+    return [];
+  }
+  const quoted = new Set(quotedLines(text));
+  const all = quotedLines(context);
+  return all.length > quoted.size && all.some((line) => !quoted.has(line)) ? all : [];
+}
+
+function QuotedLines({ text, context, copy }: { text: string; context?: string; copy: Copy }) {
+  const whole = moreLines(text, context);
+  return (
+    <VStack gap={1}>
+      {quotedLines(text).map((line, index) => (
+        <Text key={index} as="p">
+          {line}
+        </Text>
+      ))}
+      {whole.length > 0 ? (
+        <Collapsible trigger={copy.askShowMore} defaultIsOpen={false}>
+          <VStack gap={1}>
+            {whole.map((line, index) => (
+              <Text key={index} as="p" color="secondary">
+                {line}
+              </Text>
+            ))}
+          </VStack>
+        </Collapsible>
+      ) : null}
+    </VStack>
+  );
+}
+
+/** Badges with their own wording elsewhere: low confidence, Stop, and the length limit. */
+const OWN_LINE_BADGES = new Set(["low_confidence", "stopped", "truncated"]);
+
+/** Badges worth a line of their own. Low confidence, Stop and the length limit have their own wording. */
 export function visibleBadges(turn: Turn): string[] {
   const badges = turn.badges ?? [];
   if (badges.length > 0) {
     return badges
-      .filter((badge) => badge.kind !== "low_confidence" && badge.kind !== "stopped")
+      .filter((badge) => !OWN_LINE_BADGES.has(badge.kind))
       .map((badge) => badge.detail)
       .filter(Boolean);
   }
   return turn.flags.filter((flag) => flag && flag !== "closest");
+}
+
+/** The answer hit the length limit for this PC's model (badge kind `truncated`). */
+export function isTruncated(turn: Turn): boolean {
+  return (turn.badges ?? []).some((badge) => badge.kind === "truncated");
+}
+
+/** "Answer in Greek" when the answer's language is not the UI language. */
+export function answerLanguageNote(turn: Turn, uiLanguage: string, copy: Copy): string | null {
+  if (!turn.language || turn.language === uiLanguage) {
+    return null;
+  }
+  return turn.language === "el" ? copy.askAnswerInGreek : turn.language === "en" ? copy.askAnswerInEnglish : null;
 }
 
 /** Merges a finished answer into its turn. Pure, so it is unit tested. */
@@ -160,15 +286,16 @@ export function applyDone(turn: Turn, done: ChatDone, copy: Copy): Turn {
   const answer = done.answer && done.answer.length >= turn.answer.length ? done.answer : turn.answer;
   const outcome = done.status ?? null;
   const refused = done.refused ?? (outcome === "refused" || done.confidence === "none" || isRefusal(answer, copy));
+  const model = done.model ?? turn.model ?? null;
   return {
     ...turn,
     answer,
     citations: refused ? [] : done.citations.length > 0 ? done.citations : turn.citations,
-    label: done.label ?? turn.label,
+    label: done.label ?? (done.model ? fill(copy.askAiFrom, { model: done.model }) : null) ?? turn.label,
     confidence: done.confidence ?? turn.confidence,
     refused,
     stopped: done.stopped ?? outcome === "stopped",
-    summary: done.summary ?? turn.summary,
+    summary: done.summary ?? (done.kind ? done.kind === "summary" : turn.summary),
     flags: done.flags ?? [],
     badges: done.badges ?? [],
     status: done.error || outcome === "failed" ? "error" : "done",
@@ -180,6 +307,9 @@ export function applyDone(turn: Turn, done: ChatDone, copy: Copy): Turn {
     note: null,
     lowConfidence: done.low_confidence ?? done.confidence === "low",
     conversationId: done.conversation_id ?? turn.conversationId ?? null,
+    chatbotId: done.chatbot_id ?? turn.chatbotId ?? null,
+    language: done.language ?? turn.language ?? null,
+    model,
   };
 }
 
@@ -237,15 +367,19 @@ function AnswerText({ turn, onCite }: { turn: Turn; onCite: (citation: Citation)
   );
 }
 
-export function Ask({ onOpen }: AskProps) {
+export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: AskProps) {
   const copy = useCopy();
-  const { hasTranscripts, libraries, titleOf, askScope, setAskScope } = useLibrary();
+  const s = useShellStrings();
+  const uiLanguage = useUiLanguage();
+  const { hasTranscripts, libraries, transcripts, titleOf, askScope, setAskScope } = useLibrary();
+  const { rows: componentRows, summary: componentSummary } = useComponents();
+  const settingsView = useSettingsView();
   const [question, setQuestion] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
   const [history, setHistory] = useState<ChatTurn[]>([]);
   const [chatbots, setChatbots] = useState<ChatbotProfile[]>([DEFAULT_CHATBOT]);
   const [chatbotId, setChatbotId] = useState<string>(DEFAULT_CHATBOT.id);
-  const [scope, setScope] = useState<string>(ALL);
+  const [scope, setScope] = useState<string>(initialLibrary ?? ALL);
   const [scopedTranscript, setScopedTranscript] = useState<{ id: string; title: string } | null>(null);
   const [model, setModel] = useState<ModelState | null>(null);
   const [becameReady, setBecameReady] = useState(false);
@@ -259,7 +393,20 @@ export function Ask({ onOpen }: AskProps) {
   const consumedScope = useRef(false);
 
   const busy = turns.some((turn) => turn.status === "streaming");
-  const chatbot = chatbots.find((item) => item.id === chatbotId) ?? chatbots[0] ?? DEFAULT_CHATBOT;
+  /** The newest question, scrolled to the top when it is asked so its answer streams in view. */
+  const lastQuestion = useRef<HTMLElement | null>(null);
+  const shownTurns = useRef(0);
+  const lastStreaming = turns[turns.length - 1]?.status === "streaming";
+  const titles = useMemo(
+    () => starterTitles(transcripts),
+    [transcripts],
+  );
+  const shownChatbots = useMemo(
+    () => chatbots.map((item) => localizeChatbot(item, copy, titles)),
+    [chatbots, copy, titles],
+  );
+  const chatbot = shownChatbots.find((item) => item.id === chatbotId) ?? shownChatbots[0] ?? DEFAULT_CHATBOT;
+  const readiness = answerReadiness(componentSummary, componentRows, s, settingsView?.offline === true);
   const userLibraries = libraries.filter((item) => !item.is_default);
 
   const loadHistory = useCallback(() => {
@@ -485,12 +632,20 @@ export function Ask({ onOpen }: AskProps) {
     setTurns(loaded);
   }
 
+  useEffect(() => {
+    if (turns.length > shownTurns.current && lastStreaming) {
+      const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+      lastQuestion.current?.scrollIntoView?.({ block: "start", behavior: reduced ? "auto" : "smooth" });
+    }
+    shownTurns.current = turns.length;
+  }, [turns.length, lastStreaming]);
+
   const scopeOptions = [
-    { value: ALL, label: copy.searchAllLibraries },
+    { value: ALL, label: defaultScopeLabel(chatbot, libraries, copy.searchAllLibraries) },
     ...userLibraries.map((item) => ({ value: item.id, label: item.name })),
     ...(scopedTranscript ? [{ value: "transcript", label: fill(copy.askScopeTranscript, { title: scopedTranscript.title }) }] : []),
   ];
-  const chatbotOptions = chatbots.map((item) => ({ value: item.id, label: item.name }));
+  const chatbotOptions = shownChatbots.map((item) => ({ value: item.id, label: item.name }));
   const latest = [...turns].reverse().find((turn) => turn.status !== "streaming");
 
   return (
@@ -501,11 +656,15 @@ export function Ask({ onOpen }: AskProps) {
       </Text>
       {hasTranscripts && model && !model.ready ? (
         <Banner
-          status="info"
-          title={
-            model.downloading && model.progress != null
-              ? fill(copy.askModelProgress, { percent: model.progress })
-              : copy.componentsGettingReady
+          status={readiness.status}
+          title={readiness.title}
+          endContent={
+            <HStack gap={2} wrap="wrap">
+              {onSearch ? <Button label={s.homeSearchNow} variant="secondary" onClick={() => onSearch("")} /> : null}
+              {onComponents && !componentSummary.chatReady ? (
+                <Button label={s.homeShowDownloads} variant="secondary" onClick={onComponents} />
+              ) : null}
+            </HStack>
           }
         />
       ) : null}
@@ -519,12 +678,17 @@ export function Ask({ onOpen }: AskProps) {
       ) : null}
       {turns.length > 0 ? (
         <ChatMessageList isStreaming={busy} align="top" gap={4}>
-          {turns.map((turn) => (
+          {turns.map((turn, index) => (
             <TurnView
               key={turn.key}
+              questionRef={index === turns.length - 1 ? lastQuestion : undefined}
               turn={turn}
               copy={copy}
-              chatbotName={chatbot.name}
+              chatbotName={shownChatbots.find((item) => item.id === turn.chatbotId)?.name ?? chatbot.name}
+              noModelNote={readiness.title}
+              onSearch={onSearch}
+              onAskAgain={busy || turn.summary ? undefined : () => void send(turn.question)}
+              uiLanguage={uiLanguage}
               titleOf={titleOf}
               onCite={(citation) => onOpen(citation.transcript_id, citation.timestamp)}
               onPick={(transcript) =>
@@ -642,7 +806,7 @@ export function Ask({ onOpen }: AskProps) {
               <ListItem
                 key={turn.id ?? `${turn.question}-${index}`}
                 label={turn.question}
-                description={turn.chatbot ? (chatbots.find((item) => item.id === turn.chatbot)?.name ?? undefined) : undefined}
+                description={turn.chatbot ? (shownChatbots.find((item) => item.id === turn.chatbot)?.name ?? undefined) : undefined}
                 onClick={() => {
                   void openConversation(turn, index);
                 }}
@@ -672,32 +836,47 @@ export function Ask({ onOpen }: AskProps) {
 }
 
 function TurnView({
+  questionRef,
   turn,
   copy,
   chatbotName,
   titleOf,
   onCite,
   onPick,
+  uiLanguage,
+  noModelNote,
+  onSearch,
+  onAskAgain,
 }: {
+  questionRef?: Ref<HTMLElement>;
   turn: Turn;
   copy: Copy;
   chatbotName: string;
+  uiLanguage: string;
   titleOf: (id: string) => string;
   onCite: (citation: Citation) => void;
   onPick: (transcript: Transcript) => void;
+  /** Shown instead of the core's text when no answer model was ready. */
+  noModelNote?: string;
+  onSearch?: (text: string) => void;
+  onAskAgain?: () => void;
 }) {
   const streaming = turn.status === "streaming";
   const badges = streaming ? [] : visibleBadges(turn);
   const conversation = turn.conversationId ?? null;
+  const languageNote = streaming ? null : answerLanguageNote(turn, uiLanguage, copy);
   return (
     <>
-      <ChatMessage sender="user">
+      <ChatMessage sender="user" ref={questionRef}>
         <ChatMessageBubble>
           <Text as="span">{turn.question}</Text>
         </ChatMessageBubble>
       </ChatMessage>
       <ChatMessage sender="assistant" name={chatbotName}>
-        <ChatMessageBubble variant="ghost">
+        <ChatMessageBubble
+          variant="ghost"
+          metadata={languageNote ? <ChatMessageMetadata footer={languageNote} /> : undefined}
+        >
           <VStack gap={3}>
             {streaming && turn.progress ? (
               <ProgressBar
@@ -710,9 +889,16 @@ function TurnView({
                 {turn.note ?? (turn.summary ? copy.askSummarizing : copy.askLooking)}
               </Text>
             ) : null}
-            {turn.answer ? <AnswerText turn={turn} onCite={onCite} /> : null}
+            {turn.answer && !(turn.outcome === "no_model" && noModelNote) ? <AnswerText turn={turn} onCite={onCite} /> : null}
+            {!streaming && turn.outcome === "no_model" && noModelNote ? (
+              <Text as="p" color="secondary">
+                {noModelNote}
+              </Text>
+            ) : null}
             {turn.error ? <Banner status="error" title={copy.askStopped} description={turn.error} /> : null}
-            {turn.stopped ? <ChatSystemMessage>{copy.askStoppedNote}</ChatSystemMessage> : null}
+            {turn.stopped ? (
+              <ChatSystemMessage>{stoppedNote(turn, copy)}</ChatSystemMessage>
+            ) : null}
             {!streaming && turn.outcome === "pick_transcript" && (turn.candidates ?? []).length > 0 ? (
               <List header={copy.askPickTranscript} hasDividers>
                 {(turn.candidates ?? []).map((candidate) => (
@@ -721,9 +907,15 @@ function TurnView({
               </List>
             ) : null}
             {!streaming && !turn.refused && turn.lowConfidence ? <Banner status="warning" title={copy.askLow} /> : null}
+            {!streaming && isTruncated(turn) ? <Banner status="info" title={copy.askTruncated} /> : null}
             {badges.map((detail) => (
               <Banner key={detail} status="warning" title={detail} />
             ))}
+            {!streaming && (turn.refused || turn.outcome === "no_model") && onSearch ? (
+              <HStack gap={2} wrap="wrap">
+                <Button label={copy.askSearchInstead} variant="secondary" onClick={() => onSearch(turn.question)} />
+              </HStack>
+            ) : null}
             {!streaming && turn.refused && turn.closest.length > 0 ? (
               <Collapsible trigger={copy.askClosest} defaultIsOpen={false}>
                 <List hasDividers>
@@ -754,7 +946,7 @@ function TurnView({
                     return (
                       <ListItem
                         key={`${citation.transcript_id}-${citation.timestamp}-${index}`}
-                        label={<Text>{citation.text}</Text>}
+                        label={<QuotedLines text={citation.text} context={citation.context} copy={copy} />}
                         description={citationLabel({ ...citation, n: citation.n ?? index + 1 }, title)}
                         endContent={
                           <HStack gap={2} wrap="wrap">
@@ -794,6 +986,10 @@ function TurnView({
                     }
                   />
                 ) : null}
+                {onSearch && !turn.summary ? (
+                  <Button label={copy.askSearchForThis} variant="ghost" onClick={() => onSearch(turn.question)} />
+                ) : null}
+                {onAskAgain ? <Button label={copy.askAgain} variant="ghost" onClick={onAskAgain} /> : null}
               </HStack>
             ) : null}
           </VStack>

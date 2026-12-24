@@ -65,6 +65,15 @@ pub fn busy_count() -> usize {
     BUSY.load(Ordering::SeqCst)
 }
 
+/// How many pieces of work of this kind are running now (tests; the total is process-wide).
+#[cfg(test)]
+pub fn running(kind: &str) -> usize {
+    KINDS
+        .lock()
+        .map(|kinds| kinds.iter().filter(|k| **k == kind).count())
+        .unwrap_or(0)
+}
+
 /// True while downloads or answers run (the cases where closing the window hides it).
 pub fn keeps_running_in_tray() -> bool {
     KINDS

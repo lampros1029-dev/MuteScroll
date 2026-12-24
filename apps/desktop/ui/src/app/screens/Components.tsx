@@ -12,13 +12,18 @@ import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { MoreMenu } from "@astryxdesign/core/MoreMenu";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
+import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import type { DropdownMenuOption } from "@astryxdesign/core/DropdownMenu";
+import { useCopy } from "../../copy";
 import { inTauri, invokeCommand } from "../../ipc/client";
+import { notifySettingsChanged, useSettingsView } from "../SafeModeBanner";
+import { downloadLimitOptions, downloadLimitPatch } from "./Settings";
 import {
   canRemove,
+  nothingMoving,
   rowActions,
   rowDetails,
   rowName,
@@ -44,6 +49,9 @@ const ACTION_COMMAND: Record<RowAction, ComponentCommand> = {
   resume: "components_resume",
   cancel: "components_cancel",
   retry: "components_start",
+  // Handled on the screen: "Choose drive" moves the files, "online" turns offline mode off.
+  move: "components_start",
+  online: "components_start",
 };
 
 function actionLabel(action: RowAction, s: ShellStrings): string {
@@ -58,6 +66,10 @@ function actionLabel(action: RowAction, s: ShellStrings): string {
       return s.acCancel;
     case "retry":
       return s.acRetry;
+    case "move":
+      return s.acChooseDrive;
+    case "online":
+      return s.compTurnOnline;
   }
 }
 
@@ -76,21 +88,40 @@ export function headerLine(
     const plans = setupPlans(rows);
     return fill(s.obChatAfter, { size: formatBytes(plans.smaller.bytes, language) });
   }
-  const parts = [
-    fill(s.compSetup, {
-      received: formatBytes(summary.received, language),
-      total: formatBytes(summary.total, language),
-    }),
-  ];
+  const amounts = {
+    received: formatBytes(summary.received, language),
+    total: formatBytes(summary.total, language),
+  };
+  // Nothing moves while every unfinished row is paused: say so instead of "Setting up".
+  const parts = [fill(nothingMoving(rows) ? s.compPausedHeader : s.compSetup, amounts)];
   if (summary.etaSecs !== null) {
     parts.push(fill(s.compLeft, { about: formatAbout(summary.etaSecs, language) }));
   }
   return parts.join(" · ");
 }
 
+/** "Show in folder" opens the row's own folder: the answer engine's, or the model files'. */
+export function folderNameFor(row: ComponentRow): "runtime" | "model-files" {
+  return row.role === "runtime" ? "runtime" : "model-files";
+}
+
+/** "Copy source address": the file's real download address, else its host. */
+export function sourceAddress(row: ComponentRow): string | null {
+  if (row.url) {
+    return row.url;
+  }
+  if (!row.sourceHost) {
+    return null;
+  }
+  return /^https?:\/\//.test(row.sourceHost) ? row.sourceHost : `https://${row.sourceHost}`;
+}
+
 export function Components() {
   const s = useShellStrings();
+  const copy = useCopy();
   const language = useUiLanguage();
+  const settings = useSettingsView();
+  const offline = settings?.offline === true;
   const { rows, summary, loaded, error, run, pauseAll, resumeAll, startMany, moveTo, importFile, clearError } =
     useComponents();
   const [probe, setProbe] = useState<HardwareProbe | null>(null);
@@ -146,6 +177,25 @@ export function Components() {
     }
   }
 
+  async function goOnline() {
+    try {
+      await invokeCommand("settings_set", { offline: false });
+      notifySettingsChanged();
+    } catch {
+      // The Settings screen shows the same switch.
+    }
+  }
+
+  function act(action: RowAction, row: ComponentRow) {
+    if (action === "move") {
+      void move();
+    } else if (action === "online") {
+      void goOnline();
+    } else {
+      void run(ACTION_COMMAND[action], row.id);
+    }
+  }
+
   async function move() {
     if (!inTauri()) {
       setNotice(s.compNeedsApp);
@@ -177,19 +227,19 @@ export function Components() {
         id: "folder",
         label: s.acShowFolder,
         onClick: () =>
-          void invokeCommand("open_external", { url: null, folder: "models" }).catch(
+          void invokeCommand("open_external", { url: null, folder: folderNameFor(row) }).catch(
             () => undefined,
           ),
       });
     }
-    if (row.sourceHost) {
-      const host = row.sourceHost;
+    const address = sourceAddress(row);
+    if (address) {
       items.push({
         id: "source",
         label: s.acCopySource,
         onClick: () => {
           void navigator.clipboard
-            ?.writeText(/^https?:\/\//.test(host) ? host : `https://${host}`)
+            ?.writeText(address)
             .then(() => setCopiedId(row.id))
             .catch(() => undefined);
         },
@@ -233,6 +283,7 @@ export function Components() {
             label={s.compOverall}
             isLabelHidden
             value={summary.allReady ? 100 : summary.percent}
+            variant={summary.allReady ? "success" : "neutral"}
             hasValueLabel
           />
           <HStack gap={3} vAlign="center" wrap="wrap">
@@ -243,12 +294,35 @@ export function Components() {
                 </Text>
               ) : null}
             </StackItem>
+            {settings && settings.downloadLimitBps !== undefined ? (
+              <Selector
+                label={s.compSpeed}
+                size="sm"
+                options={downloadLimitOptions(settings.downloadLimitBps, copy)}
+                value={String(settings.downloadLimitBps ?? 0)}
+                onChange={(value) => {
+                  if (typeof value === "string") {
+                    void invokeCommand("settings_set", downloadLimitPatch(value))
+                      .then(() => notifySettingsChanged())
+                      .catch(() => undefined);
+                  }
+                }}
+              />
+            ) : null}
             <Button label={s.compMove} variant="ghost" size="sm" onClick={() => void move()} />
           </HStack>
         </VStack>
       </StagePanel>
 
-      {summary.anyWaiting ? <Banner status="warning" title={s.compOffline} /> : null}
+      {offline ? (
+        <Banner
+          status="warning"
+          title={s.compOfflineMode}
+          endContent={<Button label={s.compTurnOnline} variant="secondary" onClick={() => void goOnline()} />}
+        />
+      ) : summary.anyWaiting ? (
+        <Banner status="warning" title={s.compOffline} />
+      ) : null}
       {notice ? (
         <Banner status="success" title={notice} isDismissable onDismiss={() => setNotice(null)} dismissLabel={s.close} />
       ) : null}
@@ -289,19 +363,21 @@ export function Components() {
                           label={fill(s.compRowProgress, { name })}
                           isLabelHidden
                           value={row.progress}
+                          variant={row.status === "failed" ? "error" : "neutral"}
                           isIndeterminate={row.status === "verifying"}
                         />
                       ) : null}
                     </VStack>
                   }
                   endContent={
-                    <HStack gap={2} vAlign="center">
+                    // A fixed width, so the row's bar does not shift when Pause becomes Resume.
+                    <HStack gap={2} vAlign="center" hAlign="end" width="17rem">
                       {rowActions(row).map((action) => (
                         <Button
                           key={action}
                           label={actionLabel(action, s)}
                           variant={action === "start" || action === "resume" || action === "retry" ? "primary" : "secondary"}
-                          onClick={() => void run(ACTION_COMMAND[action], row.id)}
+                          onClick={() => act(action, row)}
                         />
                       ))}
                       <MoreMenu label={fill(s.compMoreActions, { name })} items={menuFor(row)} />

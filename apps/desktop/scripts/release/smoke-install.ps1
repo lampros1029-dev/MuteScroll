@@ -33,7 +33,9 @@ param(
   [int]$RenderSeconds = 90,
   [int]$DebugPort = 9333,
   [int]$WaitForOtherAppSeconds = 600,
-  [string]$Screenshot = "D:\msd-tmp\package\installed-app.png"
+  [string]$Screenshot = "D:\msd-tmp\package\installed-app.png",
+  # Cycle 2 moves the (empty) models folder here through the app, then /DELETEAPPDATA must remove it.
+  [string]$MovedModels = "D:\msd-tmp\install-test-models"
 )
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8 # node prints the page text (Greek) in UTF-8
@@ -52,6 +54,24 @@ function Check([string]$Name, [bool]$Ok, [string]$Detail = "") {
   if (-not $Ok) { $script:failed++ }
 }
 function Note([string]$Text) { $script:results.Add($Text); Write-Host $Text }
+
+# One command of the running app through its page's IPC (scripts/release/ipc-probe.mjs).
+function Invoke-AppCommand([string]$Command, [hashtable]$Arguments = @{}, [int]$Seconds = 60) {
+  $json = ($Arguments | ConvertTo-Json -Compress -Depth 5)
+  if (-not $Arguments.Count) { $json = "{}" }
+  $out = @(node (Join-Path $PSScriptRoot "ipc-probe.mjs") $DebugPort $Command $json $Seconds 2>&1 | ForEach-Object { "$_" })
+  $line = $out | Where-Object { $_.StartsWith("{") } | Select-Object -Last 1
+  try { return ($line | ConvertFrom-Json) } catch { return [pscustomobject]@{ ok = $false; error = ($out -join " ") } }
+}
+
+# Start the installed app with the fake profile and the WebView2 debugging port.
+function Start-InstalledApp {
+  $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $FakeHome "WebView2"
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$DebugPort"
+  $p = Invoke-WithFakeProfile { Start-Process -FilePath "$InstallDir\MuteScrollDesktop.exe" -PassThru -RedirectStandardError (Join-Path $FakeHome "app-stderr.txt") }
+  Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER, Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+  return $p
+}
 
 if (-not $Installer) {
   $Installer = (Get-ChildItem "D:\msd-targets\package\release\bundle\nsis" -Filter "*-setup.exe" |
@@ -287,6 +307,27 @@ try {
   }
   if ($app -and -not $app.HasExited -and $Screenshot) { Save-WindowShot $app.MainWindowHandle $Screenshot; Note "screenshot: $Screenshot" }
 
+  # The installed build uses the installer's runtime copy, trusts its bridge, and Verify passes
+  # (R3-B3: the integrated tree's lookups, proven on an installed build).
+  if ($app -and -not $app.HasExited) {
+    $list = Invoke-AppCommand "components_list"
+    $rtRow = @($list.value) | Where-Object { $_.id -eq "runtime" } | Select-Object -First 1
+    $wantRt = Join-Path $InstallDir "runtime\llama-b13465"
+    Check "1. installed app uses the installer's runtime copy" ($list.ok -and $rtRow.status -eq "ready" -and $rtRow.folder -and ((Resolve-Path -LiteralPath $rtRow.folder -ErrorAction SilentlyContinue).Path -eq (Resolve-Path -LiteralPath $wantRt -ErrorAction SilentlyContinue).Path)) "status $($rtRow.status), folder $($rtRow.folder)"
+    $verify = Invoke-AppCommand "repair_verify" @{} 120
+    Check "1. Verify passes on the installed runtime (23 server files hashed)" ($verify.ok -and $verify.value -eq $true) "$(if ($verify.ok) { $verify.value } else { $verify.error })"
+    $bridgeCopy = Join-Path $DataRoot "bin\mutescroll-desktop-mcp.exe"
+    $deadline = (Get-Date).AddSeconds(30)
+    while (-not (Test-Path $bridgeCopy) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    $hadAppExe = [Environment]::GetEnvironmentVariable("MSD_APP_EXE")
+    [Environment]::SetEnvironmentVariable("MSD_APP_EXE", $null)
+    $selfTest = Invoke-WithFakeProfile { & $bridgeCopy --self-test 2>&1 | Out-String }
+    $selfExit = $LASTEXITCODE
+    [Environment]::SetEnvironmentVariable("MSD_APP_EXE", $hadAppExe)
+    $passLines = @(($selfTest -split "`n") | Where-Object { $_ -match "^PASS" }).Count
+    Check "1. bridge in DATA_ROOT\bin passes --self-test without MSD_APP_EXE (trusts the installed app)" ($selfExit -eq 0 -and $passLines -ge 4) "exit $selfExit, $passLines PASS lines$(if ($selfExit -ne 0) { ': ' + (($selfTest -split "`n" | Where-Object { $_ -match 'FAIL' } | Select-Object -First 1) -replace '\s+$', '') })"
+  }
+
   $vsCodeHash = Seed-AssistantConfigs
   # The uninstaller's WebView2 cache step, seen from the fake profile (whether NSIS resolves
   # $LOCALAPPDATA through the environment or the user's token is recorded below).
@@ -338,12 +379,30 @@ try {
     Check "1. WebView2 cache removed" $false
   }
 
-  # ---- cycle 2: uninstall with /DELETEAPPDATA removes the marked data folder
+  # ---- cycle 2: uninstall with /DELETEAPPDATA removes the marked data folder, and a models
+  # folder the app moved (marker plus HKCU ModelsRoot, written by the installed app itself)
   Install-Test "2."
   New-Item -ItemType Directory -Force (Join-Path $DataRoot "sources") | Out-Null
   Set-Content (Join-Path $DataRoot "sources\sample.json") "{}"
+  if (Test-Path $MovedModels) { Remove-Item -Recurse -Force $MovedModels }
+  $app2 = $null
+  if (-not (& $others).Count) {
+    $app2 = Start-InstalledApp
+    $moved = Invoke-AppCommand "components_move" @{ id = $null; dir = $MovedModels } 120
+    Check "2. the app moved the models folder" ($moved.ok) "$(if ($moved.ok) { $MovedModels } else { $moved.error })"
+    Check "2. the moved folder got the uninstaller's marker" (Test-Path (Join-Path $MovedModels $Marker))
+    $models = (Get-ItemProperty $MsdKey -ErrorAction SilentlyContinue).ModelsRoot
+    Check "2. HKCU ModelsRoot points at the moved folder" ($models -and ((Resolve-Path -LiteralPath $models -ErrorAction SilentlyContinue).Path -eq (Resolve-Path -LiteralPath $MovedModels).Path)) "$models"
+    $acl = (Get-Acl -LiteralPath $MovedModels).Access | Where-Object { $_.IdentityReference -match "Authenticated Users|Users$|Everyone" }
+    Check "2. the moved folder is private (no Users, Authenticated Users or Everyone)" (-not $acl) (($acl | ForEach-Object IdentityReference) -join ", ")
+  } else {
+    Note "SKIP 2. moved models folder: another MuteScroll Desktop runs"
+  }
   Uninstall-Test "2." @("/DELETEAPPDATA")
+  if ($app2 -and -not $app2.HasExited) { $null = $app2.WaitForExit(10000) }
+  if ($app2 -and -not $app2.HasExited) { Stop-Process -Id $app2.Id -Force; $null = $app2.WaitForExit(10000) }
   Check "2. data folder deleted with /DELETEAPPDATA" (-not (Test-Path $DataRoot))
+  if ($app2) { Check "2. moved models folder deleted with /DELETEAPPDATA" (-not (Test-Path $MovedModels)) }
 
   # ---- cycle 3: no marker, no deletion
   Install-Test "3."

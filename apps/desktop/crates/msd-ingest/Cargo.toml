@@ -11,3 +11,7 @@ msd-normalize = { path = "../msd-normalize" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+
+[dev-dependencies]
+# Builds real deflate zips for the zip-bomb tests (already pinned for msd-engine's backup).
+zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

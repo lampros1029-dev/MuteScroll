@@ -16,11 +16,46 @@ pub struct AssistantsState {
 }
 
 fn state() -> AssistantsState {
-    let snapshot = crate::mcp_host::policy().state();
+    view(crate::mcp_host::policy().state())
+}
+
+/// Names as the assistants sent them ("Claude Desktop", not the compared "claude desktop"); an
+/// answer sent back with that name still matches, because the policy compares lower-cased.
+fn view(snapshot: msd_mcp::PolicyState) -> AssistantsState {
     AssistantsState {
         allowed: snapshot.assistants_allowed,
-        pending: snapshot.pending.into_iter().collect(),
-        clients: snapshot.clients,
+        pending: snapshot
+            .pending
+            .iter()
+            .map(|key| snapshot.display_name(key))
+            .collect(),
+        clients: snapshot
+            .clients
+            .iter()
+            .map(|(key, allowed)| (snapshot.display_name(key), *allowed))
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_app_shows_the_names_the_assistants_sent() {
+        let mut snapshot = msd_mcp::PolicyState {
+            assistants_allowed: true,
+            ..Default::default()
+        };
+        snapshot.pending.insert("claude desktop".into());
+        snapshot
+            .names
+            .insert("claude desktop".into(), "Claude Desktop".into());
+        snapshot.clients.insert("codex".into(), true);
+        let shown = view(snapshot);
+        assert_eq!(shown.pending, vec!["Claude Desktop".to_string()]);
+        assert_eq!(shown.clients.get("codex"), Some(&true));
+        assert!(shown.allowed);
     }
 }
 

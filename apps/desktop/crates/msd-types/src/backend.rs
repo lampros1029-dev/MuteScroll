@@ -86,6 +86,27 @@ pub trait ChatModel: Send + Sync {
         params: &GenParams,
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenOutcome, String>;
+
+    /// [`ChatModel::stream`] that can also be stopped before the first token (while the server
+    /// still reads the prompt). Implementations poll `cancelled` at least every 250 ms while
+    /// they wait, drop the request when it returns true, and report `cancelled: true`.
+    ///
+    /// The default calls [`ChatModel::stream`] and checks `cancelled` at each piece, so a
+    /// model without a better hook still stops at its next token.
+    fn stream_until(
+        &self,
+        messages: &[ChatMessage],
+        params: &GenParams,
+        cancelled: &dyn Fn() -> bool,
+        on_delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<GenOutcome, String> {
+        self.stream(messages, params, &mut |piece| {
+            if cancelled() {
+                return false;
+            }
+            on_delta(piece)
+        })
+    }
 }
 
 /// Process-wide slots filled by the runtime when components are ready.
@@ -147,6 +168,54 @@ mod tests {
         fn embed_query(&self, _: &str) -> Result<Vec<f32>, String> {
             Ok(vec![1.0, 0.0])
         }
+    }
+
+    struct Words;
+    impl ChatModel for Words {
+        fn model_id(&self) -> String {
+            "words".into()
+        }
+        fn context_tokens(&self) -> u32 {
+            4096
+        }
+        fn count_tokens(&self, text: &str) -> u32 {
+            text.split_whitespace().count() as u32
+        }
+        fn stream(
+            &self,
+            _: &[ChatMessage],
+            _: &GenParams,
+            on_delta: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<GenOutcome, String> {
+            let mut outcome = GenOutcome::default();
+            for piece in ["a ", "b ", "c ", "d "] {
+                if !on_delta(piece) {
+                    outcome.cancelled = true;
+                    break;
+                }
+                outcome.text.push_str(piece);
+            }
+            Ok(outcome)
+        }
+    }
+
+    #[test]
+    fn default_stream_until_stops_at_the_next_piece() {
+        let model = Words;
+        let all = model
+            .stream_until(&[], &GenParams::default(), &|| false, &mut |_| true)
+            .unwrap();
+        assert_eq!(all.text, "a b c d ");
+        assert!(!all.cancelled);
+        let seen = std::cell::Cell::new(0);
+        let stopped = model
+            .stream_until(&[], &GenParams::default(), &|| seen.get() >= 2, &mut |_| {
+                seen.set(seen.get() + 1);
+                true
+            })
+            .unwrap();
+        assert_eq!(stopped.text, "a b ");
+        assert!(stopped.cancelled);
     }
 
     #[test]

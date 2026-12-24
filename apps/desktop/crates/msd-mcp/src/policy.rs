@@ -49,8 +49,9 @@ pub struct LogEntry {
 pub trait AccessPolicy: Send + Sync + 'static {
     /// The global "Allow assistants" switch.
     fn assistants_allowed(&self) -> bool;
-    /// Decision for a client name. Returning [`ClientDecision::Ask`] must also record the
-    /// name as pending so the app can ask the user.
+    /// Decision for a client name as the assistant sent it (the policy compares names trimmed
+    /// and lower-cased, and keeps the sent spelling for the question it shows). Returning
+    /// [`ClientDecision::Ask`] must also record the name as pending so the app can ask the user.
     fn client_decision(&self, client_name: &str) -> ClientDecision;
     /// Appends one Connections log row.
     fn record(&self, entry: LogEntry);
@@ -64,6 +65,20 @@ pub struct PolicyState {
     pub clients: BTreeMap<String, bool>,
     /// Names waiting for the user's answer.
     pub pending: BTreeSet<String>,
+    /// Compared name → the name as the assistant sent it (cleaned), for the question the app
+    /// shows ("Allow «Claude Desktop»…", not «claude desktop»). Older saved states have none.
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
+}
+
+impl PolicyState {
+    /// The name to show for a compared (lower-cased) client name.
+    pub fn display_name(&self, key: &str) -> String {
+        self.names
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_string())
+    }
 }
 
 type SaveHook = Box<dyn Fn(&PolicyState) + Send + Sync>;
@@ -214,11 +229,13 @@ impl AccessPolicy for SharedPolicy {
                     .map(|s| s.pending.contains(&name))
                     .unwrap_or(false);
                 if !already {
+                    let shown = display_name(client_name, &name);
                     self.update(|state| {
                         state.pending.insert(name.clone());
+                        state.names.insert(name.clone(), shown.clone());
                     });
                     if let Some(hook) = &self.pending_hook {
-                        hook(&name);
+                        hook(&shown);
                     }
                 }
                 ClientDecision::Ask
@@ -237,6 +254,16 @@ impl AccessPolicy for SharedPolicy {
                 rows.drain(..overflow);
             }
         }
+    }
+}
+
+/// The cleaned name as the assistant sent it, or the compared name when nothing is left.
+fn display_name(raw: &str, key: &str) -> String {
+    let cleaned = crate::text::sanitize_line(raw, 100);
+    if cleaned.is_empty() {
+        key.to_string()
+    } else {
+        cleaned
     }
 }
 
@@ -287,6 +314,52 @@ mod tests {
         policy.forget("cursor-vscode");
         assert_eq!(policy.client_decision("cursor-vscode"), ClientDecision::Ask);
         assert!(saves.load(Ordering::SeqCst) >= 5);
+    }
+
+    #[test]
+    fn the_question_shows_the_name_the_assistant_sent() {
+        let announced = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = announced.clone();
+        let policy = SharedPolicy::default().with_pending_hook(move |name| {
+            seen.lock().unwrap().push(name.to_string());
+        });
+        policy.set_assistants_allowed(true);
+        assert_eq!(
+            policy.client_decision("  Claude\u{200B} Desktop "),
+            ClientDecision::Ask
+        );
+        assert_eq!(
+            policy.client_decision("claude desktop"),
+            ClientDecision::Ask
+        );
+        // One question, in the assistant's own spelling, with hidden characters removed.
+        assert_eq!(
+            *announced.lock().unwrap(),
+            vec!["Claude Desktop".to_string()]
+        );
+        let state = policy.state();
+        assert_eq!(state.pending.iter().next().unwrap(), "claude desktop");
+        assert_eq!(state.display_name("claude desktop"), "Claude Desktop");
+        assert_eq!(state.display_name("never seen"), "never seen");
+        // Answering with the shown name still matches.
+        policy.decide("Claude Desktop", true);
+        assert_eq!(
+            policy.client_decision("CLAUDE DESKTOP"),
+            ClientDecision::Allow
+        );
+        assert_eq!(
+            policy.state().display_name("claude desktop"),
+            "Claude Desktop"
+        );
+    }
+
+    #[test]
+    fn states_saved_before_display_names_still_load() {
+        let old = r#"{"assistants_allowed":true,"clients":{"codex":true},"pending":["x"]}"#;
+        let state: PolicyState = serde_json::from_str(old).unwrap();
+        assert!(state.assistants_allowed);
+        assert!(state.names.is_empty());
+        assert_eq!(state.display_name("x"), "x");
     }
 
     #[test]

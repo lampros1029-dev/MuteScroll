@@ -11,16 +11,20 @@ use std::sync::{Arc, Mutex, OnceLock};
 use msd_components::{Manager, Manifest, NetConfig, ProxySetting, STARTER_ID};
 use msd_types::api::{ComponentProgress, ComponentState};
 use msd_types::paths;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager as _};
+use tauri_plugin_dialog::DialogExt;
 
 use crate::headless::{self, BusyGuard};
-use crate::setup::{current_settings, data_root, models_dir_override, persist_settings};
+use crate::setup::{
+    current_settings, data_root, models_dir_override, persist_settings, AppSettings, MAIN_WINDOW,
+};
 
 pub const PROGRESS_EVENT: &str = "components://progress";
 
+static MANAGER: OnceLock<Arc<Manager>> = OnceLock::new();
+
 /// The process-wide manager (also used by `system_probe` and the repair commands).
 pub fn manager() -> &'static Arc<Manager> {
-    static MANAGER: OnceLock<Arc<Manager>> = OnceLock::new();
     MANAGER.get_or_init(|| {
         let root = data_root();
         let dir = paths::components_dir_in(root, models_dir_override().as_deref());
@@ -28,21 +32,123 @@ pub fn manager() -> &'static Arc<Manager> {
     })
 }
 
-/// Proxy and offline choices from Settings.
+/// Proxy, download limit and offline mode from Settings.
 pub fn net_config() -> NetConfig {
-    let settings = current_settings();
+    net_config_from(&current_settings())
+}
+
+pub fn net_config_from(settings: &AppSettings) -> NetConfig {
     let proxy = match settings.proxy_mode.as_str() {
         "none" => ProxySetting::Off,
-        "manual" => match settings.proxy_url.filter(|u| !u.trim().is_empty()) {
-            Some(url) => ProxySetting::Manual(url.trim().to_string()),
+        "manual" => match settings
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            Some(url) => ProxySetting::Manual(url.to_string()),
             None => ProxySetting::System,
         },
         _ => ProxySetting::System,
     };
     NetConfig {
         proxy,
+        offline: settings.offline,
+        bandwidth_limit_bps: settings.download_limit_bps.filter(|bps| *bps > 0),
         ..NetConfig::default()
     }
+}
+
+/// Rows a switch to offline mode pauses: everything that is fetching or waiting to fetch.
+pub fn rows_to_pause(rows: &[ComponentState]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| matches!(row.status.as_str(), "downloading" | "queued"))
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+/// Rows that offline mode paused, so turning it off resumes exactly those.
+static OFFLINE_PAUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Rows to start again when offline mode is turned off: the ones it paused, and the ones that
+/// were resumed while it was on (they wait with the `offline` error).
+pub fn rows_to_resume(rows: &[ComponentState], paused_by_offline: &[String]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| {
+            (row.status == "paused" && paused_by_offline.contains(&row.id))
+                || (row.status == "waiting" && row.error_kind.as_deref() == Some("offline"))
+        })
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+/// After Settings changed the proxy, limit or offline mode. Downloads that start or resume from
+/// now on use them; turning offline mode on pauses what is downloading, and turning it off
+/// resumes what offline mode held. Does nothing before a download first used the manager.
+pub fn refresh_net_with(went_offline: bool, went_online: bool) {
+    let Some(manager) = MANAGER.get() else {
+        return;
+    };
+    manager.set_net(net_config());
+    let mut paused = OFFLINE_PAUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if went_offline {
+        for id in rows_to_pause(&manager.list()) {
+            match manager.pause(&id) {
+                Ok(_) => {
+                    if !paused.contains(&id) {
+                        paused.push(id);
+                    }
+                }
+                Err(err) => tracing::warn!("download not paused for offline mode: {err}"),
+            }
+        }
+    }
+    if went_online {
+        for id in rows_to_resume(&manager.list(), &paused) {
+            if let Err(err) = manager.resume(&id) {
+                tracing::warn!("download not resumed after offline mode: {err}");
+            }
+        }
+        paused.clear();
+    }
+}
+
+fn el() -> bool {
+    current_settings().language == "el"
+}
+
+/// A native folder picker (the webview has no dialog API). `None` when the person cancels.
+fn pick_folder(app: &AppHandle, title: &str) -> Option<PathBuf> {
+    let mut dialog = app.dialog().file().set_title(title);
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        dialog = dialog.set_parent(&window);
+    }
+    dialog.blocking_pick_folder()?.into_path().ok()
+}
+
+/// A native file picker for a model (`.gguf`) or the runtime (`.zip`).
+fn pick_component_file(app: &AppHandle) -> Option<PathBuf> {
+    let el = el();
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title(if el {
+            "Διάλεξε ένα αρχείο μοντέλου ή μηχανής εκτέλεσης"
+        } else {
+            "Choose a model or runtime file"
+        })
+        .add_filter(
+            if el {
+                "Μοντέλο ή μηχανή εκτέλεσης (.gguf, .zip)"
+            } else {
+                "Model or runtime (.gguf, .zip)"
+            },
+            &["gguf", "zip"],
+        );
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        dialog = dialog.set_parent(&window);
+    }
+    dialog.blocking_pick_file()?.into_path().ok()
 }
 
 fn busy_slot() -> &'static Mutex<Option<BusyGuard>> {
@@ -100,6 +206,8 @@ fn search_row() -> ComponentState {
         eta_secs: None,
         error: None,
         folder: None,
+        error_kind: None,
+        url: None,
     }
 }
 
@@ -187,7 +295,7 @@ pub fn components_remove(app: AppHandle, id: Option<String>) -> Result<Component
 }
 
 /// Move every component to `dir` (for example another drive) and remember it in Settings.
-/// Without `dir` nothing moves and the row is returned.
+/// Without `dir` a native folder picker asks where; cancelling returns the row unchanged.
 #[tauri::command(async)]
 pub fn components_move(
     app: AppHandle,
@@ -195,13 +303,22 @@ pub fn components_move(
     dir: Option<String>,
 ) -> Result<ComponentState, String> {
     let manager = attach(&app);
-    let Some(dir) = dir.filter(|d| !d.trim().is_empty()) else {
-        return row(manager, pick(id));
+    let target = match dir.filter(|d| !d.trim().is_empty()) {
+        Some(dir) => PathBuf::from(dir.trim()),
+        None => {
+            let title = if el() {
+                "Πού να μεταφερθούν τα μοντέλα;"
+            } else {
+                "Where should the models go?"
+            };
+            match pick_folder(&app, title) {
+                Some(folder) => folder,
+                None => return row(manager, pick(id)),
+            }
+        }
     };
-    let target = PathBuf::from(dir.trim());
-    if !target.is_absolute() {
-        return Err("Choose a folder on a drive of this PC.".into());
-    }
+    check_move_target(&target, el())?;
+    check_not_nested(&manager.layout().root, &target, el())?;
     msd_runtime::shutdown();
     let moved = manager.move_to(&target);
     if moved.is_ok() {
@@ -228,10 +345,49 @@ pub fn components_import_file(
         return Ok(search_row());
     }
     let manager = attach(&app);
-    let path = path
-        .filter(|p| !p.trim().is_empty())
-        .ok_or_else(|| "Choose the file first.".to_string())?;
-    manager.import_file(&id, &PathBuf::from(path))
+    let path = match path.filter(|p| !p.trim().is_empty()) {
+        Some(path) => PathBuf::from(path.trim()),
+        None => match pick_component_file(&app) {
+            Some(path) => path,
+            None => return row(manager, id),
+        },
+    };
+    manager.import_file(&id, &path)
+}
+
+/// A models folder must be an absolute folder on this PC, not OneDrive or a network drive.
+pub fn check_move_target(target: &std::path::Path, el: bool) -> Result<(), String> {
+    if !target.is_absolute() {
+        return Err(if el {
+            "Διάλεξε έναν φάκελο σε δίσκο αυτού του υπολογιστή."
+        } else {
+            "Choose a folder on a drive of this PC."
+        }
+        .into());
+    }
+    crate::commands::settings::validate_models_dir(&target.to_string_lossy(), el).map(|_| ())
+}
+
+/// A move target inside the current models folder (or around it) would copy a folder into
+/// itself; the manager refuses it too, this says so in the app's language.
+pub fn check_not_nested(
+    current: &std::path::Path,
+    target: &std::path::Path,
+    el: bool,
+) -> Result<(), String> {
+    let (a, b) = (
+        msd_components::manager::resolved(current),
+        msd_components::manager::resolved(target),
+    );
+    if a != b && (a.starts_with(&b) || b.starts_with(&a)) {
+        return Err(if el {
+            "Διάλεξε έναν φάκελο έξω από τον τωρινό φάκελο των μοντέλων."
+        } else {
+            "Pick a folder outside the current models folder."
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn row(manager: &Arc<Manager>, id: String) -> Result<ComponentState, String> {
@@ -254,6 +410,97 @@ pub fn restart_runtime() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn net_config_carries_the_limit_offline_mode_and_proxy() {
+        let plain = net_config_from(&AppSettings::default());
+        assert!(!plain.offline);
+        assert_eq!(plain.bandwidth_limit_bps, None);
+        assert_eq!(plain.proxy, ProxySetting::System);
+        let set = net_config_from(&AppSettings {
+            offline: true,
+            download_limit_bps: Some(512 * 1024),
+            proxy_mode: "manual".into(),
+            proxy_url: Some(" http://proxy.local:3128 ".into()),
+            ..AppSettings::default()
+        });
+        assert!(set.offline);
+        assert_eq!(set.bandwidth_limit_bps, Some(512 * 1024));
+        assert_eq!(
+            set.proxy,
+            ProxySetting::Manual("http://proxy.local:3128".into())
+        );
+        let none = net_config_from(&AppSettings {
+            proxy_mode: "none".into(),
+            download_limit_bps: Some(0),
+            ..AppSettings::default()
+        });
+        assert_eq!(none.proxy, ProxySetting::Off);
+        assert_eq!(none.bandwidth_limit_bps, None);
+    }
+
+    #[test]
+    fn offline_pauses_only_running_downloads() {
+        let row = |id: &str, status: &str| ComponentState {
+            id: id.into(),
+            status: status.into(),
+            ..search_row()
+        };
+        let rows = [
+            row("runtime", "ready"),
+            row("embed", "downloading"),
+            row("chat", "queued"),
+            row("other", "verifying"),
+            row("paused", "paused"),
+        ];
+        assert_eq!(rows_to_pause(&rows), vec!["embed", "chat"]);
+    }
+
+    #[test]
+    fn turning_offline_mode_off_resumes_only_what_it_held() {
+        let row = |id: &str, status: &str, kind: Option<&str>| ComponentState {
+            id: id.into(),
+            status: status.into(),
+            error_kind: kind.map(str::to_string),
+            ..search_row()
+        };
+        let rows = [
+            row("embed", "paused", None),
+            row("chat", "paused", None),
+            row("runtime", "waiting", Some("offline")),
+            row("other", "waiting", Some("network")),
+            row("done", "ready", None),
+        ];
+        // The person paused "chat" themselves; offline mode paused "embed".
+        assert_eq!(
+            rows_to_resume(&rows, &["embed".to_string()]),
+            vec!["embed", "runtime"]
+        );
+    }
+
+    #[test]
+    fn move_targets_stay_on_this_pc() {
+        assert!(check_move_target(std::path::Path::new("models"), false)
+            .unwrap_err()
+            .contains("this PC"));
+        assert!(
+            check_move_target(std::path::Path::new(r"\\nas\models"), false)
+                .unwrap_err()
+                .contains("network")
+        );
+        assert!(check_move_target(std::path::Path::new(r"C:\Users\x\OneDrive\m"), true).is_err());
+        assert!(check_move_target(std::path::Path::new(r"D:\msd-tmp\shell\models"), false).is_ok());
+        let current = std::path::Path::new(r"D:\msd-tmp\final\components");
+        assert!(
+            check_not_nested(current, &current.join("models").join("moved"), true)
+                .unwrap_err()
+                .contains("έξω")
+        );
+        assert!(
+            check_not_nested(current, std::path::Path::new(r"D:\msd-tmp\final"), false).is_err()
+        );
+        assert!(check_not_nested(current, std::path::Path::new(r"E:\models"), false).is_ok());
+    }
 
     #[test]
     fn search_row_is_always_ready() {

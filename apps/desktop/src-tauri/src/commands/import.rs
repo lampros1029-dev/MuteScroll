@@ -1,7 +1,9 @@
 //! Import: file paths (drag-and-drop and the file dialog), folders and `.zip` archives of
 //! exports, pasted text, the sample library, and the Downloads scan offer. Paths arrive only from
 //! Tauri's drag-drop event or the dialog plugin; Rust reads the files. Each file reports
-//! `imported`, `updated`, `upgraded`, `duplicate` or `rejected` with a plain reason.
+//! `imported`, `updated`, `upgraded`, `duplicate` or `rejected` with a plain reason. While an
+//! import runs the app counts as busy (`headless::begin("import")`), so closing the window hides
+//! it to the tray instead of quitting.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -29,6 +31,7 @@ fn import_each(
     paths: &[PathBuf],
     library: Option<&str>,
 ) -> Result<Vec<ImportItem>, String> {
+    let _busy = crate::headless::begin("import");
     let total = paths.len() as u32;
     let mut items = Vec::new();
     for (index, path) in paths.iter().enumerate() {
@@ -85,6 +88,7 @@ pub fn import_paste(
     library: Option<String>,
 ) -> Result<Vec<ImportItem>, String> {
     let _ = name;
+    let _busy = crate::headless::begin("import");
     let text = text.unwrap_or_default();
     let guard = engine().lock().map_err(|_| busy())?;
     Ok(vec![guard.import_paste(
@@ -97,6 +101,7 @@ pub fn import_paste(
 /// The two bundled sample transcripts (English and Greek).
 #[tauri::command(async)]
 pub fn import_sample() -> Result<Vec<ImportItem>, String> {
+    let _busy = crate::headless::begin("import");
     let guard = engine().lock().map_err(|_| busy())?;
     Ok(vec![
         guard.import_file_bytes("sample-interview.txt", SAMPLE_EN.as_bytes(), None),
@@ -218,6 +223,35 @@ fn msd_ingest_job_id(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_import_counts_as_busy_while_it_runs() {
+        let dir = std::env::temp_dir().join(format!("msd-import-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("busy-talk.txt");
+        std::fs::write(&file, "[00:01] Speaker 1: The import keeps the app open.\n").unwrap();
+        // Hold the library so the import waits inside its busy section.
+        let held = engine().lock().unwrap();
+        let path = file.clone();
+        let worker = std::thread::spawn(move || import_each(None, &[path], None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut busy = false;
+        // Count "import" work, not the process-wide total: other tests start and end their own
+        // busy sections in parallel, so comparing totals was flaky.
+        while std::time::Instant::now() < deadline {
+            if crate::headless::running("import") > 0 && crate::headless::keeps_running_in_tray() {
+                busy = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(held);
+        let items = worker.join().unwrap().unwrap();
+        assert!(busy, "the import counts as running work");
+        assert_eq!(items.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn scan_finds_new_exports_only() {

@@ -5,38 +5,26 @@
 //! ```
 //!
 //! Starts the pinned `llama-server.exe` from `D:\msd-dev-data\components` (or `MSD_COMPONENTS`)
-//! with Qwen3.5-2B on `Vulkan0` (`MSD_REAL_DEVICE=none` for the CPU), on 127.0.0.1 with a random
-//! port and key, and talks to it with a minimal OpenAI-style SSE client written here, so this
-//! test depends only on this crate. It checks an English answer, a Greek answer, Stop within 2 s,
-//! that the slot is free after Stop, and a whole-transcript summary, and prints first-token
-//! latency and speed. The server is killed when the test ends. Logs go to `D:\msd-tmp\answers`
-//! (or `MSD_TEST_ROOT`).
+//! with Qwen3.5-2B on `Vulkan0` (`MSD_REAL_DEVICE=none` for the CPU) through the runtime's own
+//! supervisor and client (`msd_runtime::ManagedServer`, `LlamaChat`): the product's launch
+//! flags, random port and key, the memory guard and the GPU → CPU fallback. It checks an English
+//! answer, a Greek answer, Stop within 2 s after the first token, Stop before the first token
+//! while the server reads a long prompt (the slot must free itself), and a whole-transcript
+//! summary, and prints first-token latency and speed. The server stops when the test ends. Logs
+//! go to `D:\msd-tmp\answers` (or `MSD_TEST_ROOT`).
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use msd_llm::answer::{answer, AnswerRequest, Event, Retrieval};
 use msd_llm::summary::{summarize, SummaryRequest};
 use msd_llm::{CancelToken, Profile};
+use msd_runtime::chat::LlamaChat;
+use msd_runtime::launch::{Device, ServerRole};
+use msd_runtime::supervisor::{ManagedServer, ServerConfig};
 use msd_types::api::{AnswerSource, ChatDone};
-use msd_types::{ChatMessage, ChatModel, ChatRole, GenOutcome, GenParams};
-
-struct Server {
-    child: Child,
-    port: u16,
-    key: String,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+use msd_types::{ChatMessage, ChatModel, ChatRole, GenParams};
 
 fn components() -> PathBuf {
     std::env::var_os("MSD_COMPONENTS")
@@ -60,257 +48,38 @@ fn find_exe(components: &Path) -> Option<PathBuf> {
         .find(|path| path.exists())
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .map(|addr| addr.port())
-        .unwrap_or(18_080)
-}
+const MODEL_ID: &str = "qwen3.5-2b-instruct-q4_k_m";
 
-struct Head {
-    status: u16,
-    chunked: bool,
-}
-
-fn request(
-    port: u16,
-    method: &str,
-    path: &str,
-    key: &str,
-    body: Option<&str>,
-    timeout: Duration,
-) -> std::io::Result<(Head, BufReader<TcpStream>)> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.set_read_timeout(Some(timeout))?;
-    let body = body.unwrap_or("");
-    let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\n\
-         Content-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body.as_bytes())?;
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .unwrap_or(0);
-    let mut chunked = false;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
-            break;
-        }
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
-            chunked = true;
-        }
-    }
-    Ok((Head { status, chunked }, reader))
-}
-
-/// Feed body lines to `on_line` (chunked or plain); `false` stops reading and drops the stream.
-fn for_each_line(
-    reader: &mut BufReader<TcpStream>,
-    chunked: bool,
-    on_line: &mut dyn FnMut(&str) -> bool,
-) -> std::io::Result<bool> {
-    let mut pending: Vec<u8> = Vec::new();
-    loop {
-        let data = if chunked {
-            let mut size_line = String::new();
-            if reader.read_line(&mut size_line)? == 0 {
-                break;
-            }
-            let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("0"), 16)
-                .unwrap_or(0);
-            if size == 0 {
-                break;
-            }
-            let mut buf = vec![0u8; size];
-            reader.read_exact(&mut buf)?;
-            let mut crlf = [0u8; 2];
-            reader.read_exact(&mut crlf)?;
-            buf
-        } else {
-            let mut buf = vec![0u8; 4096];
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            buf.truncate(n);
-            buf
-        };
-        pending.extend_from_slice(&data);
-        while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = pending.drain(..=pos).collect();
-            if !on_line(String::from_utf8_lossy(&line).trim_end()) {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
-
-fn start(exe: &Path, model: &Path, device: &str, log: &Path) -> Option<Server> {
-    let port = free_port();
-    let key = format!("k{:x}", std::process::id() as u64 * 7919 + port as u64);
-    let log_file = std::fs::File::create(log).ok()?;
-    let err_file = log_file.try_clone().ok()?;
-    let mut args: Vec<String> = vec![
-        "-m".into(),
-        model.display().to_string(),
-        "-c".into(),
-        "8192".into(),
-        "-np".into(),
-        "1".into(),
-        "--jinja".into(),
-        "--reasoning-budget".into(),
-        "0".into(),
-        "--no-mmproj".into(),
-        "--no-webui".into(),
-        "--host".into(),
-        "127.0.0.1".into(),
-        "--port".into(),
-        port.to_string(),
-        "--api-key".into(),
-        key.clone(),
-        "-dev".into(),
-        device.into(),
-    ];
-    if device != "none" {
-        args.extend(["-ngl".into(), "99".into()]);
-    }
-    let child = Command::new(exe)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(err_file))
-        .spawn()
-        .ok()?;
-    let mut server = Server { child, port, key };
-    // Loading takes 5–60 s on this PC, longer while other builds use the memory.
-    let deadline = Instant::now() + Duration::from_secs(300);
-    while Instant::now() < deadline {
-        if let Ok(Some(_)) = server.child.try_wait() {
-            return None;
-        }
-        if let Ok((head, _)) = request(
-            port,
-            "GET",
-            "/health",
-            &server.key,
-            None,
-            Duration::from_secs(2),
-        ) {
-            if head.status == 200 {
-                return Some(server);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-    let _ = server.child.kill();
-    None
-}
-
-struct RealChat {
-    port: u16,
-    key: String,
-    id: String,
-    /// Context the pipeline budgets for (the server itself runs with 8192).
-    ctx: u32,
-    pieces: Mutex<u32>,
-}
-
-impl ChatModel for RealChat {
-    fn model_id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn context_tokens(&self) -> u32 {
-        self.ctx
-    }
-
-    fn count_tokens(&self, text: &str) -> u32 {
-        // Greek runs about 1.7× English per character.
-        let greek = msd_llm::lang::greek_ratio(text) > 0.3;
-        let per = if greek { 2.5 } else { 4.0 };
-        (text.chars().count() as f32 / per).ceil() as u32
-    }
-
-    fn stream(
-        &self,
-        messages: &[ChatMessage],
-        params: &GenParams,
-        on_delta: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<GenOutcome, String> {
-        let body = serde_json::json!({
-            "model": self.id,
-            "messages": messages.iter().map(|m| serde_json::json!({
-                "role": match m.role { ChatRole::System => "system", ChatRole::User => "user", ChatRole::Assistant => "assistant" },
-                "content": m.content,
-            })).collect::<Vec<_>>(),
-            "stream": true,
-            "max_tokens": params.max_tokens,
-            "temperature": params.temperature,
-            "top_p": 0.9,
-            "min_p": 0.05,
-            "repeat_penalty": 1.05,
-            "chat_template_kwargs": { "enable_thinking": false },
-            // Same as the runtime's client: the server ends generation before a stop string.
-            "stop": params.stop,
+fn server(exe: &Path, model: &Path, device: Device) -> Arc<ManagedServer> {
+    // The GPU memory guard needs the DXGI adapter; the first discrete one is the card here.
+    let gpu_name = device
+        .is_gpu()
+        .then(|| {
+            msd_hw::probe::gpus()
+                .into_iter()
+                .find(|g| g.discrete)
+                .map(|g| g.name)
         })
-        .to_string();
-        let (head, mut reader) = request(
-            self.port,
-            "POST",
-            "/v1/chat/completions",
-            &self.key,
-            Some(&body),
-            Duration::from_secs(120),
-        )
-        .map_err(|err| err.to_string())?;
-        if head.status != 200 {
-            return Err(format!("chat server answered {}", head.status));
-        }
-        let mut outcome = GenOutcome::default();
-        let mut cancelled = false;
-        let finished = for_each_line(&mut reader, head.chunked, &mut |line| {
-            let Some(data) = line.strip_prefix("data: ") else {
-                return true;
-            };
-            if data == "[DONE]" {
-                return false;
-            }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
-                return true;
-            };
-            if value["choices"][0]["finish_reason"].as_str() == Some("length") {
-                outcome.truncated = true;
-            }
-            if let Some(piece) = value["choices"][0]["delta"]["content"].as_str() {
-                if !piece.is_empty() {
-                    if let Ok(mut n) = self.pieces.lock() {
-                        *n += 1;
-                    }
-                    if !on_delta(piece) {
-                        cancelled = true;
-                        return false;
-                    }
-                    outcome.text.push_str(piece);
-                }
-            }
-            true
-        })
-        .map_err(|err| err.to_string())?;
-        let _ = finished;
-        outcome.cancelled = cancelled;
-        Ok(outcome)
-    }
+        .flatten();
+    ManagedServer::new(ServerConfig {
+        role: ServerRole::Chat,
+        exe: exe.to_path_buf(),
+        model: model.to_path_buf(),
+        logs_dir: scratch().join("logs"),
+        ctx: 8192,
+        threads: std::thread::available_parallelism()
+            .map(|n| (n.get() as u32 / 2).max(2))
+            .unwrap_or(4),
+        preferred: device,
+        gpu_name,
+        pooling: None,
+        model_mb: std::fs::metadata(model)
+            .map(|m| m.len() / (1024 * 1024))
+            .unwrap_or(0),
+        // Loading takes 5–60 s on this PC, longer while other builds use the memory.
+        health_timeout: Duration::from_secs(300),
+        background: false,
+    })
 }
 
 fn source(
@@ -374,14 +143,13 @@ fn retrieval(sources: Vec<AnswerSource>) -> Retrieval {
 
 fn timed(
     label: &str,
-    model: &Arc<RealChat>,
+    model: &Arc<LlamaChat>,
     question: &str,
     sources: Vec<AnswerSource>,
-) -> (ChatDone, Option<Duration>, Duration, u32) {
+) -> (ChatDone, Option<Duration>, Duration) {
     let req = AnswerRequest::new(label, question, Profile::default());
     let started = Instant::now();
     let mut first: Option<Duration> = None;
-    let before = *model.pieces.lock().unwrap();
     let as_model: Arc<dyn ChatModel> = model.clone();
     let done = answer(
         &req,
@@ -395,20 +163,24 @@ fn timed(
         },
     );
     let total = started.elapsed();
-    let pieces = *model.pieces.lock().unwrap() - before;
+    let t = model.last_timings();
     eprintln!(
-        "\n[{label}] {question}\n  status {} · lang {} · first token {:?} · total {:?} · {} pieces · cited {:?} · badges {:?}\n  {}\n  {}",
+        "\n[{label}] {question}\n  status {} · lang {} · first token {:?} (server {:?} ms) · total {:?} · prompt {:?} tokens at {:.0}/s · {:?} tokens at {:.1}/s · cited {:?} · badges {:?}\n  {}\n  {}",
         done.status,
         done.language,
         first,
+        t.ttft_ms,
         total,
-        pieces,
+        t.prompt_tokens,
+        t.prompt_per_second.unwrap_or(0.0),
+        t.predicted_tokens,
+        t.predicted_per_second.unwrap_or(0.0),
         done.cited,
         done.badges.iter().map(|b| format!("{}: {}", b.kind, b.detail)).collect::<Vec<_>>(),
         done.label,
         done.text.replace('\n', "\n  ")
     );
-    (done, first, total, pieces)
+    (done, first, total)
 }
 
 #[test]
@@ -424,50 +196,50 @@ fn real_model_answers_stops_and_summarizes() {
         return;
     };
     let wanted = std::env::var("MSD_REAL_DEVICE").unwrap_or_else(|_| "Vulkan0".into());
-    let log = scratch().join(format!("llama-real-model-{wanted}.log"));
-    let cpu_log = scratch().join("llama-real-model-none.log");
-    let started = Instant::now();
-    let (server, device) = match start(&exe, &model_file, &wanted, &log) {
-        Some(server) => (server, wanted.clone()),
-        None if wanted != "none" => {
-            eprintln!(
-                "{wanted} did not start (see {}); trying the CPU",
-                log.display()
-            );
-            (
-                start(&exe, &model_file, "none", &cpu_log)
-                    .expect("llama-server did not start on the CPU"),
-                "none".to_string(),
-            )
-        }
-        None => panic!("llama-server did not start; see {}", log.display()),
+    let device = if wanted == "none" {
+        Device::Cpu
+    } else {
+        Device::Gpu(wanted.clone())
     };
-    eprintln!("llama-server on {device} ready in {:?}", started.elapsed());
-    let model = Arc::new(RealChat {
-        port: server.port,
-        key: server.key.clone(),
-        id: "qwen3.5-2b-instruct-q4_k_m".into(),
-        ctx: 8192,
-        pieces: Mutex::new(0),
+    let started = Instant::now();
+    let server = server(&exe, &model_file, device);
+    // A GPU load that exits moves to the CPU once (supervisor); the memory guard may refuse.
+    let ep = server.ensure_running().unwrap_or_else(|err| {
+        panic!(
+            "llama-server did not start: {err} (logs in {})",
+            scratch().join("logs").display()
+        )
     });
+    eprintln!(
+        "llama-server on {} ready in {:?} (asked for {wanted}; forced to the CPU: {}; guard {:?})",
+        ep.device.arg(),
+        started.elapsed(),
+        server.forced_cpu(),
+        server.last_guard()
+    );
+    let model = Arc::new(LlamaChat::new(Arc::clone(&server), MODEL_ID, 8192));
 
-    // Warm-up (loads weights into the cache; not measured).
-    let _ = timed("warm", &model, "What is the price per seat?", english());
+    // Warm-up (the first generation after a load compiles GPU pipelines; not measured).
+    let warm = Instant::now();
+    model.warm_up().expect("warm-up");
+    eprintln!("warm-up in {:?}", warm.elapsed());
 
-    let (en, en_first, en_total, en_pieces) =
-        timed("en", &model, "What is the price per seat?", english());
+    let (en, en_first, en_total) = timed("en", &model, "What is the price per seat?", english());
     assert_eq!(en.status, "answered", "{en:?}");
     assert_eq!(en.language, "en");
     assert_eq!(en.label, "AI answer from Qwen3.5-2B on this PC");
     assert!(!en.cited.is_empty(), "the answer cites a source");
     assert!(en.text.contains("20"), "the price is copied as written");
     assert!(en_first.is_some());
-    eprintln!(
-        "  speed ≈ {:.1} pieces/s after the first token",
-        en_pieces as f64 / (en_total - en_first.unwrap()).as_secs_f64().max(0.001)
+    assert!(en_total > en_first.unwrap());
+    let tokens = model.count_tokens("The price is 20 euros per seat for small teams.");
+    eprintln!("  server tokenizer: {tokens} tokens for a 47-character English sentence");
+    assert!(
+        (5..=20).contains(&tokens),
+        "counted by the server's /tokenize"
     );
 
-    let (el, el_first, _, _) = timed("el", &model, "Πόσο κοστίζει κάθε θέση τον μήνα;", greek());
+    let (el, el_first, _) = timed("el", &model, "Πόσο κοστίζει κάθε θέση τον μήνα;", greek());
     assert_eq!(el.status, "answered", "{el:?}");
     assert_eq!(el.language, "el");
     assert!(el.label.starts_with("Απάντηση ΤΝ από το Qwen3.5-2B"));
@@ -511,13 +283,128 @@ fn real_model_answers_stops_and_summarizes() {
     );
     assert_eq!(stopped.status, "stopped");
     assert!(stop_took.unwrap() < Duration::from_secs(2));
-    let (after, after_first, _, _) =
-        timed("after-stop", &model, "How long is the trial?", english());
+    // The answer returns before the runtime's worker has checked the slot; give it that time.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(
+        !model.last_timings().restarted_after_cancel,
+        "the slot freed by itself after Stop"
+    );
+    let (after, after_first, _) = timed("after-stop", &model, "How long is the trial?", english());
     assert_eq!(after.status, "answered");
     assert!(
         after_first.unwrap() < Duration::from_secs(10),
         "the slot was freed by Stop"
     );
+
+    // Stop before the first token: a long prompt the server is still reading when Stop comes.
+    // About 6,000 tokens: several seconds of prompt reading on the GPU, inside the 8,192 context.
+    let long: String = (0..130u32)
+        .map(|i| {
+            format!(
+                "[{:02}:{:02}] Speaker {}: Part {i} of the planning meeting went through budget line {}, the studio schedule for week {} and archive item {}.\n",
+                i / 4,
+                (i % 4) * 15,
+                i % 3 + 1,
+                i * 7 + 3,
+                i % 52 + 1,
+                i * 13 + 100
+            )
+        })
+        .collect();
+    let prompt = format!("{long}\nQuestion: which budget line did part 117 cover?");
+    let prompt_tokens = model.count_tokens(&prompt);
+    assert!(
+        (3000..7600).contains(&prompt_tokens),
+        "{prompt_tokens} tokens"
+    );
+    let messages = [
+        ChatMessage {
+            role: ChatRole::System,
+            content: "Answer from the transcript only.".into(),
+        },
+        ChatMessage {
+            role: ChatRole::User,
+            content: prompt,
+        },
+    ];
+    // Stop 300 ms in, through the same streaming loop Ask uses (msd-llm `stream_cancellable`):
+    // Ask must get control back within 2 s; the runtime meanwhile drops the request and checks
+    // that llama-server frees the slot (it restarts the process if it does not).
+    let stop_after = Duration::from_millis(300);
+    let cancel = CancelToken::new();
+    let stopper = cancel.clone();
+    let pressed = Arc::new(Mutex::new(None::<Instant>));
+    let pressed_at = Arc::clone(&pressed);
+    std::thread::spawn(move || {
+        std::thread::sleep(stop_after);
+        *pressed_at.lock().unwrap() = Some(Instant::now());
+        stopper.cancel();
+    });
+    let before = model.last_timings();
+    let as_model: Arc<dyn ChatModel> = model.clone();
+    let mut pieces = 0;
+    let early = msd_llm::stream::stream_cancellable(
+        as_model,
+        messages.to_vec(),
+        GenParams {
+            max_tokens: 64,
+            temperature: 0.0,
+            stop: Vec::new(),
+        },
+        &cancel,
+        &msd_llm::Limits::gpu(),
+        &mut |event| {
+            if let msd_llm::stream::StreamEvent::Delta(_) = event {
+                pieces += 1;
+            }
+        },
+    )
+    .expect("the early Stop is not an error");
+    let pressed = pressed.lock().unwrap().expect("Stop was pressed");
+    let returned = pressed.elapsed();
+    // The runtime's worker records its timings once the slot is confirmed free (or restarted).
+    let wait_from = Instant::now();
+    while model.last_timings().total_ms == before.total_ms
+        && model.last_timings().ttft_ms == before.ttft_ms
+        && wait_from.elapsed() < Duration::from_secs(40)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let slot_checked = pressed.elapsed();
+    let t = model.last_timings();
+    eprintln!(
+        "\n[stop before the first token] prompt {prompt_tokens} tokens · Stop at {stop_after:?} · Ask got control back {returned:?} after Stop ({:?}) · text before Stop {pieces} pieces · runtime first token {:?} · slot confirmed {slot_checked:?} after Stop · freed by itself {}",
+        early.reason,
+        t.ttft_ms,
+        !t.restarted_after_cancel
+    );
+    assert_eq!(early.reason, msd_llm::stream::StopReason::User);
+    assert!(
+        returned < Duration::from_secs(2),
+        "Stop before the first token returned in {returned:?}"
+    );
+    if pieces == 0 && t.ttft_ms.is_none() {
+        assert!(
+            early.outcome.as_ref().is_none_or(|o| o.cancelled),
+            "the runtime reports the cancel"
+        );
+        assert!(
+            !t.restarted_after_cancel,
+            "llama-server dropped the prompt and freed the slot by itself"
+        );
+    } else {
+        eprintln!(
+            "  (the prompt was read before Stop; this run measured a Stop after the first token)"
+        );
+    }
+    let (again, again_first, _) = timed(
+        "after-early-stop",
+        &model,
+        "How long is the trial?",
+        english(),
+    );
+    assert_eq!(again.status, "answered");
+    assert!(again_first.unwrap() < Duration::from_secs(10));
     // The refusal is a stop string: it never trails a cited answer.
     for done in [&en, &el, &after] {
         assert!(
@@ -555,14 +442,10 @@ fn real_model_answers_stops_and_summarizes() {
     req.question = Some("Summarize this transcript".into());
     let summary_started = Instant::now();
     let progress = Mutex::new(Vec::new());
-    // Budget as a 4096-token tier so the long transcript takes the map-reduce path.
-    let as_model: Arc<dyn ChatModel> = Arc::new(RealChat {
-        port: server.port,
-        key: server.key.clone(),
-        id: "qwen3.5-2b-instruct-q4_k_m".into(),
-        ctx: 4096,
-        pieces: Mutex::new(0),
-    });
+    // Budget as a 4096-token tier so the long transcript takes the map-reduce path (same
+    // server; the pipeline only reads the context size from the model).
+    let as_model: Arc<dyn ChatModel> =
+        Arc::new(LlamaChat::new(Arc::clone(&server), MODEL_ID, 4096));
     let summary = summarize(
         &req,
         &parts,
@@ -601,5 +484,6 @@ fn real_model_answers_stops_and_summarizes() {
         "map steps report progress"
     );
 
-    drop(server);
+    server.stop();
+    assert!(!server.is_running());
 }

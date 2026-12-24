@@ -12,12 +12,14 @@ use std::time::{Duration, Instant};
 
 use msd_types::api::{ComponentProgress, ComponentState};
 
+use crate::datafolder;
 use crate::disk;
 use crate::download::{self, state_key, Control, DownloadError, DownloadJob, DownloadState, Phase};
 use crate::extract::{self, InstallMarker};
 use crate::manifest::{Component, Kind, Layout, Manifest, Role};
 use crate::net::{self, NetConfig};
 use crate::power;
+use crate::server_files;
 use crate::verify;
 
 /// Progress listener (the Tauri layer emits `components://progress`).
@@ -46,6 +48,10 @@ pub struct Manager {
     net: RwLock<NetConfig>,
     inner: Mutex<Inner>,
     listener: RwLock<Option<Listener>>,
+    /// The app's folder, where the installer puts the runtime (`None`: downloads only).
+    app_dir: RwLock<Option<PathBuf>>,
+    /// `HKCU` key that records a moved models folder for the uninstaller (`None`: off).
+    models_root_key: RwLock<Option<String>>,
 }
 
 impl Manager {
@@ -56,9 +62,13 @@ impl Manager {
         net: NetConfig,
     ) -> Arc<Self> {
         let layout = Layout::new(components_dir);
+        let app_dir = server_files::app_dir();
+        for c in manifest.components.iter().filter(|c| c.kind == Kind::Zip) {
+            server_files::revalidate_damage(c, &layout, app_dir.as_deref());
+        }
         let mut rows = BTreeMap::new();
         for c in &manifest.components {
-            rows.insert(c.id.clone(), Row::from_disk(c, &layout));
+            rows.insert(c.id.clone(), Row::from_disk(c, &layout, app_dir.as_deref()));
         }
         Arc::new(Self {
             manifest,
@@ -71,7 +81,54 @@ impl Manager {
                 worker: false,
             }),
             listener: RwLock::new(None),
+            app_dir: RwLock::new(app_dir),
+            models_root_key: RwLock::new(Some(datafolder::REG_KEY.to_string())),
         })
+    }
+
+    /// The folder searched for the installer's runtime copy (the app's folder by default).
+    pub fn app_dir(&self) -> Option<PathBuf> {
+        self.app_dir.read().ok().and_then(|d| d.clone())
+    }
+
+    /// Search another folder for the installer's runtime copy (tests), or none.
+    pub fn set_app_dir(&self, dir: Option<PathBuf>) {
+        let layout = self.layout();
+        for c in self
+            .manifest
+            .components
+            .iter()
+            .filter(|c| c.kind == Kind::Zip)
+        {
+            server_files::revalidate_damage(c, &layout, dir.as_deref());
+        }
+        if let Ok(mut slot) = self.app_dir.write() {
+            *slot = dir;
+        }
+        self.refresh_from_disk(|c| c.kind == Kind::Zip);
+    }
+
+    /// The `HKCU` key that records a moved models folder ([`datafolder::REG_KEY`] by default;
+    /// tests use a key of their own, `None` turns it off).
+    pub fn set_models_root_key(&self, key: Option<String>) {
+        if let Ok(mut slot) = self.models_root_key.write() {
+            *slot = key;
+        }
+    }
+
+    /// Re-read the rows `which` selects from disk (not the one downloading).
+    fn refresh_from_disk(&self, which: impl Fn(&Component) -> bool) {
+        let layout = self.layout();
+        let app_dir = self.app_dir();
+        let mut inner = self.lock();
+        for c in self.manifest.components.iter().filter(|c| which(c)) {
+            if inner.active.as_deref() == Some(c.id.as_str()) || inner.queue.contains(&c.id) {
+                continue;
+            }
+            inner
+                .rows
+                .insert(c.id.clone(), Row::from_disk(c, &layout, app_dir.as_deref()));
+        }
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -134,7 +191,7 @@ impl Manager {
         let layout = self.layout();
         match c.kind {
             Kind::Model => Some(layout.file_path(c)),
-            Kind::Zip => layout.executable(c),
+            Kind::Zip => server_files::runtime_executable_in(c, &layout, self.app_dir().as_deref()),
         }
     }
 
@@ -240,19 +297,34 @@ impl Manager {
     pub fn verify(&self, id: &str) -> Result<ComponentState, String> {
         let c = self.component(id)?.clone();
         let layout = self.layout();
+        let mut damaged_installed = false;
         let ok = match c.kind {
             Kind::Model => {
                 let path = layout.file_path(&c);
                 path.is_file() && verify::file_matches(&path, &c.sha256).unwrap_or(false)
             }
             Kind::Zip => {
+                // The installer's copy next to the app: its server files by size and hash.
+                if let Some(dir) = self.installed_runtime_dir(&c) {
+                    match server_files::verify_dir(&dir, &c, &|| true) {
+                        Ok(()) => server_files::clear_damage(&layout),
+                        Err(bad) => {
+                            server_files::record_damage(&layout, &dir, &bad);
+                            damaged_installed = true;
+                        }
+                    }
+                }
                 let archive = layout.file_path(&c);
-                let installed = layout.install_dir(&c).is_some_and(|dir| {
+                let downloaded = layout.install_dir(&c).is_some_and(|dir| {
                     extract::is_installed(&dir, &c.sha256, c.executable.as_deref())
+                        && server_files::verify_dir(&dir, &c, &|| true).is_ok()
                 });
                 let archive_ok =
                     !archive.exists() || verify::file_matches(&archive, &c.sha256).unwrap_or(false);
-                installed && archive_ok
+                let installed_ok = self.installed_runtime_dir(&c).is_some()
+                    && !damaged_installed
+                    && server_files::installed_usable(&c, &layout, self.app_dir().as_deref());
+                installed_ok || (downloaded && archive_ok)
             }
         };
         {
@@ -267,11 +339,14 @@ impl Manager {
                 row.job.error = None;
                 write_sidecar(&layout, &c);
             } else if row.job.state == DownloadState::Ready {
+                // Only the downloaded copy is removed; the app folder is never touched.
                 remove_files(&layout, &c);
                 row.job = DownloadJob::queued(c.id.clone(), c.size);
-                row.job.fail(
-                    "The file did not match the pinned hash, so it was removed. Download it again.",
-                );
+                row.job.fail(if damaged_installed {
+                    "Some answer engine files in the app folder are damaged. Download the answer engine again here, or reinstall MuteScroll Desktop."
+                } else {
+                    "The file did not match the pinned hash, so it was removed. Download it again."
+                });
             }
         }
         self.emit(id);
@@ -304,9 +379,9 @@ impl Manager {
             let layout = self.layout();
             remove_files(&layout, &c);
             let row = inner.rows.get_mut(id).ok_or_else(not_on_pc)?;
-            row.job = DownloadJob::queued(c.id.clone(), c.size);
-            row.speed_bps = None;
-            row.eta_secs = None;
+            // The installer's runtime copy stays (it is part of the app), so that row can
+            // still be ready.
+            *row = Row::from_disk(&c, &layout, self.app_dir().as_deref());
         }
         self.emit(id);
         self.get(id)
@@ -337,6 +412,7 @@ impl Manager {
         download::rename_with_retry(&tmp, &dest).map_err(|e| e.to_string())?;
         if c.kind == Kind::Zip {
             install_archive(&layout, &c)?;
+            copy_vc_runtime(&layout, &c, self.app_dir().as_deref());
         }
         write_sidecar(&layout, &c);
         {
@@ -363,6 +439,9 @@ impl Manager {
         if same_path(&old.root, new_root) {
             return Ok(self.list());
         }
+        if nested(&old.root, new_root) {
+            return Err("Pick a folder outside the current models folder.".into());
+        }
         let needed: u64 = self
             .manifest
             .components
@@ -379,8 +458,40 @@ impl Manager {
                 ));
             }
         }
+        // The uninstaller may delete only a folder that is ours: new, empty, or already marked.
+        let ours = datafolder::is_empty_or_missing(new_root) || datafolder::has_marker(new_root);
         fs::create_dir_all(new_root).map_err(|e| format!("Could not create that folder: {e}"))?;
         let new = Layout::new(new_root);
+        // Outside %LOCALAPPDATA% the folder would inherit the drive's permissions, which often
+        // let other accounts write (and plant a DLL next to the runtime). Make what we own
+        // private: the whole folder when it is ours, else just our three sub-folders.
+        let private = !crate::acl::under_local_app_data(new_root);
+        let protect = |when: &str| -> Result<(), String> {
+            if !private {
+                return Ok(());
+            }
+            let targets: Vec<PathBuf> = if ours {
+                vec![new_root.to_path_buf()]
+            } else {
+                ["models", "runtime", "downloads"]
+                    .iter()
+                    .map(|entry| new.root.join(entry))
+                    .filter(|p| p.exists())
+                    .collect()
+            };
+            for target in targets {
+                crate::acl::make_private(&target)
+                    .map_err(|e| format!("Could not protect that folder ({when}): {e}"))?;
+            }
+            Ok(())
+        };
+        if !ours && private {
+            for entry in ["models", "runtime", "downloads"] {
+                fs::create_dir_all(new.root.join(entry))
+                    .map_err(|e| format!("Could not create that folder: {e}"))?;
+            }
+        }
+        protect("before the move")?;
         for entry in ["models", "runtime", "downloads"] {
             let from = old.root.join(entry);
             if from.exists() {
@@ -388,15 +499,27 @@ impl Manager {
                     .map_err(|e| format!("Could not move the files: {e}"))?;
             }
         }
+        // Files renamed in keep the permissions they had; set them again on the moved tree.
+        protect("after the move")?;
         if let Ok(mut layout) = self.layout.write() {
             *layout = new.clone();
         }
         {
+            let app_dir = self.app_dir();
             let mut inner = self.lock();
             for c in &self.manifest.components {
-                inner.rows.insert(c.id.clone(), Row::from_disk(c, &new));
+                inner
+                    .rows
+                    .insert(c.id.clone(), Row::from_disk(c, &new, app_dir.as_deref()));
             }
         }
+        // Tell the uninstaller (installer/hooks.nsh). The files have moved either way, so a
+        // failed marker or registry write does not undo the move.
+        let _ = datafolder::mark(new_root, ours);
+        if let Some(key) = self.models_root_key.read().ok().and_then(|k| k.clone()) {
+            let _ = datafolder::record_models_root(&key, new_root);
+        }
+        datafolder::release(&old.root);
         Ok(self.list())
     }
 
@@ -431,11 +554,22 @@ impl Manager {
         self.manifest.get(id).ok_or_else(not_on_pc)
     }
 
+    /// The installer's runtime folder next to the app, when its executable is there.
+    fn installed_runtime_dir(&self, c: &Component) -> Option<PathBuf> {
+        let dir = server_files::installed_dir(c, self.app_dir().as_deref()?)?;
+        let exe = c.executable.as_deref()?;
+        dir.join(exe).is_file().then_some(dir)
+    }
+
     fn state_of(&self, c: &Component, row: &Row) -> ComponentState {
         let layout = self.layout();
         let folder = match c.kind {
             Kind::Model => layout.models_dir(),
-            Kind::Zip => layout.install_dir(c).unwrap_or_else(|| layout.root.clone()),
+            // Called with the rows locked: no `ready_path` here.
+            Kind::Zip => server_files::runtime_executable_in(c, &layout, self.app_dir().as_deref())
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .or_else(|| layout.install_dir(c))
+                .unwrap_or_else(|| layout.root.clone()),
         };
         ComponentState {
             id: c.id.clone(),
@@ -454,6 +588,12 @@ impl Manager {
             eta_secs: row.eta_secs,
             error: row.job.error.clone(),
             folder: Some(folder.display().to_string()),
+            error_kind: row
+                .job
+                .error
+                .as_deref()
+                .map(|e| download::error_kind_of(e).to_string()),
+            url: c.urls.first().cloned(),
         }
     }
 
@@ -475,6 +615,11 @@ impl Manager {
                 speed_bps: row.speed_bps,
                 eta_secs: row.eta_secs,
                 error: row.job.error.clone(),
+                error_kind: row
+                    .job
+                    .error
+                    .as_deref()
+                    .map(|e| download::error_kind_of(e).to_string()),
             }
         };
         listener(&event);
@@ -584,6 +729,7 @@ impl Manager {
             }
             self.emit(id);
             install_archive(&layout, c).map_err(DownloadError::Io)?;
+            copy_vc_runtime(&layout, c, self.app_dir().as_deref());
         }
         write_sidecar(&layout, c);
         Ok(())
@@ -638,9 +784,10 @@ impl Manager {
 }
 
 impl Row {
-    fn from_disk(c: &Component, layout: &Layout) -> Self {
+    fn from_disk(c: &Component, layout: &Layout, app_dir: Option<&Path>) -> Self {
         let mut job = DownloadJob::queued(c.id.clone(), c.size);
-        if quick_ready(c, layout) {
+        let installed = c.kind == Kind::Zip && server_files::installed_usable(c, layout, app_dir);
+        if installed || quick_ready(c, layout) {
             job.state = DownloadState::Ready;
             job.received = c.size;
         } else if let Ok(meta) = fs::metadata(layout.part_path(c)) {
@@ -695,6 +842,29 @@ fn install_archive(layout: &Layout, c: &Component) -> Result<(), String> {
         .map_err(|e| format!("Could not unpack the answer engine: {e}"))
 }
 
+/// The official runtime zip has no Visual C++ DLLs; the installer ships them next to its own
+/// runtime copy. A runtime downloaded later (the installed copy was damaged, or Repair) gets the
+/// same DLLs copied from the app folder, so it also starts on a PC without the VC++ runtime.
+/// Best effort: nothing to copy when the app folder has none (Windows then needs the system
+/// copy).
+pub fn copy_vc_runtime(layout: &Layout, c: &Component, app_dir: Option<&Path>) -> usize {
+    let (Some(app), Some(dir)) = (app_dir, layout.install_dir(c)) else {
+        return 0;
+    };
+    let Some(installed) = crate::server_files::installed_dir(c, app) else {
+        return 0;
+    };
+    let mut copied = 0;
+    for dll in &c.requires_vc_runtime {
+        let from = installed.join(dll);
+        let to = dir.join(dll);
+        if from.is_file() && !to.exists() && fs::copy(&from, &to).is_ok() {
+            copied += 1;
+        }
+    }
+    copied
+}
+
 fn sidecar_path(file: &Path) -> PathBuf {
     let mut name = file.as_os_str().to_owned();
     name.push(".sha256");
@@ -724,7 +894,20 @@ fn remove_files(layout: &Layout, c: &Component) {
 }
 
 fn move_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    if fs::rename(from, to).is_ok() {
+    if to.exists() && fs::read_dir(to)?.next().is_some() {
+        // Merge into a folder that already has files (for example our protected, empty
+        // sub-folder after an earlier run): copy, then delete the old copy.
+        copy_tree(from, to)?;
+        return fs::remove_dir_all(from);
+    }
+    if to.exists() {
+        // An empty folder we made (and protected): rename the contents into it.
+        let _ = fs::remove_dir(to);
+        if fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        fs::create_dir_all(to)?;
+    } else if fs::rename(from, to).is_ok() {
         return Ok(());
     }
     // Different volume: copy, then delete the old copy.
@@ -732,18 +915,58 @@ fn move_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::remove_dir_all(from)
 }
 
+/// Copy a folder tree without recursion (no stack overflow on deep trees), never copying the
+/// destination into itself.
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let dest = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &dest)?;
-        } else {
-            fs::copy(entry.path(), dest)?;
+    let skip = resolved(to);
+    let mut stack = vec![(from.to_path_buf(), to.to_path_buf())];
+    while let Some((src, dst)) = stack.pop() {
+        fs::create_dir_all(&dst)?;
+        for entry in fs::read_dir(&src)? {
+            let entry = entry?;
+            let path = entry.path();
+            if resolved(&path) == skip {
+                continue;
+            }
+            let dest = dst.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                stack.push((path, dest));
+            } else {
+                fs::copy(&path, dest)?;
+            }
         }
     }
     Ok(())
+}
+
+/// The path with its longest existing prefix resolved (symlinks, `..`, case), so a folder that
+/// does not exist yet can still be compared with one that does.
+pub fn resolved(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(canon) = existing.canonicalize() {
+            let mut out = canon;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return absolute,
+        }
+    }
+}
+
+/// True when one folder is inside the other (a move there would copy a folder into itself).
+fn nested(a: &Path, b: &Path) -> bool {
+    let (a, b) = (resolved(a), resolved(b));
+    a != b && (a.starts_with(&b) || b.starts_with(&a))
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -764,4 +987,65 @@ fn role_key(role: Role) -> &'static str {
 
 fn not_on_pc() -> String {
     "That component is not on this PC.".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_downloaded_runtime_gets_the_vc_dlls_from_the_app_folder() {
+        let c = Manifest::compiled().get(crate::RUNTIME_ID).unwrap().clone();
+        let root = crate::scratch_dir().join(format!("vc-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let layout = Layout::new(root.join("components"));
+        let dir = layout.install_dir(&c).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let app = root.join("app");
+        let installed = crate::server_files::installed_dir(&c, &app).unwrap();
+        fs::create_dir_all(&installed).unwrap();
+        for dll in &c.requires_vc_runtime {
+            fs::write(installed.join(dll), b"MZ vc").unwrap();
+        }
+        assert_eq!(copy_vc_runtime(&layout, &c, Some(&app)), 3);
+        assert!(c.requires_vc_runtime.iter().all(|d| dir.join(d).is_file()));
+        assert_eq!(copy_vc_runtime(&layout, &c, Some(&app)), 0, "already there");
+        assert_eq!(copy_vc_runtime(&layout, &c, None), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nested_folders_are_detected_even_before_they_exist() {
+        let root = crate::scratch_dir().join(format!("nested-{}", std::process::id()));
+        fs::create_dir_all(root.join("components")).unwrap();
+        let current = root.join("components");
+        assert!(nested(&current, &current.join("models").join("moved")));
+        assert!(nested(&current, &root));
+        assert!(!nested(&current, &root.join("elsewhere")));
+        assert!(!nested(&current, &current));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_tree_never_copies_the_destination_into_itself() {
+        let root = crate::scratch_dir().join(format!("copy-into-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a").join("model.gguf"), b"m").unwrap();
+        // The destination inside the source: a recursive copy would never end.
+        copy_tree(&root, &root.join("a").join("inner")).unwrap();
+        assert!(root
+            .join("a")
+            .join("inner")
+            .join("a")
+            .join("model.gguf")
+            .is_file());
+        assert!(!root
+            .join("a")
+            .join("inner")
+            .join("a")
+            .join("inner")
+            .exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

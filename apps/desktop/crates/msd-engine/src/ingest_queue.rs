@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use msd_index::{chunk_transcript, UpsertVerdict};
-use msd_ingest::docx::{looks_like_zip, zip_archive_files};
+use msd_ingest::docx::{looks_like_zip, zip_archive_each};
 use msd_ingest::{ingest_bytes, ingest_paste, IngestOutcome};
 use msd_types::api::ImportItem;
 use msd_types::{CanonicalTranscript, IngestReport};
@@ -21,6 +21,8 @@ const QA_MAX: u32 = 400;
 const ZIP_MAX_ENTRIES: usize = 5_000;
 const ZIP_MAX_TOTAL: usize = 500 * 1024 * 1024;
 const FILE_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// A `.zip` of exports is read into memory whole, so its size on disk is capped too.
+const ZIP_FILE_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const FOLDER_MAX_DEPTH: usize = 4;
 const FOLDER_MAX_FILES: usize = 5_000;
 const IMPORT_EXTENSIONS: &[&str] = &["txt", "md", "markdown", "srt", "vtt", "json", "docx", "zip"];
@@ -164,8 +166,13 @@ impl Engine {
             return;
         }
         *budget -= 1;
-        if meta.len() > FILE_MAX_BYTES && !name.to_ascii_lowercase().ends_with(".zip") {
+        let is_zip_name = name.to_ascii_lowercase().ends_with(".zip");
+        if meta.len() > FILE_MAX_BYTES && !is_zip_name {
             items.push(rejected(&name, "File is larger than 50 MB."));
+            return;
+        }
+        if meta.len() > ZIP_FILE_MAX_BYTES {
+            items.push(rejected(&name, "The zip is larger than 200 MB."));
             return;
         }
         let bytes = match std::fs::read(path) {
@@ -175,24 +182,32 @@ impl Engine {
                 return;
             }
         };
-        if looks_like_zip(&bytes) && name.to_ascii_lowercase().ends_with(".zip") {
-            match zip_archive_files(&bytes, ZIP_MAX_ENTRIES, ZIP_MAX_TOTAL) {
-                Ok(files) => {
-                    for (inner, data) in files {
-                        let inner_name = base_name(&inner);
-                        if !has_import_extension(Path::new(&inner_name))
-                            || inner_name.ends_with(".zip")
-                        {
-                            continue;
-                        }
-                        if *budget == 0 {
-                            break;
-                        }
-                        *budget -= 1;
-                        items.push(self.import_file_bytes(&inner_name, &data, library));
+        if looks_like_zip(&bytes) && is_zip_name {
+            // One entry is unpacked, imported and dropped at a time.
+            let result = zip_archive_each(
+                &bytes,
+                ZIP_MAX_ENTRIES,
+                FILE_MAX_BYTES as usize,
+                ZIP_MAX_TOTAL,
+                |inner, data| {
+                    let inner_name = base_name(inner);
+                    if !has_import_extension(Path::new(&inner_name)) || inner_name.ends_with(".zip")
+                    {
+                        return true;
                     }
-                }
-                Err(reason) => items.push(rejected(&name, reason)),
+                    if *budget == 0 {
+                        return false;
+                    }
+                    *budget -= 1;
+                    match data {
+                        Ok(data) => items.push(self.import_file_bytes(&inner_name, &data, library)),
+                        Err(reason) => items.push(rejected(&inner_name, reason)),
+                    }
+                    true
+                },
+            );
+            if let Err(reason) = result {
+                items.push(rejected(&name, reason));
             }
             return;
         }

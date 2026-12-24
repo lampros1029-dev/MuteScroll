@@ -118,6 +118,30 @@ pub fn creation_flags(background: bool) -> u32 {
     }
 }
 
+/// Run `spawn` with the process error mode set to fail critical errors and skip the fault box,
+/// so the child inherits it: a runtime missing `MSVCP140.dll` (a PC without the Visual C++
+/// runtime) exits with an error code instead of Windows showing a "System Error" dialog on
+/// every restart attempt. The previous mode is restored afterwards.
+#[cfg(windows)]
+pub fn quiet_spawn<T>(spawn: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        GetErrorMode, SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX,
+    };
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain process-wide flag reads and writes.
+    let previous = unsafe { GetErrorMode() };
+    unsafe { SetErrorMode(previous | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    let out = spawn();
+    unsafe { SetErrorMode(previous) };
+    out
+}
+
+#[cfg(not(windows))]
+pub fn quiet_spawn<T>(spawn: impl FnOnce() -> T) -> T {
+    spawn()
+}
+
 #[cfg(not(windows))]
 pub fn creation_flags(_background: bool) -> u32 {
     0

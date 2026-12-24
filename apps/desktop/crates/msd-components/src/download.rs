@@ -219,6 +219,35 @@ pub struct Progress {
     pub url_index: usize,
 }
 
+/// Part of a per-source reason when the bytes did not hash to the pinned value.
+pub const HASH_MISMATCH: &str = "the file did not match the pinned hash";
+
+/// Kind of an error message this crate wrote into a row (see [`DownloadError::kind`]), for
+/// messages that are stored as text (`DownloadJob::error`).
+pub fn error_kind_of(message: &str) -> &'static str {
+    if message == DownloadError::Offline.user_message() {
+        "offline"
+    } else if message.starts_with("Not enough free space") {
+        "disk_full"
+    } else if message.contains(HASH_MISMATCH) || message.contains("did not match the pinned hash") {
+        "hash_mismatch"
+    } else if message.contains("in the app folder are damaged") {
+        "installed_damaged"
+    } else if message.starts_with("Download failed") {
+        if message.contains("network:") {
+            "network"
+        } else {
+            "source_failed"
+        }
+    } else if message.starts_with("Could not save the file")
+        || message.starts_with("Could not unpack")
+    {
+        "io"
+    } else {
+        "other"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadError {
     /// Offline mode is on.
@@ -253,6 +282,23 @@ impl DownloadError {
                 None => "Download failed.".into(),
             },
             DownloadError::Io(msg) => format!("Could not save the file: {msg}"),
+        }
+    }
+
+    /// Stable kind of this error for the UI (which shows its own English or Greek text).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            DownloadError::Offline => "offline",
+            DownloadError::Paused | DownloadError::Cancelled => "other",
+            DownloadError::DiskFull { .. } => "disk_full",
+            DownloadError::AllSourcesFailed(_) if self.is_network() => "network",
+            DownloadError::AllSourcesFailed(reasons)
+                if reasons.iter().any(|r| r.contains(HASH_MISMATCH)) =>
+            {
+                "hash_mismatch"
+            }
+            DownloadError::AllSourcesFailed(_) => "source_failed",
+            DownloadError::Io(_) => "io",
         }
     }
 
@@ -534,10 +580,7 @@ pub fn fetch(
                         sha256: target.sha256.clone(),
                         ..PartMeta::default()
                     };
-                    reasons.push(format!(
-                        "{}: the file did not match the pinned hash",
-                        host_of(url)
-                    ));
+                    reasons.push(format!("{}: {HASH_MISMATCH}", host_of(url)));
                     break;
                 }
                 Attempt::Retry(reason) => {
@@ -825,6 +868,45 @@ pub fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_error_message_maps_back_to_its_kind() {
+        let cases = [
+            DownloadError::Offline,
+            DownloadError::DiskFull {
+                needed: 10,
+                free: 1,
+            },
+            DownloadError::AllSourcesFailed(vec!["network: timed out".into()]),
+            DownloadError::AllSourcesFailed(vec![format!("huggingface.co: {HASH_MISMATCH}")]),
+            DownloadError::AllSourcesFailed(vec!["github.com: HTTP 404".into()]),
+            DownloadError::Io("denied".into()),
+        ];
+        let kinds: Vec<&str> = cases.iter().map(|e| e.kind()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "offline",
+                "disk_full",
+                "network",
+                "hash_mismatch",
+                "source_failed",
+                "io"
+            ]
+        );
+        for error in &cases {
+            assert_eq!(
+                error_kind_of(&error.user_message()),
+                error.kind(),
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            error_kind_of("The downloaded file did not match the pinned hash."),
+            "hash_mismatch"
+        );
+        assert_eq!(error_kind_of("Something else"), "other");
+    }
 
     #[test]
     fn pause_resume_and_hash_fail() {

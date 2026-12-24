@@ -1,5 +1,7 @@
 //! Components: the pinned manifest, resumable verified downloads, unpacking, repair, flags.
 
+pub mod acl;
+pub mod datafolder;
 pub mod disk;
 pub mod download;
 pub mod extract;
@@ -9,6 +11,7 @@ pub mod manifest;
 pub mod net;
 pub mod power;
 pub mod repair;
+pub mod server_files;
 pub mod verify;
 
 pub use download::{state_key, state_label, Control, DownloadError, DownloadJob, DownloadState};

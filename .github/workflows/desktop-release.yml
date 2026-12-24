@@ -42,8 +42,12 @@ jobs:
       RELEASE_TAG: ${{ inputs.tag }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
+      # apps/desktop/.cargo/config.toml builds into C:\msd-target for the dev PC. CI builds into
+      # apps/desktop/target, the folder every later step (prepare-bundle --target-dir target, the
+      # bundle glob, the assets) reads. The variable wins over the config file.
+      CARGO_TARGET_DIR: ${{ github.workspace }}\apps\desktop\target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
@@ -63,6 +67,8 @@ jobs:
           git fetch --no-tags origin main
           git merge-base --is-ancestor HEAD origin/main
           $onMain = $LASTEXITCODE -eq 0
+          # The pwsh step ends with the last native exit code: a tag off main is not a failure.
+          $global:LASTEXITCODE = 0
           if ("${{ inputs.draft_release }}" -eq "true" -and -not $onMain) { throw "A draft release needs the tag on a main commit (Phase 9 todo 6)." }
           if (-not $onMain) { Write-Host "::warning::$env:RELEASE_TAG is not on main: artifact only, no release." }
           "MSD_VERSION=$version" >> $env:GITHUB_ENV
@@ -83,10 +89,13 @@ jobs:
 
       - name: Rust toolchain from rust-toolchain.toml
         run: |
+          # Install explicitly: rustup's auto-install on first use is deprecated.
+          rustup toolchain install
           rustup show active-toolchain
           rustc --version
+          cargo metadata --format-version 1 --no-deps | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log('target dir:',JSON.parse(s).target_directory))"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -115,9 +124,16 @@ jobs:
 
       - name: Find the VC++ runtime DLLs for llama-server.exe
         run: |
+          # vswhere -find matches files: find the DLL and take its folder.
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $crt = & $vswhere -latest -find "VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" | Select-Object -First 1
-          if (-not $crt) { throw "VC++ redist folder not found" }
+          $dll = & $vswhere -latest -products * -find "VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT\vcruntime140_1.dll" |
+            Where-Object { $_ -notmatch '\\onecore\\' } | Select-Object -First 1
+          if (-not $dll) { throw "VC++ redist DLLs not found" }
+          $crt = Split-Path -Parent $dll
+          foreach ($name in "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll") {
+            if (-not (Test-Path (Join-Path $crt $name))) { throw "$name missing in $crt" }
+          }
+          Write-Host "VC++ redist: $crt"
           "MSD_VC_REDIST=$crt" >> $env:GITHUB_ENV
 
       - name: Prepare the bundle (runtime, bridge, overlay)

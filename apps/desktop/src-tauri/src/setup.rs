@@ -23,6 +23,17 @@ use crate::{headless, safemode, tray, update};
 
 pub const MAIN_WINDOW: &str = "main";
 pub const NAVIGATE_EVENT: &str = "app://navigate";
+/// Sent to a running page when the app is opened for one screen (payload: the screen id).
+pub const SCREEN_EVENT: &str = "app://screen";
+/// The screen where "Allow «X» to search your libraries?" is answered.
+pub const CONNECT_SCREEN: &str = "connect";
+/// Notification id of "«X» asked to search your libraries" (a click opens Connect).
+pub const APPROVAL_NOTIFICATION_ID: i32 = 4_201;
+/// One approval notification per assistant in this many seconds.
+const APPROVAL_NOTICE_EVERY_SECS: u64 = 10 * 60;
+/// Page colours before the first paint (ULTRAPLAN 6.1), the same as `--color-background-body`.
+pub const LIGHT_BACKGROUND: (u8, u8, u8) = (0xf6, 0xf2, 0xea);
+pub const DARK_BACKGROUND: (u8, u8, u8) = (0x14, 0x13, 0x0f);
 pub const DEEP_LINK_SCHEME: &str = "mutescroll-desktop";
 /// Read by the runtime (lane L2): the chat model does not load while this is `1`.
 pub const HEADLESS_ENV: &str = "MSD_HEADLESS";
@@ -36,6 +47,9 @@ static CATALOG: OnceLock<Option<Mutex<CatalogStore>>> = OnceLock::new();
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static MODE: OnceLock<Mode> = OnceLock::new();
 static PENDING_NAV: Mutex<Option<Navigation>> = Mutex::new(None);
+static PENDING_SCREEN: Mutex<Option<String>> = Mutex::new(None);
+/// Assistant name → when its approval notification was last shown (Unix seconds).
+static APPROVAL_NOTICES: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 static STARTED: AtomicBool = AtomicBool::new(false);
 static CLOSE_NOTICE_SHOWN: AtomicBool = AtomicBool::new(false);
 /// The window was closed while work ran and only hid itself; it finishes closing afterwards.
@@ -201,6 +215,18 @@ pub struct AppSettings {
     pub backup_folder: Option<String>,
     /// Unix milliseconds of the last successful backup.
     pub backup_last_at: Option<u64>,
+    /// Download speed cap in bytes per second (`None`: no cap).
+    #[serde(default)]
+    pub download_limit_bps: Option<u64>,
+    /// Offline mode: no downloads start and no update check runs.
+    #[serde(default)]
+    pub offline: bool,
+    /// The first-run walkthrough was finished or skipped.
+    #[serde(default)]
+    pub onboarded: bool,
+    /// The walkthrough step to come back to (0 is the first).
+    #[serde(default)]
+    pub onboarding_step: u8,
 }
 
 impl Default for AppSettings {
@@ -216,6 +242,10 @@ impl Default for AppSettings {
             backup_schedule: "off".to_string(),
             backup_folder: None,
             backup_last_at: None,
+            download_limit_bps: None,
+            offline: false,
+            onboarded: false,
+            onboarding_step: 0,
         }
     }
 }
@@ -244,11 +274,19 @@ impl AppSettings {
         }
         next.backup_folder = get("backup_folder");
         next.backup_last_at = get("backup_last_at").and_then(|v| v.parse().ok());
+        next.download_limit_bps = get("download_limit_bps")
+            .and_then(|v| v.parse().ok())
+            .filter(|bps: &u64| *bps > 0);
+        next.offline = get("offline").is_some_and(|v| v == "true");
+        next.onboarded = get("onboarded").is_some_and(|v| v == "true");
+        next.onboarding_step = get("onboarding_step")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         next
     }
 
     fn write_to(&self, store: &CatalogStore) -> Result<(), String> {
-        let pairs: [(&str, String); 10] = [
+        let pairs: [(&str, String); 14] = [
             ("theme", self.theme.clone()),
             ("language", self.language.clone()),
             ("model", self.model.clone()),
@@ -267,6 +305,15 @@ impl AppSettings {
                     .map(|v| v.to_string())
                     .unwrap_or_default(),
             ),
+            (
+                "download_limit_bps",
+                self.download_limit_bps
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ),
+            ("offline", self.offline.to_string()),
+            ("onboarded", self.onboarded.to_string()),
+            ("onboarding_step", self.onboarding_step.to_string()),
         ];
         for (key, value) in pairs {
             store.set_setting(key, &value)?;
@@ -383,13 +430,14 @@ pub fn on_setup(app: &mut App, launch: Launch) -> Result<(), Box<dyn std::error:
     if let Err(err) = tray::create(&handle, mode.headless, &language) {
         tracing::warn!("tray icon not created: {err}");
     }
+    register_notification_clicks(&handle);
     if !mode.headless {
         create_main_window(&handle)?;
         if mode.safe_mode {
             notify(&handle, safemode::banner(&language));
         }
     }
-    update::register(&handle, mode.safe_mode);
+    update::register(&handle, mode.safe_mode, current_settings().offline);
 
     std::thread::Builder::new()
         .name("msd-startup".into())
@@ -571,14 +619,63 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
         .find(|window| window.label == MAIN_WINDOW)
         .cloned()
         .unwrap_or_default();
+    let theme = current_settings().theme;
+    let dark = window_is_dark(&theme, msd_diag::system::apps_use_dark_theme());
     WebviewWindowBuilder::from_config(app, &config)?
+        // No white frame before WebView2 paints the page (ULTRAPLAN 6.1).
+        .background_color(window_background(dark))
+        // The title bar and the page's `prefers-color-scheme` follow the stored choice.
+        .theme(window_theme(&theme))
         .on_page_load(|window, payload| {
             if payload.event() == PageLoadEvent::Finished {
-                emit_pending_navigation(window.app_handle());
+                let app = window.app_handle();
+                emit_pending_navigation(app);
+                if pending_screen_is_stale() {
+                    take_pending_screen();
+                } else {
+                    emit_pending_screen(app, false);
+                }
             }
         })
         .build()?;
     Ok(())
+}
+
+/// Dark window colours for `theme` (`system`, `light`, `dark`); System follows the Windows app
+/// theme, light when it cannot be read.
+pub fn window_is_dark(theme: &str, system_dark: Option<bool>) -> bool {
+    match theme {
+        "dark" => true,
+        "light" => false,
+        _ => system_dark.unwrap_or(false),
+    }
+}
+
+pub fn window_background(dark: bool) -> tauri::window::Color {
+    let (r, g, b) = if dark {
+        DARK_BACKGROUND
+    } else {
+        LIGHT_BACKGROUND
+    };
+    tauri::window::Color(r, g, b, 255)
+}
+
+/// `None` follows Windows; an explicit choice also sets WebView2's preferred colour scheme.
+pub fn window_theme(theme: &str) -> Option<tauri::Theme> {
+    match theme {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None,
+    }
+}
+
+/// After Settings changed the theme: the open window's title bar and background follow.
+pub fn apply_window_theme(app: &AppHandle, theme: &str) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        let dark = window_is_dark(theme, msd_diag::system::apps_use_dark_theme());
+        let _ = window.set_theme(window_theme(theme));
+        let _ = window.set_background_color(Some(window_background(dark)));
+    }
 }
 
 /// Show (and create if needed) the main window, for the tray, a second launch or a deep link.
@@ -624,6 +721,115 @@ fn emit_pending_navigation(app: &AppHandle) {
             set_pending_navigation(nav);
         }
     }
+}
+
+fn set_pending_screen(screen: &str) {
+    if let Ok(mut slot) = PENDING_SCREEN.lock() {
+        *slot = Some(screen.to_string());
+    }
+}
+
+/// The screen the app was last opened for, once (the `app_take_screen` command).
+pub fn take_pending_screen() -> Option<String> {
+    PENDING_SCREEN.lock().ok().and_then(|mut slot| slot.take())
+}
+
+/// Connect was asked for, but every assistant has been answered since.
+fn pending_screen_is_stale() -> bool {
+    let connect = PENDING_SCREEN
+        .lock()
+        .ok()
+        .is_some_and(|slot| slot.as_deref() == Some(CONNECT_SCREEN));
+    connect && crate::mcp_host::policy().pending().is_empty()
+}
+
+fn emit_pending_screen(app: &AppHandle, take: bool) {
+    let screen = PENDING_SCREEN.lock().ok().and_then(
+        |mut slot| {
+            if take {
+                slot.take()
+            } else {
+                slot.clone()
+            }
+        },
+    );
+    if let Some(screen) = screen {
+        let _ = app.emit_to(MAIN_WINDOW, SCREEN_EVENT, screen);
+    }
+}
+
+/// Show the main window on `screen`, creating it if needed. A page that starts reads the screen
+/// with `app_take_screen`; a page that is already running gets `app://screen`.
+pub fn open_on_screen(app: &AppHandle, screen: &str) {
+    let was_open = app.get_webview_window(MAIN_WINDOW).is_some();
+    set_pending_screen(screen);
+    show_main_window(app);
+    if was_open {
+        emit_pending_screen(app, true);
+    }
+}
+
+/// Whether the person can see the main window right now.
+fn window_visible(app: &AppHandle) -> bool {
+    app.get_webview_window(MAIN_WINDOW).is_some_and(|window| {
+        window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
+    })
+}
+
+/// When to show an approval notification: not while the window is in view (the page asks),
+/// and once per assistant every ten minutes (assistants repeat a refused call).
+pub fn approval_notice_due(window_visible: bool, last_shown: Option<u64>, now: u64) -> bool {
+    !window_visible
+        && last_shown.is_none_or(|last| now < last || now - last >= APPROVAL_NOTICE_EVERY_SECS)
+}
+
+/// An assistant asked to search and nobody answered for it yet (lane L4's pending hook). With
+/// no window in view (tray, headless) a notification asks; a click opens Connect.
+pub fn approval_requested(app: &AppHandle, client: &str) {
+    if window_visible(app) {
+        return;
+    }
+    set_pending_screen(CONNECT_SCREEN);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = tray::display_client_name(client);
+    let due = APPROVAL_NOTICES.lock().is_ok_and(|mut shown| {
+        let last = shown.iter().find(|(n, _)| *n == name).map(|(_, at)| *at);
+        let due = approval_notice_due(false, last, now);
+        if due {
+            shown.retain(|(n, _)| *n != name);
+            shown.push((name.clone(), now));
+        }
+        due
+    });
+    if due {
+        let language = current_settings().language;
+        notify_with_id(
+            app,
+            APPROVAL_NOTIFICATION_ID,
+            &tray::approval_notice(&language, &name),
+        );
+        tracing::info!("approval notification shown");
+    }
+}
+
+/// A click on one of our notifications: the approval one opens Connect, any other the window.
+fn register_notification_clicks(app: &AppHandle) {
+    use tauri_plugin_notification::NotificationExt;
+    let handle = app.clone();
+    let _ = app.notification().on_action(move |performed| {
+        if performed.action_id() != "tap" {
+            return;
+        }
+        let id = performed.notification().map(|n| n.id());
+        if id == Some(APPROVAL_NOTIFICATION_ID) {
+            open_on_screen(&handle, CONNECT_SCREEN);
+        } else {
+            show_main_window(&handle);
+        }
+    });
 }
 
 /// Single-instance callback: a second launch focuses this one (or forwards a deep link).
@@ -673,10 +879,15 @@ fn notify_background(app: &AppHandle) {
 
 /// A Windows notification from the app (local only).
 fn notify(app: &AppHandle, body: &str) {
+    notify_with_id(app, 0, body);
+}
+
+fn notify_with_id(app: &AppHandle, id: i32, body: &str) {
     use tauri_plugin_notification::NotificationExt;
     let _ = app
         .notification()
         .builder()
+        .id(id)
         .title("MuteScroll Desktop")
         .body(body)
         .show();
@@ -776,6 +987,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn window_background_follows_the_stored_theme() {
+        assert!(window_is_dark("dark", Some(false)));
+        assert!(!window_is_dark("light", Some(true)));
+        assert!(window_is_dark("system", Some(true)));
+        assert!(!window_is_dark("system", Some(false)));
+        assert!(!window_is_dark("system", None));
+        assert_eq!(
+            window_background(false),
+            tauri::window::Color(0xf6, 0xf2, 0xea, 255)
+        );
+        assert_eq!(
+            window_background(true),
+            tauri::window::Color(0x14, 0x13, 0x0f, 255)
+        );
+        assert_eq!(window_theme("dark"), Some(tauri::Theme::Dark));
+        assert_eq!(window_theme("light"), Some(tauri::Theme::Light));
+        assert_eq!(window_theme("system"), None);
+        // The same two colours the page paints first (ui mutescroll.app.css, ULTRAPLAN 6.1).
+        let css = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../ui/src/themes/mutescroll/mutescroll.app.css"),
+        )
+        .unwrap();
+        assert!(css.contains("background-color: #f6f2ea;"));
+        assert!(css.contains("background-color: #14130f;"));
+    }
+
+    #[test]
+    fn approval_notifications_only_when_no_window_is_in_view() {
+        let now = 1_000_000;
+        assert!(approval_notice_due(false, None, now));
+        assert!(!approval_notice_due(true, None, now));
+        // The same assistant repeating its call within ten minutes is not asked about again.
+        assert!(!approval_notice_due(false, Some(now - 60), now));
+        assert!(approval_notice_due(false, Some(now - 600), now));
+        assert!(approval_notice_due(false, Some(now + 5), now));
+        assert_eq!(
+            take_pending_screen(),
+            None,
+            "nothing asked for a screen yet"
+        );
+        set_pending_screen(CONNECT_SCREEN);
+        assert_eq!(take_pending_screen().as_deref(), Some(CONNECT_SCREEN));
+        assert_eq!(take_pending_screen(), None);
+    }
+
     /// The webview lockdown (plan 2.4): tight CSP, the main window created by `setup.rs`, the
     /// deep-link scheme, and capabilities without shell, fs, dialog, opener or deep-link APIs.
     #[test]
@@ -792,11 +1050,24 @@ mod tests {
             .collect();
         assert_eq!(directives["default-src"], vec!["'self'"]);
         assert_eq!(directives["script-src"], vec!["'self'"]);
-        // Astryx 0.7.29 adds one `<style>` (anchored-layer fallbacks); only its hash is allowed.
-        assert_eq!(directives["style-src"][0], "'self'");
-        assert!(directives["style-src"][1..]
-            .iter()
-            .all(|source| source.starts_with("'sha256-")));
+        // Only the exact `<style>` texts Astryx 0.7.29 injects (apps/desktop/AGENTS.md):
+        // CodeBlock's highlight rules and the chat list's scroll-anchoring rule.
+        assert_eq!(
+            directives["style-src"],
+            vec![
+                "'self'",
+                "'sha256-Vl/kHOsgXXVOoitwAJzC/UrsYDjtwG+Tw8C3Z9det8U='",
+                "'sha256-S3X78TfYa2X+eJlpah8LnW4Dq9tZQGGwE5PSRFXzGGo='",
+            ]
+        );
+        // The slide rules need no hash only because the page ships them as a sheet and carries
+        // the marker that makes Astryx skip its own `<style>`.
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui");
+        let index = std::fs::read_to_string(ui.join("index.html")).unwrap();
+        assert!(index.contains(r#"id="astryx-layer-slide-rules""#));
+        assert!(ui
+            .join("src/themes/mutescroll/astryx-layer-slide-rules.css")
+            .is_file());
         assert_eq!(
             directives["connect-src"],
             vec!["ipc:", "http://ipc.localhost"]
@@ -860,6 +1131,10 @@ mod tests {
             backup_schedule: "weekly".into(),
             backup_folder: Some(r"D:\backups".into()),
             backup_last_at: Some(42),
+            download_limit_bps: Some(2_000_000),
+            offline: true,
+            onboarded: true,
+            onboarding_step: 3,
         };
         next.write_to(&store).unwrap();
         drop(store);
@@ -867,10 +1142,26 @@ mod tests {
         assert_eq!(AppSettings::from_store(&reopened), next);
         let cleared = AppSettings {
             proxy_url: None,
+            download_limit_bps: None,
+            offline: false,
             ..next
         };
         cleared.write_to(&reopened).unwrap();
-        assert_eq!(AppSettings::from_store(&reopened).proxy_url, None);
+        let read = AppSettings::from_store(&reopened);
+        assert_eq!(read.proxy_url, None);
+        assert_eq!(read.download_limit_bps, None);
+        assert!(!read.offline);
+        assert!(read.onboarded);
+        // Settings saved by an older build (no new keys) read as the defaults.
+        let old: AppSettings = serde_json::from_str(
+            r#"{"theme":"dark","language":"en","model":"starter","advanced":false,
+                "proxy_mode":"system","proxy_url":null,"models_dir":null,
+                "backup_schedule":"off","backup_folder":null,"backup_last_at":null}"#,
+        )
+        .unwrap();
+        assert_eq!(old.download_limit_bps, None);
+        assert!(!old.offline && !old.onboarded);
+        assert_eq!(old.onboarding_step, 0);
         drop(reopened);
         let _ = std::fs::remove_dir_all(dir);
     }

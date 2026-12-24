@@ -48,3 +48,9 @@ tracing = "0.1"
 tracing-appender = "0.2"
 unicode-normalization = "0.1"
 toml_edit = "0.22"
+
+# Plan 7.1: thin LTO for release builds (smaller, faster binaries; codegen-units stays at the
+# default so the 16 GB dev PC can still link). Cargo has no per-crate `panic` setting, so the
+# bridge keeps the default unwind strategy.
+[profile.release]
+lto = "thin"

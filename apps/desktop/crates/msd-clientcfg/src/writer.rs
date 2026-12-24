@@ -383,11 +383,13 @@ pub fn apply_merge(
         return Err(CfgError::ClientRunning("Claude".into()));
     }
     let mut attempt = 0;
-    let (written, backup_path, created, changed) = loop {
+    // `before`: sha256 of the file as it was just before this Connect (None when absent).
+    let (written, backup_path, created, changed, before) = loop {
         attempt += 1;
         let decoded = read_config(&path)?;
+        let before = decoded.existed.then(|| sha256_hex(&decoded.original));
         if decoded.existed && entry_is_current(client, &decoded.text, bridge)? {
-            break (decoded.original.clone(), None, false, false);
+            break (decoded.original.clone(), None, false, false, before);
         }
         let next = merged_text(client, &decoded.text, bridge, options.replace_foreign)?;
         let backup_path = if decoded.existed {
@@ -399,9 +401,8 @@ pub fn apply_merge(
             None
         };
         let bytes = encode(&next, decoded.bom);
-        let expected = decoded.existed.then(|| sha256_hex(&decoded.original));
-        match replace_atomically(&path, &bytes, expected.as_deref(), options.retry) {
-            Ok(()) => break (bytes, backup_path, !decoded.existed, true),
+        match replace_atomically(&path, &bytes, before.as_deref(), options.retry) {
+            Ok(()) => break (bytes, backup_path, !decoded.existed, true, before),
             Err(CfgError::Changed) if attempt < 3 => {
                 if let Some(path) = backup_path {
                     let _ = fs::remove_file(path);
@@ -423,21 +424,18 @@ pub fn apply_merge(
         .for_client(client.as_str())
         .into_iter()
         .find(|e| e.path == path.display().to_string());
-    journal.record(JournalEntry {
-        client: client.as_str().to_string(),
-        method: "file".into(),
-        path: path.display().to_string(),
-        written_sha256: Some(sha256_hex(&written)),
-        // Keep the first backup and "created" flag of a repeated connect: Undo returns to the
-        // state before MuteScroll Desktop first touched the file.
-        backup: previous
-            .as_ref()
-            .and_then(|p| p.backup.clone())
-            .or_else(|| backup_path.as_ref().map(|p| p.display().to_string())),
-        created: previous.as_ref().map(|p| p.created).unwrap_or(created),
-        bridge: bridge.to_string(),
-        at_ms: now_ms(),
-    });
+    journal.record(journal_entry_for(
+        client,
+        &path,
+        bridge,
+        previous.as_ref(),
+        Connect {
+            before: before.as_deref(),
+            written: changed.then(|| sha256_hex(&written)),
+            backup: backup_path.as_ref().map(|p| p.display().to_string()),
+            created,
+        },
+    ));
     journal.save(data_root)?;
     Ok(Applied {
         client: client.as_str().to_string(),
@@ -445,6 +443,59 @@ pub fn apply_merge(
         backup: backup_path.map(|p| p.display().to_string()),
         changed,
     })
+}
+
+/// What one Connect did to a config file.
+struct Connect<'a> {
+    /// sha256 of the file just before this Connect, `None` when it did not exist.
+    before: Option<&'a str>,
+    /// sha256 of what this Connect wrote, `None` when it wrote nothing.
+    written: Option<String>,
+    /// Backup this Connect made of the file before writing.
+    backup: Option<String>,
+    /// This Connect created the file.
+    created: bool,
+}
+
+/// The journal entry after a Connect. Undo deletes or restores a file only when it still holds
+/// exactly the bytes we wrote, so `written_sha256` names only bytes this app wrote, and the first
+/// Connect's `created` flag and backup carry over only while the file has not changed since our
+/// last write. If the user (or the assistant's own CLI) edited the file in between, Undo falls
+/// back to removing just our marked entry and keeps everything else.
+fn journal_entry_for(
+    client: ClientId,
+    path: &Path,
+    bridge: &str,
+    previous: Option<&JournalEntry>,
+    now: Connect<'_>,
+) -> JournalEntry {
+    let still_ours = previous.and_then(|p| {
+        let unchanged = p.written_sha256.is_some() && p.written_sha256.as_deref() == now.before;
+        unchanged.then_some(p)
+    });
+    let (created, backup, written) = match (previous, still_ours) {
+        // First Connect for this file.
+        (None, _) => (now.created, now.backup, now.written),
+        // The file is still what we last wrote: Undo can still return to the state before our
+        // first write.
+        (Some(_), Some(p)) => (
+            p.created,
+            p.backup.clone(),
+            now.written.or_else(|| p.written_sha256.clone()),
+        ),
+        // Someone else changed the file since our last write.
+        (Some(_), None) => (false, None, now.written),
+    };
+    JournalEntry {
+        client: client.as_str().to_string(),
+        method: "file".into(),
+        path: path.display().to_string(),
+        written_sha256: written,
+        backup,
+        created,
+        bridge: bridge.to_string(),
+        at_ms: now_ms(),
+    }
 }
 
 /// Connects Claude Code with `claude mcp add --scope user …`.

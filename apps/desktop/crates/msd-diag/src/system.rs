@@ -22,6 +22,41 @@ pub fn windows_version() -> Option<(u32, u32, u32)> {
     }
 }
 
+/// Whether Windows apps use the dark theme (`HKCU\...\Themes\Personalize`,
+/// `AppsUseLightTheme` = 0). `None` when the value is missing (older Windows, other systems).
+/// Read once before the window opens, so its background matches the page (ULTRAPLAN 6.1).
+pub fn apps_use_dark_theme() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{
+            RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+        };
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let name = wide("AppsUseLightTheme");
+        let mut value: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; the output
+        // buffer is a u32 and `size` holds its length, as RRF_RT_REG_DWORD requires.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&mut value as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        (status == 0).then_some(value == 0)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Civil date (year, month, day) from days since 1970-01-01.
 pub fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let z = days + 719_468;
@@ -63,6 +98,16 @@ mod tests {
         if cfg!(windows) {
             let (major, _, build) = windows_version().expect("version");
             assert!(major >= 10 && build > 0);
+        }
+    }
+
+    #[test]
+    fn reads_the_app_theme_without_failing() {
+        // Windows 10 1809 and later always have the value; the answer depends on this PC.
+        if cfg!(windows) {
+            assert!(apps_use_dark_theme().is_some());
+        } else {
+            assert_eq!(apps_use_dark_theme(), None);
         }
     }
 }

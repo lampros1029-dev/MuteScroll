@@ -1,8 +1,10 @@
 //! `ChatModel` on a supervised llama-server (`POST /v1/chat/completions`, `stream: true`).
 //!
 //! The server loads on the first question (lazy), streams server-sent events, and is cancelled
-//! by closing the connection when `on_delta` returns false. After a cancel the supervisor checks
-//! `/slots`; if the slot is still busy after 2 s the process is restarted (plan 4.6).
+//! by closing the connection when `on_delta` returns false or, through
+//! [`ChatModel::stream_until`], when the caller's cancel flag is set: that also works before the
+//! first token, while llama-server still processes the prompt. After a cancel the supervisor
+//! checks `/slots`; if the slot is still busy after 2 s the process is restarted (plan 4.6).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +35,21 @@ pub struct Limits {
     pub first_token: Duration,
     pub total: Duration,
 }
+
+/// Error text when no token arrived within the first-token limit.
+const TOO_SLOW: &str = "The answer took too long to start on this PC.";
+
+/// Plan 4.6: a slot still busy this long after Stop restarts the process.
+const IDLE_AFTER_STOP: Duration = Duration::from_secs(2);
+
+/// Upper bound for the slot to free after a stop while the prompt is still being read.
+const IDLE_WHILE_READING_MAX: Duration = Duration::from_secs(30);
+
+/// llama-server's default logical batch (`-b`, the chat flags do not change it).
+const PROMPT_BATCH: u32 = 2048;
+
+/// After the first token, a stream with no new text for this long is treated as stalled.
+const STALL_AFTER_FIRST_TOKEN: Duration = Duration::from_secs(60);
 
 /// First-token limit for the first generation after a (re)load. On a GPU that generation
 /// compiles the Vulkan pipelines: 12–15 s on the GTX 1660 SUPER when the PC is idle, and more
@@ -152,15 +169,36 @@ impl LlamaChat {
         body
     }
 
-    /// Stream with measurements (the trait method calls this).
+    /// Stream with measurements (the benchmark calls this). It cannot be stopped before the
+    /// first token; see [`LlamaChat::stream_measured_until`].
     pub fn stream_measured(
         &self,
         messages: &[ChatMessage],
         params: &GenParams,
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(GenOutcome, Timings), String> {
-        let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        self.stream_measured_until(messages, params, &|| false, on_delta)
+    }
+
+    /// Stream with measurements; `cancelled` is polled every [`http::CANCEL_POLL`] while this
+    /// waits: for an earlier generation, for the response head and for every line. On cancel
+    /// the connection closes (llama-server drops the request, also during prompt processing),
+    /// the outcome is `cancelled`, and the slot must go idle within 2 s or the process restarts.
+    pub fn stream_measured_until(
+        &self,
+        messages: &[ChatMessage],
+        params: &GenParams,
+        cancelled: &dyn Fn() -> bool,
+        on_delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(GenOutcome, Timings), String> {
+        let started = Instant::now();
+        let Some(_one) = self.wait_turn(cancelled) else {
+            return Ok(self.finish_cancelled_early(started));
+        };
         let ep = self.server.ensure_running()?;
+        if cancelled() {
+            return Ok(self.finish_cancelled_early(started));
+        }
         let warm = self
             .warm_generation
             .lock()
@@ -172,45 +210,89 @@ impl LlamaChat {
             Limits::for_gpu(ep.device.is_gpu()).cold()
         };
         let body = self.body(messages, params);
+        // The limits count from the request, not from a model load or a wait for the slot.
         let started = Instant::now();
+        let first_token_by = started + limits.first_token.min(limits.total);
+        let total_by = started + limits.total;
         let req = http::Request::post("/v1/chat/completions", &body)
             .key(&ep.api_key)
             .sse()
             .timeout(limits.first_token);
-        let mut resp = match http::send(ep.port, &req) {
-            Ok(r) => r,
+        let mut outcome = GenOutcome::default();
+        let mut timings = Timings::default();
+        let mut stream_error = None;
+        let sent = http::send_until(ep.port, &req, cancelled);
+        let mut resp = match sent {
+            Ok(Some(r)) => Some(r),
+            Ok(None) => {
+                outcome.cancelled = true;
+                None
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                stream_error = Some(TOO_SLOW.to_string());
+                None
+            }
             Err(e) => {
                 self.server.report_failure(ep.generation);
                 return Err(format!("The answer engine did not respond: {e}"));
             }
         };
-        if resp.status != 200 {
-            let value = resp.json(1 << 20).unwrap_or_default();
-            return Err(format!(
-                "The answer engine refused the question (HTTP {}): {}",
-                resp.status,
-                http::error_message(&value)
-            ));
+        if let Some(r) = resp.as_mut() {
+            if r.status != 200 {
+                let value = r.json(1 << 20).unwrap_or_default();
+                return Err(format!(
+                    "The answer engine refused the question (HTTP {}): {}",
+                    r.status,
+                    http::error_message(&value)
+                ));
+            }
         }
-        let mut outcome = GenOutcome::default();
-        let mut timings = Timings::default();
-        let mut stream_error = None;
-        loop {
+        while let Some(r) = resp.as_mut() {
+            let deadline = if timings.ttft_ms.is_none() {
+                first_token_by
+            } else {
+                // After the first token a stalled stream is detected sooner.
+                total_by.min(Instant::now() + STALL_AFTER_FIRST_TOKEN)
+            };
+            match r.wait_readable(deadline, cancelled) {
+                Ok(http::Wait::Ready) => {}
+                Ok(http::Wait::Cancelled) => {
+                    outcome.cancelled = true;
+                    r.abort();
+                    break;
+                }
+                Ok(http::Wait::TimedOut) => {
+                    if timings.ttft_ms.is_none() {
+                        stream_error = Some(TOO_SLOW.to_string());
+                    } else if Instant::now() >= total_by {
+                        outcome.truncated = true;
+                    } else {
+                        stream_error = Some("The answer stream stopped: no text for 60 s".into());
+                    }
+                    r.abort();
+                    break;
+                }
+                Err(e) => {
+                    stream_error = Some(format!("The answer stream stopped: {e}"));
+                    r.abort();
+                    break;
+                }
+            }
             if started.elapsed() > limits.total {
                 outcome.truncated = true;
-                resp.abort();
+                r.abort();
                 break;
             }
-            let line = match resp.next_line() {
+            let line = match r.next_line() {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(e) => {
                     stream_error = Some(if timings.ttft_ms.is_none() {
-                        "The answer took too long to start on this PC.".to_string()
+                        TOO_SLOW.to_string()
                     } else {
                         format!("The answer stream stopped: {e}")
                     });
-                    resp.abort();
+                    r.abort();
                     break;
                 }
             };
@@ -253,20 +335,24 @@ impl LlamaChat {
                 if let Ok(mut g) = self.warm_generation.lock() {
                     *g = ep.generation;
                 }
-                // After the first token a stalled stream is detected sooner.
-                resp.set_read_timeout(Some(Duration::from_secs(60)));
+                r.set_read_timeout(Some(STALL_AFTER_FIRST_TOKEN));
             }
             outcome.text.push_str(piece);
-            if !on_delta(piece) {
+            if cancelled() || !on_delta(piece) {
                 outcome.cancelled = true;
-                resp.abort();
+                r.abort();
                 break;
             }
         }
         drop(resp);
         timings.total_ms = started.elapsed().as_millis() as u64;
         if outcome.cancelled || outcome.truncated || stream_error.is_some() {
-            timings.restarted_after_cancel = !self.confirm_idle(&ep, Duration::from_secs(2));
+            let within = if timings.ttft_ms.is_none() {
+                self.idle_window_while_reading(&ep, messages)
+            } else {
+                IDLE_AFTER_STOP
+            };
+            timings.restarted_after_cancel = !self.confirm_idle(&ep, within);
         }
         self.server.touch();
         if let Ok(mut last) = self.last.lock() {
@@ -276,6 +362,64 @@ impl LlamaChat {
             Some(e) if outcome.text.is_empty() => Err(e),
             _ => Ok((outcome, timings)),
         }
+    }
+
+    /// One generation at a time: wait for the running one, checking `cancelled` meanwhile
+    /// (the first-start warm-up can hold the slot while the model loads).
+    fn wait_turn(&self, cancelled: &dyn Fn() -> bool) -> Option<std::sync::MutexGuard<'_, ()>> {
+        loop {
+            match self.busy.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if cancelled() {
+                return None;
+            }
+            std::thread::sleep(http::CANCEL_POLL);
+        }
+    }
+
+    /// Stopped before a request was sent: nothing to free on the server.
+    fn finish_cancelled_early(&self, started: Instant) -> (GenOutcome, Timings) {
+        let timings = Timings {
+            total_ms: started.elapsed().as_millis() as u64,
+            ..Timings::default()
+        };
+        if let Ok(mut last) = self.last.lock() {
+            *last = timings.clone();
+        }
+        (
+            GenOutcome {
+                cancelled: true,
+                ..GenOutcome::default()
+            },
+            timings,
+        )
+    }
+
+    /// How long the slot may stay busy after a stop before the first token. llama-server notices
+    /// the closed connection at its next poll (about 1 s) and drops the prompt after the batch
+    /// it is reading (up to 2048 tokens), so this is [`IDLE_AFTER_STOP`] plus one batch at the
+    /// last measured prompt speed, at most [`IDLE_WHILE_READING_MAX`]. Measured on the GTX 1660
+    /// SUPER: a 5,901-token prompt stopped after 300 ms freed its slot after 1.9 s. Waiting is
+    /// far cheaper than a restart, which reloads the model.
+    fn idle_window_while_reading(&self, ep: &Endpoint, messages: &[ChatMessage]) -> Duration {
+        // The chat template adds a few tokens per message.
+        let prompt_tokens = messages
+            .iter()
+            .map(|m| estimate_tokens(&m.content) + 8)
+            .sum::<u32>()
+            .min(PROMPT_BATCH);
+        let measured = self
+            .last
+            .lock()
+            .ok()
+            .and_then(|t| t.prompt_per_second)
+            .filter(|tps| tps.is_finite() && *tps > 1.0);
+        let per_second = measured.unwrap_or(if ep.device.is_gpu() { 300.0 } else { 30.0 });
+        let batch = Duration::from_secs_f64(f64::from(prompt_tokens) / per_second);
+        (IDLE_AFTER_STOP + batch).min(IDLE_WHILE_READING_MAX)
     }
 
     /// Wait up to `within` for the slot to go idle; restart the process if it does not.
@@ -382,11 +526,87 @@ impl ChatModel for LlamaChat {
         self.stream_measured(messages, params, on_delta)
             .map(|(o, _)| o)
     }
+
+    fn stream_until(
+        &self,
+        messages: &[ChatMessage],
+        params: &GenParams,
+        cancelled: &dyn Fn() -> bool,
+        on_delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<GenOutcome, String> {
+        self.stream_measured_until(messages, params, cancelled, on_delta)
+            .map(|(o, _)| o)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch::{Device, ServerRole};
+    use crate::supervisor::ServerConfig;
+
+    fn idle_chat() -> LlamaChat {
+        let dir = std::env::temp_dir().join("msd-chat-idle-window");
+        let server = ManagedServer::new(ServerConfig {
+            role: ServerRole::Chat,
+            exe: dir.join("llama-server.exe"),
+            model: dir.join("m.gguf"),
+            logs_dir: dir.join("logs"),
+            ctx: 8192,
+            threads: 2,
+            preferred: Device::Cpu,
+            gpu_name: None,
+            pooling: None,
+            model_mb: 1,
+            health_timeout: Duration::from_secs(1),
+            background: false,
+        });
+        LlamaChat::new(server, "m", 8192)
+    }
+
+    fn endpoint(device: Device) -> Endpoint {
+        Endpoint {
+            port: 1,
+            api_key: String::new(),
+            generation: 1,
+            device,
+        }
+    }
+
+    fn user(text: String) -> Vec<ChatMessage> {
+        vec![ChatMessage {
+            role: msd_types::backend::ChatRole::User,
+            content: text,
+        }]
+    }
+
+    #[test]
+    fn a_stop_while_reading_waits_one_prompt_batch_for_the_slot() {
+        let chat = idle_chat();
+        let gpu = endpoint(Device::Gpu("Vulkan0".into()));
+        let cpu = endpoint(Device::Cpu);
+        let long = user("word ".repeat(6000));
+        let short = user("Budget?".into());
+        // No measurement yet: 300 prompt tokens/s on a GPU, 30 on the CPU, one 2048 batch at most.
+        let w = chat.idle_window_while_reading(&gpu, &long);
+        assert!(
+            (w.as_secs_f64() - (2.0 + 2048.0 / 300.0)).abs() < 0.01,
+            "{w:?}"
+        );
+        let w = chat.idle_window_while_reading(&cpu, &short);
+        assert!(w < Duration::from_secs(3), "{w:?}");
+        assert_eq!(
+            chat.idle_window_while_reading(&cpu, &long),
+            IDLE_WHILE_READING_MAX
+        );
+        // The last measured prompt speed is used once there is one.
+        chat.last.lock().unwrap().prompt_per_second = Some(750.0);
+        let w = chat.idle_window_while_reading(&gpu, &long);
+        assert!(
+            (w.as_secs_f64() - (2.0 + 2048.0 / 750.0)).abs() < 0.01,
+            "{w:?}"
+        );
+    }
 
     #[test]
     fn usage_and_timings_are_read() {

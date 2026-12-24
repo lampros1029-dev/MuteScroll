@@ -34,8 +34,37 @@ export type ComponentRow = {
   speedBps: number | null;
   etaSecs: number | null;
   error: string | null;
+  /** The core's error kind (`ComponentState.error_kind`): the UI writes its own EN/EL text. */
+  errorKind: ErrorKind | null;
   folder: string | null;
+  /** First download address (`ComponentState.url`). */
+  url: string | null;
 };
+
+export type ErrorKind =
+  | "offline"
+  | "network"
+  | "disk_full"
+  | "hash_mismatch"
+  | "installed_damaged"
+  | "source_failed"
+  | "io"
+  | "other";
+
+const ERROR_KINDS: readonly ErrorKind[] = [
+  "offline",
+  "network",
+  "disk_full",
+  "hash_mismatch",
+  "installed_damaged",
+  "source_failed",
+  "io",
+  "other",
+];
+
+export function toErrorKind(value: unknown): ErrorKind | null {
+  return ERROR_KINDS.includes(value as ErrorKind) ? (value as ErrorKind) : null;
+}
 
 /** Payload of the `components://progress` event. */
 export type ComponentProgressEvent = {
@@ -47,6 +76,7 @@ export type ComponentProgressEvent = {
   speed_bps?: number | null;
   eta_secs?: number | null;
   error?: string | null;
+  error_kind?: string | null;
 };
 
 const STATUSES: readonly ComponentStatus[] = [
@@ -132,7 +162,9 @@ export function toComponentRow(raw: unknown): ComponentRow | null {
     speedBps: num(item.speed_bps),
     etaSecs: num(item.eta_secs),
     error: str(item.error),
+    errorKind: toErrorKind(item.error_kind),
     folder: str(item.folder),
+    url: str(item.url),
   };
 }
 
@@ -159,6 +191,7 @@ export function toProgressEvent(raw: unknown): ComponentProgressEvent | null {
     speed_bps: num(item.speed_bps),
     eta_secs: num(item.eta_secs),
     error: str(item.error),
+    error_kind: str(item.error_kind),
   };
 }
 
@@ -182,7 +215,11 @@ export function applyProgress(rows: ComponentRow[], event: ComponentProgressEven
       progress: Math.min(100, Math.round(progress)),
       speedBps: moving ? (event.speed_bps ?? row.speedBps) : null,
       etaSecs: moving ? (event.eta_secs ?? null) : null,
-      error: status === "failed" ? (event.error ?? row.error) : null,
+      error: status === "failed" || status === "waiting" ? (event.error ?? row.error) : null,
+      errorKind:
+        status === "failed" || status === "waiting"
+          ? (toErrorKind(event.error_kind) ?? (event.error ? null : row.errorKind))
+          : null,
     };
   });
 }
@@ -379,9 +416,37 @@ export function statusText(row: ComponentRow, s: ShellStrings, language: UiLangu
     case "paused":
       return row.progress > 0 ? `${s.stPaused} · ${row.progress}%` : s.stPaused;
     case "waiting":
-      return s.stWaiting;
-    case "failed":
-      return row.error ? fill(s.stFailedReason, { reason: row.error }) : s.stFailed;
+      return row.errorKind === "offline" ? s.stOfflineMode : s.stWaiting;
+    case "failed": {
+      const reason = errorReason(row, s, language);
+      return reason ? fill(s.stFailedReason, { reason }) : s.stFailed;
+    }
+  }
+}
+
+/**
+ * The reason a row failed, in the UI language. Known kinds get the UI's own sentence with the
+ * next step; the core's English text is shown only in the English UI, for kinds it has no
+ * sentence for.
+ */
+export function errorReason(row: ComponentRow, s: ShellStrings, language: UiLanguage): string | null {
+  switch (row.errorKind) {
+    case "offline":
+      return s.compOfflineMode;
+    case "network":
+      return s.errNetwork;
+    case "disk_full":
+      return s.errDiskFull;
+    case "hash_mismatch":
+      return s.errHashMismatch;
+    case "installed_damaged":
+      return s.errInstalledDamaged;
+    case "source_failed":
+      return s.errSourceFailed;
+    case "io":
+      return s.errIo;
+    default:
+      return language === "en" ? row.error : null;
   }
 }
 
@@ -398,13 +463,14 @@ export function statusTone(status: ComponentStatus): StatusTone {
       return "warning";
     case "downloading":
     case "verifying":
-      return "accent";
+      // Ink, not the brick accent: on a downloads list red reads as an error (6.7).
+      return "neutral";
     default:
       return "neutral";
   }
 }
 
-export type RowAction = "start" | "pause" | "resume" | "cancel" | "retry";
+export type RowAction = "start" | "pause" | "resume" | "cancel" | "retry" | "move" | "online";
 
 /** Buttons shown on a row; the menu (verify, remove, folder, source) is separate. */
 export function rowActions(row: ComponentRow): RowAction[] {
@@ -416,9 +482,9 @@ export function rowActions(row: ComponentRow): RowAction[] {
     case "paused":
       return ["resume", "cancel"];
     case "waiting":
-      return ["cancel"];
+      return row.errorKind === "offline" ? ["online", "cancel"] : ["cancel"];
     case "failed":
-      return ["retry"];
+      return row.errorKind === "disk_full" || row.errorKind === "io" ? ["move", "retry"] : ["retry"];
     default:
       return [];
   }
@@ -431,9 +497,17 @@ export function canRemove(row: ComponentRow): boolean {
 export type AnswersStatus = { variant: "success" | "warning" | "error" | "neutral"; label: string };
 
 /** The answers line of the status footer. Null before the components list has loaded. */
-export function answersStatus(rows: ComponentRow[], summary: PanelSummary, s: ShellStrings): AnswersStatus | null {
+export function answersStatus(
+  rows: ComponentRow[],
+  summary: PanelSummary,
+  s: ShellStrings,
+  offline = false,
+): AnswersStatus | null {
   if (rows.length === 0) {
     return null;
+  }
+  if (offline && !summary.chatReady) {
+    return { variant: "warning", label: s.statusOffline };
   }
   if (summary.anyFailed) {
     return { variant: "error", label: s.statusFailed };
@@ -459,5 +533,31 @@ export function downloadMeter(rows: ComponentRow[], summary: PanelSummary, s: Sh
   if (summary.remaining === 0 && rows.some((row) => row.status === "verifying")) {
     return s.statusVerifying;
   }
+  if (nothingMoving(rows)) {
+    return fill(s.statusPausedMeter, { pct: summary.percent });
+  }
   return fill(s.statusSettingUp, { pct: summary.percent });
+}
+
+/** A setup that has rows left to fetch, none of them moving or queued: everything waits on the person. */
+export function nothingMoving(rows: ComponentRow[]): boolean {
+  const left = rows.filter((row) => row.status !== "ready");
+  return (
+    left.length > 0 &&
+    left.some((row) => row.status === "paused") &&
+    !left.some((row) => isBusy(row.status) || (row.status === "queued" && row.received > 0))
+  );
+}
+
+/**
+ * The folder Settings shows as the models folder: where the model files live, without their
+ * `models` subfolder, so it matches the folder "Move to another drive" uses. The answer engine
+ * row is skipped: it can run from the app's own folder.
+ */
+export function modelsFolder(rows: readonly Pick<ComponentRow, "role" | "folder">[]): string | null {
+  const folder =
+    rows.find((row) => (row.role === "chat" || row.role === "embed") && row.folder)?.folder ??
+    rows.find((row) => row.role !== "runtime" && row.folder)?.folder ??
+    null;
+  return folder ? folder.replace(/[\\/]models[\\/]?$/i, "") : null;
 }

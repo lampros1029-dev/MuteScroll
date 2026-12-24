@@ -254,6 +254,28 @@ function writeChoice(choice: SetupChoice) {
   }
 }
 
+/** The step stored on this PC's WebView profile, or null when there is none. */
+export function storedOnboardingStep(): number | null {
+  try {
+    const raw = window.localStorage.getItem(STEP_KEY);
+    if (raw === null) {
+      return null;
+    }
+    const value = Number(raw);
+    return Number.isInteger(value) && value >= 0 && value <= LAST_STEP ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Seeds the resume step from the core's settings when the WebView profile has none. */
+export function restoreOnboardingStep(step: number | null) {
+  if (step === null || storedOnboardingStep() !== null) {
+    return;
+  }
+  writeStep(Math.min(Math.max(0, Math.floor(step)), LAST_STEP));
+}
+
 export function clearOnboardingProgress() {
   try {
     window.localStorage.removeItem(STEP_KEY);
@@ -453,11 +475,13 @@ export function Onboarding({ onDone }: OnboardingProps) {
                       label={fill(s.obSetupRecommended, { size: sizeOf(plans.recommended.bytes) })}
                       description={s.obSetupRecommendedBody}
                     />
-                    <RadioListItem
-                      value="smaller"
-                      label={fill(s.obSetupSmaller, { size: sizeOf(plans.smaller.bytes) })}
-                      description={s.obSetupSmallerBody}
-                    />
+                    {plans.smaller.bytes < plans.recommended.bytes ? (
+                      <RadioListItem
+                        value="smaller"
+                        label={fill(s.obSetupSmaller, { size: sizeOf(plans.smaller.bytes) })}
+                        description={s.obSetupSmallerBody}
+                      />
+                    ) : null}
                     <RadioListItem
                       value="search"
                       label={fill(s.obSetupSearch, { size: sizeOf(plans.search.bytes) })}

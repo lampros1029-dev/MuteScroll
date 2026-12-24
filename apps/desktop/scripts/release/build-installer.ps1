@@ -18,6 +18,9 @@ param(
   [string]$Stage = "D:\msd-tmp\package\stage",
   [string]$RuntimeZip = "",
   [string]$RuntimeDir = "",
+  # A Visual Studio redist folder (...\VC\Redist\MSVC\<ver>\x64\Microsoft.VC14x.CRT). Without one
+  # the local installer has no VC++ DLLs and needs the VC++ runtime on the PC (release builds pass it).
+  [string]$VcRedistDir = "",
   [switch]$BundleOnly,
   [string[]]$CargoArtifacts = @()
 )
@@ -57,6 +60,7 @@ if ($BundleOnly) {
 $prepare = @("scripts/release/prepare-bundle.mjs", "--stage", $Stage, "--target-dir", $TargetDir, "--notices", "$Stage\THIRD_PARTY_NOTICES.txt")
 if ($RuntimeZip) { $prepare += @("--runtime-zip", $RuntimeZip) }
 if ($RuntimeDir) { $prepare += @("--runtime-dir", $RuntimeDir) }
+if ($VcRedistDir) { $prepare += @("--vc-redist-dir", $VcRedistDir, "--require-runtime") }
 Invoke-Step "prepare bundle" { node @prepare }
 
 $overlay = Get-Content "$Stage\tauri.release.json" -Raw | ConvertFrom-Json

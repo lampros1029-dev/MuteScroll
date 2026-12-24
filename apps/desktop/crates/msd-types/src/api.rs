@@ -251,6 +251,13 @@ pub struct ComponentState {
     /// Folder that holds the file (for "Show in folder").
     #[serde(default)]
     pub folder: Option<String>,
+    /// What went wrong, for the UI's own EN/EL text and next step: `offline`, `network`,
+    /// `disk_full`, `hash_mismatch`, `installed_damaged`, `source_failed`, `io` or `other`.
+    #[serde(default)]
+    pub error_kind: Option<String>,
+    /// The file's first download address (for "Copy source address").
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -460,6 +467,9 @@ pub struct ComponentProgress {
     pub eta_secs: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+    /// Same keys as [`ComponentState::error_kind`].
+    #[serde(default)]
+    pub error_kind: Option<String>,
 }
 
 /// One graphics adapter from DXGI (never WMI `AdapterRAM`).
@@ -546,6 +556,11 @@ pub struct RuntimeStatus {
     /// Plain message for the Repair screen when something failed.
     #[serde(default)]
     pub message: Option<String>,
+    /// Stable kind of `message`, so the UI writes it in English or Greek: `low_memory`,
+    /// `crashed`, `blocked`, `missing_dll`, `not_installed`, `exited`, `timeout`, `io`,
+    /// `downloading`, `damaged` or `other`.
+    #[serde(default)]
+    pub message_kind: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -755,6 +770,9 @@ pub struct RestoreOutcome {
     /// Lane L5: user libraries brought back (with their sharing switches and members).
     #[serde(default)]
     pub libraries: usize,
+    /// Titles renamed in the app that came back with the backup.
+    #[serde(default)]
+    pub titles: usize,
 }
 
 /// Result of `backup_set_schedule`.

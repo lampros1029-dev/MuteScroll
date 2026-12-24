@@ -18,6 +18,10 @@ import { citedPassage, CopyButton, OpenSourceButton } from "./Reader";
 
 type SearchProps = {
   onOpen: (id: string, timestamp?: string) => void;
+  /** Library to search when the screen opens ("Search this library"). */
+  initialLibrary?: string | null;
+  /** Words to search when the screen opens ("Search instead" from Ask). */
+  initialQuery?: string;
 };
 
 const ALL = "all";
@@ -74,11 +78,11 @@ export function confidenceLabel(confidence: string, copy: Copy): string {
   }
 }
 
-export function Search({ onOpen }: SearchProps) {
+export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: SearchProps) {
   const copy = useCopy();
   const { hasTranscripts, libraries, transcripts, titleOf } = useLibrary();
-  const [query, setQuery] = useState("");
-  const [library, setLibrary] = useState<string>(ALL);
+  const [query, setQuery] = useState(initialQuery);
+  const [library, setLibrary] = useState<string>(initialLibrary ?? ALL);
   const [language, setLanguage] = useState<string>(ALL);
   const [creator, setCreator] = useState<string>(ALL);
   const [lab, setLab] = useState(false);
@@ -184,7 +188,7 @@ export function Search({ onOpen }: SearchProps) {
       ) : response.results.length === 0 ? (
         <EmptyState
           title={copy.searchEmpty}
-          description={response.note ?? undefined}
+          description={copy.searchEmptyHint}
           headingLevel={2}
           actions={
             filtered ? (

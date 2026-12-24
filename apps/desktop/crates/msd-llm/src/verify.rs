@@ -96,16 +96,21 @@ fn without_citations(text: &str) -> String {
 }
 
 pub fn check_citations(answer: &str, source_count: usize) -> Vec<AnswerBadge> {
+    check_citations_in(answer, source_count, Lang::En)
+}
+
+/// [`check_citations`] with the badge text in the answer's language.
+pub fn check_citations_in(answer: &str, source_count: usize, lang: Lang) -> Vec<AnswerBadge> {
     let mut badges = Vec::new();
     let mut seen = Vec::new();
     for n in citation_numbers(answer) {
         if !(1..=source_count).contains(&n) && !seen.contains(&n) {
             seen.push(n);
-            badges.push(badge(
-                "missing_source",
-                format!("no such source: [{n}]"),
-                Some(n.to_string()),
-            ));
+            let detail = match lang {
+                Lang::En => format!("[{n}] is not one of the quoted passages below."),
+                Lang::El => format!("Το [{n}] δεν είναι ένα από τα αποσπάσματα παρακάτω."),
+            };
+            badges.push(badge("missing_source", detail, Some(n.to_string())));
         }
     }
     badges
@@ -385,7 +390,7 @@ pub fn is_refusal(answer: &str) -> bool {
 
 /// All checks for a finished answer.
 pub fn verify_answer(answer: &str, sources: &[AnswerSource], expected: Lang) -> Vec<AnswerBadge> {
-    let mut badges = check_citations(answer, sources.len());
+    let mut badges = check_citations_in(answer, sources.len(), expected);
     if is_refusal(answer) || answer.trim().is_empty() {
         return badges;
     }
@@ -436,6 +441,16 @@ mod tests {
     fn flags_unknown_citation_and_changed_number() {
         let badges = check_citations("See [3].", 2);
         assert_eq!(badges[0].kind, "missing_source");
+        assert_eq!(
+            badges[0].detail,
+            "[3] is not one of the quoted passages below."
+        );
+        let greek = check_citations_in("Δες [3].", 2, Lang::El);
+        assert_eq!(
+            greek[0].detail,
+            "Το [3] δεν είναι ένα από τα αποσπάσματα παρακάτω."
+        );
+        assert_eq!(greek[0].value.as_deref(), Some("3"));
         let nums = check_numbers("The cost is 35%.", "The cost is 3.5%.");
         assert_eq!(nums.len(), 1);
         assert_eq!(nums[0].value.as_deref(), Some("35%"));

@@ -53,6 +53,16 @@ pub fn folder_path(name: &str) -> Option<PathBuf> {
         "backups" => paths::backups_dir(root),
         "exports" => root.join("exports"),
         "models" => paths::components_dir_in(root, models_dir_override().as_deref()),
+        // The model files themselves ("Show in folder" on a model row).
+        "model-files" => {
+            paths::components_dir_in(root, models_dir_override().as_deref()).join("models")
+        }
+        // The answer engine in use: the installer's copy in the app folder, or the downloaded one.
+        "runtime" => crate::commands::components::manager()
+            .get(msd_components::RUNTIME_ID)
+            .ok()
+            .and_then(|row| row.folder)
+            .map(PathBuf::from)?,
         _ => return None,
     })
 }

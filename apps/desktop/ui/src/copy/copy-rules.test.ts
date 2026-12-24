@@ -40,6 +40,7 @@ const SAME_IN_BOTH = new Set<keyof typeof copy>([
   "askChatbot",
   "chatbotCounter",
   "packClaude",
+  "setDownloadLimitMbps",
 ]);
 
 const here = dirname(fileURLToPath(import.meta.url));

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AppShell } from "@astryxdesign/core/AppShell";
 import { Button } from "@astryxdesign/core/Button";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
@@ -11,8 +11,12 @@ import {
 import { HStack, StackItem } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
+import { EVENTS } from "../../ipc/bindings";
+import { invokeOptional, listenEvent, type Unlisten } from "../../ipc/client";
 import type { ThemeMode } from "../theme";
 import { useLibrary } from "../library";
+import { AssistantPrompt } from "../AssistantPrompt";
+import { useSettingsView } from "../SafeModeBanner";
 import { CommandPaletteHost } from "../CommandPaletteHost";
 import { AddTranscripts } from "../screens/AddTranscripts";
 import { Ask } from "../screens/Ask";
@@ -41,7 +45,14 @@ import {
   SearchIcon,
   SettingsIcon,
 } from "./icons";
-import { contentWidthFor, isScreen, readerRequested, shortcutTarget, type Screen } from "./navigation";
+import {
+  contentWidthFor,
+  isScreen,
+  readerRequested,
+  requestedScreen,
+  shortcutTarget,
+  type Screen,
+} from "./navigation";
 import { fill, useShellStrings } from "./strings";
 
 export type { Screen } from "./navigation";
@@ -50,6 +61,8 @@ type ShellProps = {
   initialScreen?: Screen;
   /** Set when the health splash found a problem and opened Repair. */
   startupProblem?: string | null;
+  /** `RuntimeStatus.message_kind` of that problem. */
+  startupProblemKind?: string | null;
   /** The core started in safe mode after a problem; Repair shows the safe-mode banner. */
   safeMode?: boolean;
   onThemeChange?: (theme: ThemeMode) => void;
@@ -60,7 +73,8 @@ function StatusFooter({ onComponents }: { onComponents: () => void }) {
   const s = useShellStrings();
   const { rows, summary } = useComponents();
   const { importProgress } = useLibrary();
-  const answers = answersStatus(rows, summary, s);
+  const settings = useSettingsView();
+  const answers = answersStatus(rows, summary, s, settings?.offline === true);
   const meter = downloadMeter(rows, summary, s);
   return (
     <LayoutFooter>
@@ -102,15 +116,30 @@ function StatusFooter({ onComponents }: { onComponents: () => void }) {
 /** The last `app://navigate` request the shell showed (module scope, so a remount does not repeat it). */
 let shownOpenRequest = 0;
 
+/**
+ * `app_take_screen` answers once per start, so the page asks once and shares the answer: a
+ * remount (or React's development double effect) reuses it, and the mount that shows it clears it.
+ */
+let screenTaken: Promise<Screen | null> | null = null;
+function takeRequestedScreen(): Promise<Screen | null> {
+  screenTaken ??= invokeOptional<unknown>("app_take_screen").then(requestedScreen, () => null);
+  return screenTaken;
+}
+
 export function ShellSideNav({
   initialScreen = "home",
   startupProblem = null,
+  startupProblemKind = null,
   safeMode = false,
   onThemeChange,
 }: ShellProps) {
   const s = useShellStrings();
   const [screen, setScreen] = useState<Screen>(initialScreen);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  /** Library that Search or Ask opens on, from the Libraries actions; null = every library. */
+  const [scopeLibrary, setScopeLibrary] = useState<string | null>(null);
+  /** Text Search opens with ("Search instead" on a refused answer). */
+  const [searchText, setSearchText] = useState<string>("");
   const { selected, openAt, openTranscript, clearTranscript, openRequest } = useLibrary();
 
   // `mutescroll-desktop://open?transcript=…&t=…` (lane L5's `app://navigate`): the library
@@ -125,15 +154,58 @@ export function ShellSideNav({
   const go = useCallback(
     (next: Screen) => {
       clearTranscript();
+      setScopeLibrary(null);
+      setSearchText("");
       setScreen(next);
     },
     [clearTranscript],
+  );
+
+  /** "Search this library" / "Chat with this library". */
+  const goScoped = useCallback(
+    (next: "search" | "ask", libraryId: string | null) => {
+      go(next);
+      setScopeLibrary(libraryId);
+    },
+    [go],
   );
 
   function openReader(id: string, timestamp?: string) {
     openTranscript(id, timestamp);
     setScreen("reader");
   }
+
+  // Opened from "«X» asked to search your libraries" (lane L5): show Connect, where the
+  // question is answered. A page that starts reads it once; a running page gets the event.
+  // `go` changes identity as the library loads, so the effect runs once and calls the latest.
+  const goRef = useRef(go);
+  goRef.current = go;
+  useEffect(() => {
+    let mounted = true;
+    let stop: Unlisten | null = null;
+    void listenEvent<unknown>(EVENTS.appScreen, (payload) => {
+      const next = requestedScreen(payload);
+      if (next) {
+        goRef.current(next);
+      }
+    }).then((unlisten) => {
+      if (mounted) {
+        stop = unlisten;
+      } else {
+        unlisten();
+      }
+    });
+    void takeRequestedScreen().then((next) => {
+      if (mounted && next) {
+        screenTaken = Promise.resolve(null);
+        goRef.current(next);
+      }
+    });
+    return () => {
+      mounted = false;
+      stop?.();
+    };
+  }, []);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -204,13 +276,32 @@ export function ShellSideNav({
                 onConnect={() => go("connect")}
                 onComponents={() => go("components")}
                 onOpen={openReader}
+                onRepair={() => go("repair")}
               />
             ) : null}
             {screen === "add" ? <AddTranscripts /> : null}
-            {screen === "search" ? <Search onOpen={openReader} /> : null}
-            {screen === "ask" ? <Ask onOpen={openReader} /> : null}
+            {screen === "search" ? (
+              <Search onOpen={openReader} initialLibrary={scopeLibrary} initialQuery={searchText} />
+            ) : null}
+            {screen === "ask" ? (
+              <Ask
+                onOpen={openReader}
+                initialLibrary={scopeLibrary}
+                onComponents={() => go("components")}
+                onSearch={(text) => {
+                  go("search");
+                  setSearchText(text);
+                }}
+              />
+            ) : null}
             {screen === "chatbot" ? <Chatbot /> : null}
-            {screen === "libraries" ? <Libraries onOpen={openReader} /> : null}
+            {screen === "libraries" ? (
+              <Libraries
+                onOpen={openReader}
+                onSearch={(id) => goScoped("search", id)}
+                onAsk={(id) => goScoped("ask", id)}
+              />
+            ) : null}
             {screen === "reader" && selected ? (
               <Reader
                 transcriptId={selected.id}
@@ -229,6 +320,7 @@ export function ShellSideNav({
             {screen === "repair" ? (
               <Repair
                 problem={initialScreen === "repair" ? startupProblem : null}
+                problemKind={initialScreen === "repair" ? startupProblemKind : null}
                 isSafeMode={safeMode}
                 isStartupProblem={initialScreen === "repair" && !safeMode}
                 onThemeChange={onThemeChange}
@@ -246,6 +338,7 @@ export function ShellSideNav({
         }
         footer={<StatusFooter onComponents={() => go("components")} />}
       />
+      <AssistantPrompt />
       <CommandPaletteHost
         isOpen={paletteOpen}
         onOpenChange={setPaletteOpen}

@@ -48,3 +48,19 @@ body,
     transform: scaleX(0.82);
   }
 }
+
+/*
+ * List rows take focus on the row (focus-within). The list clips the row's sides, so the ring
+ * is drawn inside the row and all four sides show (6.11).
+ */
+:root .astryx-list-item:focus-within {
+  outline-offset: calc(-1 * var(--focus-outline-width, 3px));
+}
+
+/* Greek column headers are long: let them break at syllables, not mid-letter. */
+:root:lang(el) th,
+:root:lang(el) [role="columnheader"] {
+  hyphens: auto;
+  overflow-wrap: normal;
+  word-break: normal;
+}

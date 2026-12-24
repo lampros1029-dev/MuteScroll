@@ -25,7 +25,7 @@ use serde_json::{Map, Value};
 
 use crate::backend::LibraryBackend;
 use crate::exec::{query_length, run_tool, ToolOutput};
-use crate::policy::{normalize_name, now_ms, AccessPolicy, ClientDecision, LogEntry};
+use crate::policy::{now_ms, AccessPolicy, ClientDecision, LogEntry};
 use crate::prompts;
 use crate::resources::{
     self, ResourceError, RESOURCE_TTL_MS, TRANSCRIPT_MIME, TRANSCRIPT_TEMPLATE,
@@ -161,7 +161,7 @@ impl DesktopServer {
             policy.record(log("off", 0));
             return error_result(BLOCKED_MESSAGE);
         }
-        match policy.client_decision(&normalize_name(&client_name)) {
+        match policy.client_decision(&client_name) {
             ClientDecision::Allow => {}
             ClientDecision::Ask => {
                 policy.record(log("ask", 0));
@@ -227,11 +227,7 @@ impl DesktopServer {
     /// as pending, so the app asks the user.
     fn client_allowed(&self, client_name: &str) -> bool {
         self.inner.policy.assistants_allowed()
-            && self
-                .inner
-                .policy
-                .client_decision(&normalize_name(client_name))
-                == ClientDecision::Allow
+            && self.inner.policy.client_decision(client_name) == ClientDecision::Allow
     }
 
     /// `resources/read`, gated like the tools, logged without the URI.
@@ -256,7 +252,7 @@ impl DesktopServer {
             policy.record(log("off", 0));
             return Err(McpError::invalid_request(BLOCKED_MESSAGE, None));
         }
-        match policy.client_decision(&normalize_name(&client_name)) {
+        match policy.client_decision(&client_name) {
             ClientDecision::Allow => {}
             ClientDecision::Ask => {
                 policy.record(log("ask", 0));
@@ -465,11 +461,7 @@ impl ServerHandler for DesktopServer {
         let style = match args.get("chatbot").and_then(Value::as_str) {
             Some(chatbot)
                 if self.inner.policy.assistants_allowed()
-                    && self
-                        .inner
-                        .policy
-                        .client_decision(&normalize_name(&client_name))
-                        == ClientDecision::Allow =>
+                    && self.inner.policy.client_decision(&client_name) == ClientDecision::Allow =>
             {
                 let backend = self.inner.backend.clone();
                 let wanted = chatbot.to_string();

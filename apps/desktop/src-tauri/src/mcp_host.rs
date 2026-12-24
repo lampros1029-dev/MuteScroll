@@ -66,6 +66,8 @@ fn announce_pending(client: &str) {
     tracing::info!(client, "assistant waits for the user's answer");
     if let Some(app) = crate::setup::app_handle() {
         let _ = app.emit(PENDING_EVENT, client.to_string());
+        // Tray or headless: nobody sees the page's question, so a notification asks.
+        crate::setup::approval_requested(app, client);
     }
 }
 
@@ -227,7 +229,8 @@ pub fn start() -> Result<(), String> {
         Arc::new(|| Box::new(crate::headless::begin("mcp_client")) as Box<dyn Send>);
     *host = Some(PipeHost::start_with(name.clone(), server(), Some(session))?);
     drop(host);
-    tracing::info!(pipe = %name, "assistant pipe listening");
+    // The pipe name ends in the account SID: log it masked (diagnostics bundles carry the log).
+    tracing::info!(pipe = %masked_pipe_name(&name), "assistant pipe listening");
     std::thread::Builder::new()
         .name("msd-bridge-install".into())
         .spawn(crate::bridge_update::install_quietly)
@@ -254,9 +257,27 @@ pub fn assistant_for_client(client_name: &str) -> Option<&'static str> {
         .map(|id| id.as_str())
 }
 
+/// The pipe name with the account SID replaced, for logs.
+pub fn masked_pipe_name(name: &str) -> String {
+    match name.find("-S-1-") {
+        Some(at) => format!("{}-<user SID>", &name[..at]),
+        None => name.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_logged_pipe_name_hides_the_account_sid() {
+        let name = r"\\.\pipe\mutescroll-library-S-1-5-21-1-2-3-1001";
+        assert_eq!(
+            masked_pipe_name(name),
+            r"\\.\pipe\mutescroll-library-<user SID>"
+        );
+        assert_eq!(masked_pipe_name("plain"), "plain");
+    }
 
     fn source(n: u32) -> AnswerSource {
         AnswerSource {

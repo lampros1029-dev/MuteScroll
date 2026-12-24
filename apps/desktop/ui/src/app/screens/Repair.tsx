@@ -12,8 +12,8 @@ import { VStack } from "@astryxdesign/core/Stack";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import type { CommandName } from "../../ipc/bindings";
 import { errorText, invokeCommand } from "../../ipc/client";
-import { fill, useShellStrings, type ShellKey } from "../shell/strings";
-import { isThemeMode, saveLanguage, saveTheme, type ThemeMode } from "../theme";
+import { fill, useShellStrings, type ShellKey, type ShellStrings } from "../shell/strings";
+import { isThemeMode, saveLanguage, saveTheme, useUiLanguage, type ThemeMode } from "../theme";
 import { verifyResultHealthy } from "./Splash";
 
 type RepairAction = {
@@ -49,12 +49,47 @@ type RepairProps = {
   /** The health splash opened Repair; `problem` is the runtime's own message, if any. */
   isStartupProblem?: boolean;
   problem?: string | null;
+  /** `RuntimeStatus.message_kind` of `problem`. */
+  problemKind?: string | null;
   /** Theme to show after Reset settings. */
   onThemeChange?: (theme: ThemeMode) => void;
 };
 
-export function Repair({ isSafeMode = false, isStartupProblem = false, problem = null, onThemeChange }: RepairProps) {
+/** The runtime's problem in the UI language: the UI's own sentence for known kinds; the core's English text only in the English UI. */
+export function runtimeProblemText(
+  problem: string | null,
+  kind: string | null,
+  s: ShellStrings,
+  language: string,
+): string | null {
+  const known: Record<string, ShellKey> = {
+    low_memory: "rtLowMemory",
+    crashed: "rtCrashed",
+    blocked: "rtBlocked",
+    missing_dll: "rtMissingDll",
+    not_installed: "rtNotInstalled",
+    exited: "rtExited",
+    timeout: "rtTimeout",
+    io: "rtIo",
+    downloading: "rtDownloading",
+    damaged: "rtDamaged",
+  };
+  const key = kind ? known[kind] : undefined;
+  if (key) {
+    return s[key];
+  }
+  return language === "en" ? problem : null;
+}
+
+export function Repair({
+  isSafeMode = false,
+  isStartupProblem = false,
+  problem = null,
+  problemKind = null,
+  onThemeChange,
+}: RepairProps) {
   const s = useShellStrings();
+  const language = useUiLanguage();
   const [running, setRunning] = useState<CommandName | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [confirming, setConfirming] = useState<RepairAction | null>(null);
@@ -106,7 +141,11 @@ export function Repair({ isSafeMode = false, isStartupProblem = false, problem =
       </VStack>
       {isSafeMode ? <Banner status="warning" title={s.repSafeMode} /> : null}
       {isStartupProblem ? (
-        <Banner status="warning" title={s.splashProblem} description={problem ?? undefined} />
+        <Banner
+          status="warning"
+          title={s.splashProblem}
+          description={runtimeProblemText(problem, problemKind, s, language) ?? undefined}
+        />
       ) : null}
       {outcome ? (
         <Banner

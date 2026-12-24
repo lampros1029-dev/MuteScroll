@@ -17,6 +17,7 @@ pub mod cancel;
 pub mod confidence;
 pub mod copytext;
 pub mod fake;
+pub mod focus;
 pub mod intent;
 pub mod label;
 pub mod lang;

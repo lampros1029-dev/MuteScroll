@@ -2,8 +2,10 @@
 //! The model streams on a worker thread. The caller's loop forwards text in small batches
 //! (about every 50 ms), shows "Still reading the sources on this PC" after 15 s without a first
 //! token, stops at the first-token and total limits, and returns within about 2 s of Stop even
-//! when the server has not produced a token yet. The worker's `on_delta` returns `false` at the
-//! next piece, which drops the HTTP stream so llama-server frees the slot.
+//! when the server has not produced a token yet. The worker streams through
+//! [`ChatModel::stream_until`], so the model sees Stop while it still reads the prompt (the
+//! runtime then drops the HTTP request and llama-server frees the slot); after the first token
+//! the worker's `on_delta` also returns `false` at the next piece.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -109,7 +111,8 @@ pub fn stream_cancellable(
                 }
                 piece_tx.send(Msg::Piece(piece.to_string())).is_ok()
             };
-            let result = model.stream(&messages, &params, &mut on_delta);
+            let halted = || worker_halt.load(Ordering::SeqCst);
+            let result = model.stream_until(&messages, &params, &halted, &mut on_delta);
             let _ = tx.send(Msg::Done(result));
         });
     if let Err(err) = spawned {
@@ -259,12 +262,14 @@ mod tests {
 
     #[test]
     fn stop_returns_within_two_seconds_even_before_the_first_token() {
-        // The fake server spends 10 s "reading the prompt" and ignores cancel until then.
+        // The fake server spends 10 s "reading the prompt"; Stop reaches it through
+        // `stream_until`, so the worker ends too instead of waiting for a first token.
         let model = Arc::new(
             FakeChatModel::new("slow", 4096)
                 .with_replies(["Late answer."])
                 .with_first_delay(Duration::from_secs(10)),
         );
+        let probe = Arc::clone(&model);
         let cancel = CancelToken::new();
         let stopper = cancel.clone();
         std::thread::spawn(move || {
@@ -284,6 +289,68 @@ mod tests {
         let took = started.elapsed();
         assert_eq!(result.reason, StopReason::User);
         assert!(took < Duration::from_millis(2300), "Stop took {took:?}");
+        assert!(
+            result.outcome.as_ref().is_some_and(|o| o.cancelled),
+            "the model reported the cancel before its first token"
+        );
+        assert!(result.text.is_empty());
+        assert_eq!(probe.active_streams(), 0, "the worker is free");
+        assert!(probe.cancelled_before_first_piece() >= 1);
+    }
+
+    #[test]
+    fn a_model_without_its_own_hook_still_stops_at_the_next_piece() {
+        // Only `stream` is implemented: the contract's default `stream_until` checks the flag
+        // at each piece.
+        struct Plain;
+        impl ChatModel for Plain {
+            fn model_id(&self) -> String {
+                "plain".into()
+            }
+            fn context_tokens(&self) -> u32 {
+                4096
+            }
+            fn count_tokens(&self, text: &str) -> u32 {
+                text.len() as u32
+            }
+            fn stream(
+                &self,
+                _: &[ChatMessage],
+                _: &GenParams,
+                on_delta: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<GenOutcome, String> {
+                let mut outcome = GenOutcome::default();
+                for _ in 0..200 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    if !on_delta("x ") {
+                        outcome.cancelled = true;
+                        break;
+                    }
+                    outcome.text.push_str("x ");
+                }
+                Ok(outcome)
+            }
+        }
+        let cancel = CancelToken::new();
+        let mut pieces = 0;
+        let result = stream_cancellable(
+            Arc::new(Plain),
+            messages(),
+            GenParams::default(),
+            &cancel,
+            &Limits::cpu(),
+            &mut |event| {
+                if let StreamEvent::Delta(_) = event {
+                    pieces += 1;
+                    if pieces == 2 {
+                        cancel.cancel();
+                    }
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(result.reason, StopReason::User);
+        assert!(result.outcome.is_some_and(|o| o.cancelled));
     }
 
     #[test]

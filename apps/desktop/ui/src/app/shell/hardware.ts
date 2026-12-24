@@ -183,7 +183,10 @@ export function hardwareCard(
     pcLine: hardwareLine(probe, s, language),
     setupLine:
       chosen.bytes > 0
-        ? fill(choice === "recommended" ? s.obRecommended : s.obSetupSize, { size: size(chosen.bytes), drive })
+        ? fill(choice === "recommended" ? s.obRecommended : s.obSetupSize, {
+            size: size(chosen.bytes),
+            letter: drive.replace(/:$/, ""),
+          })
         : null,
     readinessLine,
     deviceLine:

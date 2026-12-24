@@ -1,6 +1,6 @@
 //! A scripted `ChatModel` for tests (this crate's and other lanes'). It streams a reply word by
-//! word, records every prompt, honours `max_tokens`, stop strings and cancel, and can be slow or
-//! fail.
+//! word, records every prompt, honours `max_tokens`, stop strings and cancel (also before the
+//! first piece, through `stream_until`), and can be slow or fail.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +21,16 @@ pub struct FakeChatModel {
     fail: Option<String>,
     calls: Mutex<Vec<Vec<ChatMessage>>>,
     active: AtomicUsize,
+    early_cancels: AtomicUsize,
+}
+
+/// Counts a running stream until it is dropped (also on early returns).
+struct Active<'a>(&'a AtomicUsize);
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl FakeChatModel {
@@ -35,6 +45,7 @@ impl FakeChatModel {
             fail: None,
             calls: Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),
+            early_cancels: AtomicUsize::new(0),
         }
     }
 
@@ -59,7 +70,8 @@ impl FakeChatModel {
         self
     }
 
-    /// Time before the first piece (prompt processing). Cancel is not seen during it.
+    /// Time before the first piece (prompt processing). `stream` does not see a cancel during
+    /// it; `stream_until` checks its flag every 10 ms, like the runtime's client.
     pub fn with_first_delay(mut self, delay: Duration) -> Self {
         self.first_delay = delay;
         self
@@ -91,6 +103,78 @@ impl FakeChatModel {
     pub fn active_streams(&self) -> usize {
         self.active.load(Ordering::SeqCst)
     }
+
+    /// Streams stopped through `stream_until` before their first piece.
+    pub fn cancelled_before_first_piece(&self) -> usize {
+        self.early_cancels.load(Ordering::SeqCst)
+    }
+
+    fn run(
+        &self,
+        messages: &[ChatMessage],
+        params: &GenParams,
+        cancelled: &dyn Fn() -> bool,
+        on_delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<GenOutcome, String> {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.push(messages.to_vec());
+        }
+        if let Some(message) = &self.fail {
+            return Err(message.clone());
+        }
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let _active = Active(&self.active);
+        let reply = self
+            .replies
+            .lock()
+            .ok()
+            .and_then(|mut queue| queue.pop_front())
+            .or_else(|| self.fallback.as_ref().map(|reply| reply(messages)))
+            .unwrap_or_default();
+        // Like llama-server: generation ends before the first stop string, which is not sent.
+        let cut = params
+            .stop
+            .iter()
+            .filter(|stop| !stop.is_empty())
+            .filter_map(|stop| reply.find(stop.as_str()))
+            .min();
+        let reply = match cut {
+            Some(at) => reply[..at].to_string(),
+            None => reply,
+        };
+        let mut outcome = GenOutcome {
+            prompt_tokens: Some(messages.iter().map(|m| estimate_tokens(&m.content)).sum()),
+            ..GenOutcome::default()
+        };
+        let prompt_done = std::time::Instant::now() + self.first_delay;
+        while std::time::Instant::now() < prompt_done {
+            if cancelled() {
+                self.early_cancels.fetch_add(1, Ordering::SeqCst);
+                outcome.cancelled = true;
+                outcome.completion_tokens = Some(0);
+                return Ok(outcome);
+            }
+            std::thread::sleep(Duration::from_millis(10).min(self.first_delay));
+        }
+        let mut produced = 0u32;
+        for piece in reply.split_inclusive(' ') {
+            if produced >= params.max_tokens {
+                outcome.truncated = true;
+                break;
+            }
+            if !self.piece_delay.is_zero() {
+                std::thread::sleep(self.piece_delay);
+            }
+            if cancelled() || !on_delta(piece) {
+                outcome.cancelled = true;
+                break;
+            }
+            outcome.text.push_str(piece);
+            produced += 1;
+        }
+        outcome.completion_tokens = Some(produced);
+        Ok(outcome)
+    }
 }
 
 /// About 4 characters per token, like the plan's English estimate.
@@ -117,57 +201,18 @@ impl ChatModel for FakeChatModel {
         params: &GenParams,
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenOutcome, String> {
-        if let Ok(mut calls) = self.calls.lock() {
-            calls.push(messages.to_vec());
-        }
-        if let Some(message) = &self.fail {
-            return Err(message.clone());
-        }
-        self.active.fetch_add(1, Ordering::SeqCst);
-        let reply = self
-            .replies
-            .lock()
-            .ok()
-            .and_then(|mut queue| queue.pop_front())
-            .or_else(|| self.fallback.as_ref().map(|reply| reply(messages)))
-            .unwrap_or_default();
-        // Like llama-server: generation ends before the first stop string, which is not sent.
-        let cut = params
-            .stop
-            .iter()
-            .filter(|stop| !stop.is_empty())
-            .filter_map(|stop| reply.find(stop.as_str()))
-            .min();
-        let reply = match cut {
-            Some(at) => reply[..at].to_string(),
-            None => reply,
-        };
-        if !self.first_delay.is_zero() {
-            std::thread::sleep(self.first_delay);
-        }
-        let mut outcome = GenOutcome {
-            prompt_tokens: Some(messages.iter().map(|m| estimate_tokens(&m.content)).sum()),
-            ..GenOutcome::default()
-        };
-        let mut produced = 0u32;
-        for piece in reply.split_inclusive(' ') {
-            if produced >= params.max_tokens {
-                outcome.truncated = true;
-                break;
-            }
-            if !self.piece_delay.is_zero() {
-                std::thread::sleep(self.piece_delay);
-            }
-            if !on_delta(piece) {
-                outcome.cancelled = true;
-                break;
-            }
-            outcome.text.push_str(piece);
-            produced += 1;
-        }
-        outcome.completion_tokens = Some(produced);
-        self.active.fetch_sub(1, Ordering::SeqCst);
-        Ok(outcome)
+        // Plain `stream` has no cancel hook: Stop is seen only through `on_delta`.
+        self.run(messages, params, &|| false, on_delta)
+    }
+
+    fn stream_until(
+        &self,
+        messages: &[ChatMessage],
+        params: &GenParams,
+        cancelled: &dyn Fn() -> bool,
+        on_delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<GenOutcome, String> {
+        self.run(messages, params, cancelled, on_delta)
     }
 }
 

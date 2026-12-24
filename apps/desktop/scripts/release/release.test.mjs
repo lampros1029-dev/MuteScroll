@@ -29,6 +29,7 @@ import {
   tauriCliBinary,
   tauriCliVersion,
 } from "./lib.mjs";
+import { main as prepareBundle } from "./prepare-bundle.mjs";
 import { collectAssets } from "./release-assets.mjs";
 import { cargoPackagesFromMessages, gate, npmPackages, renderNotices } from "./third-party-notices.mjs";
 
@@ -499,6 +500,35 @@ test("the bundled runtime keeps llama-server and what it loads", () => {
   }
 });
 
+test("a release bundle refuses a runtime without the VC++ DLLs", async () => {
+  const base = existsSync("D:\\msd-tmp") ? "D:\\msd-tmp\\final" : os.tmpdir();
+  const root = path.join(base, `vc-gate-${process.pid}`);
+  rmSync(root, { recursive: true, force: true });
+  const runtime = path.join(root, "rt");
+  const target = path.join(root, "target");
+  const redist = path.join(root, "redist");
+  for (const dir of [runtime, path.join(target, "release"), redist]) mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(runtime, "llama-server.exe"), "MZ");
+  writeFileSync(path.join(target, "release", "mutescroll-desktop-mcp.exe"), "MZ");
+  const args = ["--stage", path.join(root, "stage"), "--target-dir", target, "--runtime-dir", runtime];
+  const quiet = console.log;
+  console.log = () => {};
+  try {
+    await assert.rejects(prepareBundle([...args, "--require-runtime"]), /VC\+\+ DLLs missing/);
+    for (const dll of ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]) writeFileSync(path.join(redist, dll), "MZ");
+    await prepareBundle([...args, "--require-runtime", "--vc-redist-dir", redist]);
+    const staged = readdirSync(path.join(root, "stage", "runtime"), { withFileTypes: true }).find((e) => e.isDirectory());
+    for (const dll of ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]) {
+      assert.ok(existsSync(path.join(root, "stage", "runtime", staged.name, dll)), dll);
+    }
+    // A local build without a redist folder still bundles, with a warning.
+    await prepareBundle(args);
+  } finally {
+    console.log = quiet;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("release asset names have no spaces and point at the tagged GitHub release", () => {
   assert.equal(installerAssetName("1.0.0"), "MuteScrollDesktop_1.0.0_x64-setup.exe");
   assert.equal(installerAssetName("1.0.0-rc.1"), "MuteScrollDesktop_1.0.0-rc.1_x64-setup.exe");
@@ -604,6 +634,15 @@ test("release workflow runs only on manual dispatch, in the desktop-release envi
   for (const s of signSteps) assert.match(s, /if: .*(has_esigner|has_updater_key)/, `guarded: ${s.split("\n")[0]}`);
   assert.ok(!/TAURI_SIGNING_PRIVATE_KEY:\s*\$\{\{\s*secrets/.test(wf.slice(0, wf.indexOf("jobs:"))), "no secrets at workflow level");
   assert.match(wf, /--latest=false/);
+  // .cargo/config.toml builds into C:\msd-target on the dev PC: CI must build where its later
+  // steps look (target\release\...), and a tag off main must not fail the tag check.
+  assert.match(wf, /CARGO_TARGET_DIR: \$\{\{ github\.workspace \}\}\\apps\\desktop\\target/);
+  assert.match(wf, /"--target-dir", "target"/);
+  assert.match(wf, /\$global:LASTEXITCODE = 0/);
+  assert.match(wf, /vcruntime140_1\.dll" \|/, "vswhere -find looks for a file, not a folder");
+  const ci = readFileSync(path.join(DESKTOP_DIR, "..", "..", ".github", "workflows", "desktop-ci.yml"), "utf8");
+  assert.match(ci, /CARGO_TARGET_DIR: \$\{\{ github\.workspace \}\}\\apps\\desktop\\target/);
+  assert.match(ci, /workspaces: apps\/desktop -> target/);
   assert.match(wf, /sha256/i);
   // assets come from release-assets.mjs (renamed installer, latest.json with rollout 0, sums)
   assert.match(wf, /node scripts\/release\/release-assets\.mjs/);

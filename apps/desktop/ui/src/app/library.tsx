@@ -176,6 +176,20 @@ export function markSamples(
   };
 }
 
+/**
+ * The built-in library's name comes from the core in English ("All transcripts"); while the
+ * person has not renamed it, every screen shows the catalog's name in the UI language.
+ */
+export const CORE_DEFAULT_LIBRARY_NAME = "All transcripts";
+
+export function localizeDefaultLibrary(libraries: Library[], copy: Copy): Library[] {
+  return libraries.map((item) =>
+    item.is_default && (item.name === CORE_DEFAULT_LIBRARY_NAME || !item.name)
+      ? { ...item, name: copy.librariesAllTranscripts }
+      : item,
+  );
+}
+
 /** Transcripts of one library: every transcript for "All transcripts", members for the rest. */
 export function membersOf(library: Library, transcripts: Transcript[]): Transcript[] {
   if (library.is_default) {
@@ -270,7 +284,14 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     void listenEvent<{ done?: number; total?: number; file?: string }>(EVENTS.importProgress, (payload) => {
       if (typeof payload?.done === "number" && typeof payload.total === "number" && payload.total > 1) {
-        setImportProgress({ done: payload.done, total: payload.total, file: payload.file ?? "" });
+        if (payload.done >= payload.total) {
+          // The last file is in: show the new transcripts even when the import was not started
+          // from this page (the progress line clears itself).
+          setImportProgress(null);
+          void refresh();
+        } else {
+          setImportProgress({ done: payload.done, total: payload.total, file: payload.file ?? "" });
+        }
       }
     }).then((unlisten) => {
       if (cancelled) {
@@ -283,7 +304,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       stop?.();
     };
-  }, []);
+  }, [refresh]);
 
   const finishImport = useCallback(
     async (raw: unknown, files: string[], source: ImportSource): Promise<ImportReport> => {
@@ -513,7 +534,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   );
 
   const value = useMemo<LibraryState>(() => {
-    const marked = markSamples(transcripts, libraries, sampleRecord);
+    const marked = markSamples(transcripts, localizeDefaultLibrary(libraries, copy), sampleRecord);
     const found = marked.transcripts.find((item) => item.id === selectedId) ?? null;
     return {
       libraries: marked.libraries,
@@ -551,6 +572,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     };
   }, [
     libraries,
+    copy,
     transcripts,
     sampleRecord,
     selectedId,

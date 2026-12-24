@@ -105,6 +105,82 @@ fn codex_merge_keeps_comments_and_undo_restores_the_bytes() {
     env.assert_contained();
 }
 
+/// The user adds a server of their own to the file after our Connect.
+fn add_users_server(path: &Path) {
+    let mut text = fs::read_to_string(path).unwrap();
+    text.push_str("\n[mcp_servers.users-own-server]\ncommand = \"own.exe\"\n");
+    fs::write(path, text).unwrap();
+}
+
+#[test]
+fn a_reconnect_after_the_user_edited_a_file_we_created_never_deletes_it() {
+    let env = Env::new("codex-created-reconnect");
+    let path = env.path(ClientId::Codex);
+    let first = apply_merge(ClientId::Codex, BRIDGE, &env.dirs, &env.data, &options()).unwrap();
+    assert!(first.changed);
+    add_users_server(&path);
+    let again = apply_merge(ClientId::Codex, BRIDGE, &env.dirs, &env.data, &options()).unwrap();
+    assert!(!again.changed);
+    let outcome = undo(ClientId::Codex, &env.dirs, &env.data, &SystemRunner).unwrap();
+    assert!(!outcome.deleted_file, "{outcome:?}");
+    assert!(outcome.removed_entry, "{outcome:?}");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[mcp_servers.users-own-server]"), "{text}");
+    assert!(!text.contains("mutescroll-library"), "{text}");
+    env.assert_contained();
+}
+
+#[test]
+fn a_reconnect_after_the_user_edited_the_file_never_restores_the_old_backup() {
+    let env = Env::new("codex-existed-reconnect");
+    let path = env.write(ClientId::Codex, b"model = \"o3\"\n");
+    apply_merge(ClientId::Codex, BRIDGE, &env.dirs, &env.data, &options()).unwrap();
+    add_users_server(&path);
+    apply_merge(ClientId::Codex, BRIDGE, &env.dirs, &env.data, &options()).unwrap();
+    let outcome = undo(ClientId::Codex, &env.dirs, &env.data, &SystemRunner).unwrap();
+    assert!(!outcome.restored_backup, "{outcome:?}");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("model = \"o3\""), "{text}");
+    assert!(text.contains("[mcp_servers.users-own-server]"), "{text}");
+    assert!(!text.contains("mutescroll-library"), "{text}");
+}
+
+#[test]
+fn a_rewrite_after_the_user_edited_the_file_keeps_their_changes_on_undo() {
+    let env = Env::new("codex-edited-rewrite");
+    let path = env.write(ClientId::Codex, b"model = \"o3\"\n");
+    apply_merge(ClientId::Codex, BRIDGE, &env.dirs, &env.data, &options()).unwrap();
+    add_users_server(&path);
+    // A new bridge path (for example after a reinstall) makes the second Connect write again.
+    let moved = r"D:\Apps\MuteScrollDesktop\bin\mutescroll-desktop-mcp.exe";
+    let again = apply_merge(ClientId::Codex, moved, &env.dirs, &env.data, &options()).unwrap();
+    assert!(again.changed);
+    let outcome = undo(ClientId::Codex, &env.dirs, &env.data, &SystemRunner).unwrap();
+    assert!(
+        !outcome.restored_backup && !outcome.deleted_file,
+        "{outcome:?}"
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[mcp_servers.users-own-server]"), "{text}");
+    assert!(!text.contains("mutescroll-library"), "{text}");
+}
+
+#[test]
+fn an_unchanged_file_we_created_is_still_deleted_after_a_reconnect_rewrite() {
+    let env = Env::new("codex-created-rewrite");
+    let path = env.path(ClientId::Codex);
+    apply_merge(ClientId::Codex, BRIDGE, &env.dirs, &env.data, &options()).unwrap();
+    let moved = r"D:\Apps\MuteScrollDesktop\bin\mutescroll-desktop-mcp.exe";
+    assert!(
+        apply_merge(ClientId::Codex, moved, &env.dirs, &env.data, &options())
+            .unwrap()
+            .changed
+    );
+    let outcome = undo(ClientId::Codex, &env.dirs, &env.data, &SystemRunner).unwrap();
+    assert!(outcome.deleted_file, "{outcome:?}");
+    assert!(!path.exists());
+}
+
 #[test]
 fn cursor_merge_keeps_bom_crlf_and_other_servers() {
     let env = Env::new("cursor");

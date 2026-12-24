@@ -416,6 +416,13 @@ fn summarize_inner(
             if result.outcome.as_ref().is_some_and(|o| o.truncated) {
                 done.badges.push(badge("truncated", truncated_text(lang)));
             }
+            // Small models write far more bullets than the rules allow: keep the first N.
+            let limit = crate::prompt::summary_bullets(&req.profile);
+            if let Some(kept) = cap_bullets(&done.text, limit) {
+                done.text = kept;
+                done.badges
+                    .push(badge("shortened", &shortened_text(lang, limit)));
+            }
         }
     }
     done.label = ai_label(&model_id, lang, true);
@@ -428,11 +435,82 @@ fn summarize_inner(
     done
 }
 
+/// A line that starts a bullet point (`- `, `* `, `• `, or `1. `).
+fn is_bullet(line: &str) -> bool {
+    let line = line.trim_start();
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("• ") {
+        return true;
+    }
+    let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
+    digits > 0 && line[digits..].starts_with(". ")
+}
+
+/// The text with at most `limit` bullet points (everything from the next bullet on is dropped),
+/// or `None` when it is already within the limit.
+pub(crate) fn cap_bullets(text: &str, limit: usize) -> Option<String> {
+    let mut bullets = 0;
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        if is_bullet(line) {
+            bullets += 1;
+            if bullets > limit {
+                let mut out = kept.join("\n").trim_end().to_string();
+                out.shrink_to_fit();
+                return Some(out);
+            }
+        }
+        kept.push(line);
+    }
+    None
+}
+
+pub(crate) fn shortened_text(lang: Lang, limit: usize) -> String {
+    match lang {
+        Lang::En => {
+            format!("This summary was longer than asked; only the first {limit} points are shown.")
+        }
+        Lang::El => format!(
+            "Η περίληψη βγήκε μεγαλύτερη από όσο ζητήθηκε· φαίνονται μόνο τα πρώτα {limit} σημεία."
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fake::FakeChatModel;
     use std::time::Duration;
+
+    #[test]
+    fn a_summary_with_too_many_bullets_keeps_the_first_ones_and_says_so() {
+        let reply = format!(
+            "The talk covers prices.\n{}",
+            (1..=16)
+                .map(|i| format!("- Point {i} about prices [1]."))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let model = Arc::new(FakeChatModel::new("qwen3.5-2b", 8192).with_replies([reply]));
+        let req = SummaryRequest::new("s-cap", "t1", "Long talk", Profile::default());
+        let (done, _, _) = collect(&req, &parts(2, 3), Arc::clone(&model));
+        assert_eq!(done.status, "answered");
+        let bullets = done.text.lines().filter(|l| l.starts_with("- ")).count();
+        assert_eq!(bullets, 7, "{}", done.text);
+        assert!(done.text.starts_with("The talk covers prices."));
+        assert!(
+            done.text.ends_with("- Point 7 about prices [1]."),
+            "{}",
+            done.text
+        );
+        let shortened = done.badges.iter().find(|b| b.kind == "shortened").unwrap();
+        assert!(shortened.detail.contains("first 7 points"));
+        assert!(cap_bullets("Intro\n- a\n- b", 7).is_none());
+        assert_eq!(
+            cap_bullets("Intro\n1. a\n2. b\n3. c", 2).unwrap(),
+            "Intro\n1. a\n2. b"
+        );
+        assert!(shortened_text(Lang::El, 4).contains("4 σημεία"));
+    }
 
     fn parts(count: usize, words: usize) -> Vec<AnswerSource> {
         (0..count)

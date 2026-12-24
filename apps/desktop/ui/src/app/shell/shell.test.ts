@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyProgress,
+  modelsFolder,
   rowActions,
   rowDetails,
   rowName,
@@ -13,7 +14,7 @@ import {
 } from "./components-model";
 import { driveOf, formatAbout, formatBytes, formatDuration, formatSpeed } from "./format";
 import { bestGpu, hardwareCard, setupPlans, shortGpuName, toHardwareProbe } from "./hardware";
-import { contentWidthFor, isScreen, shortcutTarget } from "./navigation";
+import { contentWidthFor, isScreen, requestedScreen, shortcutTarget } from "./navigation";
 import { fill, shellCatalogs } from "./strings";
 
 const MB = 1024 * 1024;
@@ -215,7 +216,7 @@ describe("hardware card", () => {
     const probe = toHardwareProbe(PROBE);
     const card = hardwareCard(probe, rows, "recommended", shellCatalogs.en, "en");
     expect(card.pcLine).toBe("This PC: 16 GB memory · GTX 1660 SUPER 6 GB");
-    expect(card.setupLine).toBe("Recommended setup: 1.6 GB on D:.");
+    expect(card.setupLine).toBe("Recommended setup: 1.6 GB, saved on drive D.");
     expect(card.readinessLine).toBe("Search works now; chat after a 1.6 GB download.");
     expect(card.freeLine).toBe("D: 120 GB free");
     expect(card.notEnoughSpace).toBeNull();
@@ -238,6 +239,20 @@ describe("hardware card", () => {
   });
 });
 
+describe("models folder", () => {
+  it("shows the folder that holds the models, not the answer engine's folder", () => {
+    const rows = [
+      { role: "runtime" as const, folder: "D:\\Data\\components\\runtime\\llama-b13465" },
+      { role: "embed" as const, folder: "D:\\Data\\components\\models" },
+      { role: "chat" as const, folder: "D:\\Data\\components\\models" },
+    ];
+    expect(modelsFolder(rows)).toBe("D:\\Data\\components");
+    expect(modelsFolder([rows[0]])).toBeNull();
+    expect(modelsFolder([{ role: "chat", folder: "E:\\Moved" }])).toBe("E:\\Moved");
+    expect(modelsFolder([])).toBeNull();
+  });
+});
+
 describe("navigation", () => {
   it("maps the keyboard shortcuts", () => {
     const key = (k: string, mods: Partial<Record<"ctrlKey" | "metaKey" | "altKey" | "shiftKey", boolean>> = {}) =>
@@ -255,6 +270,13 @@ describe("navigation", () => {
     expect(contentWidthFor("home")).toBeLessThan(contentWidthFor("components"));
     expect(isScreen("components")).toBe(true);
     expect(isScreen("advanced")).toBe(false);
+  });
+
+  it("opens Connect when the core asks for it and ignores anything else", () => {
+    expect(requestedScreen("connect")).toBe("connect");
+    expect(requestedScreen(null)).toBeNull();
+    expect(requestedScreen("settings")).toBeNull();
+    expect(requestedScreen({ screen: "connect" })).toBeNull();
   });
 });
 

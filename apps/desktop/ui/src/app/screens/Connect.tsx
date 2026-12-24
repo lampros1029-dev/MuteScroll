@@ -25,8 +25,11 @@ import {
   toPreview,
   toSelfTest,
 } from "../../ipc/adapters";
-import { errorText, invokeCommand } from "../../ipc/client";
+import { EVENTS } from "../../ipc/bindings";
+import { errorText, invokeCommand, listenEvent, type Unlisten } from "../../ipc/client";
+import { ASSISTANTS_CHANGED } from "../AssistantPrompt";
 import { useLibrary } from "../library";
+import { useUiLanguage, type UiLanguage } from "../theme";
 import { CopyButton } from "./Reader";
 
 export type AssistantId = "claude-code" | "codex" | "cursor" | "claude-desktop" | "vscode" | "more";
@@ -41,6 +44,22 @@ const FILE_FALLBACK: string[] = ["cursor", "vscode", "claude-desktop"];
 
 const POLL_MS = 3000;
 const POLL_LIMIT = 40;
+
+
+/**
+ * A code block with the app's own copy button: Astryx's built-in CodeBlock copy icon does not
+ * take the copy-control hover fill (#ff8a5c with #1d1b16 text, AGENTS.md), so it is turned off.
+ */
+function CodeWithCopy({ code, language, label }: { code: string; language?: string; label: string }) {
+  return (
+    <VStack gap={2}>
+      <CodeBlock code={code} language={language} hasCopyButton={false} isWrapped />
+      <HStack>
+        <CopyButton label={label} text={code} />
+      </HStack>
+    </VStack>
+  );
+}
 
 export function assistantName(id: string, copy: Copy): string {
   switch (id) {
@@ -58,6 +77,28 @@ export function assistantName(id: string, copy: Copy): string {
     default:
       return copy.connectMore;
   }
+}
+
+/**
+ * Connections log label: the assistant's name when it is one we connect, else the name the
+ * assistant sent (the core keeps it to one short line), so two unknown assistants stay apart.
+ */
+export function logClientName(client: string, copy: Copy): string {
+  const known = assistantName(normalizeClientId(client), copy);
+  if (known !== copy.connectMore) {
+    return known;
+  }
+  const own = client.replace(/\s+/g, " ").trim().slice(0, 48);
+  return own || copy.connectMore;
+}
+
+/** Connections log time in the app's language, not the Windows format. */
+export function logTime(at: string, language: UiLanguage): string {
+  const date = new Date(at);
+  if (Number.isNaN(date.getTime())) {
+    return at;
+  }
+  return date.toLocaleString(language === "el" ? "el-GR" : "en-GB", { dateStyle: "medium", timeStyle: "short" });
 }
 
 /** Detection rows use the core's ids; Phase 1 called Claude Code "claude". */
@@ -91,12 +132,40 @@ const GENERIC_SNIPPET = `{
 
 type Phase = "idle" | "working" | "waiting" | "seen" | "failed";
 
+export type ClientStatus = "connected" | "repair" | "found" | "missing";
+
+/** One assistant's line: an entry that points at a helper that is gone needs a repair first. */
+export function clientStatus(state: { found: boolean; connected: boolean; needsRepair: boolean }): ClientStatus {
+  if (state.needsRepair) {
+    return "repair";
+  }
+  if (state.connected) {
+    return "connected";
+  }
+  return state.found ? "found" : "missing";
+}
+
+function statusLabel(status: ClientStatus, copy: Copy): string {
+  switch (status) {
+    case "connected":
+      return copy.connectConnected;
+    case "repair":
+      return copy.connectNeedsRepair;
+    case "found":
+      return copy.connectFound;
+    default:
+      return copy.connectMissing;
+  }
+}
+
 export function Connect() {
   const copy = useCopy();
+  const uiLanguage = useUiLanguage();
   const { libraries, refresh } = useLibrary();
   const [selected, setSelected] = useState<AssistantId>("claude-code");
   const [found, setFound] = useState<Record<string, boolean>>({});
   const [connected, setConnected] = useState<Record<string, boolean>>({});
+  const [repair, setRepair] = useState<Record<string, boolean>>({});
   const [allowed, setAllowed] = useState(false);
   const [consentOpen, setConsentOpen] = useState(false);
   const [consentLibraries, setConsentLibraries] = useState<string[]>([]);
@@ -114,20 +183,24 @@ export function Connect() {
   const isMore = selected === "more";
   const currentFound = found[selected] ?? false;
   const currentConnected = connected[selected] ?? false;
+  const currentStatus = clientStatus({ found: currentFound, connected: currentConnected, needsRepair: repair[selected] ?? false });
 
   function detect() {
     void invokeCommand<unknown>("connect_detect")
       .then((raw) => {
         const nextFound: Record<string, boolean> = {};
         const nextConnected: Record<string, boolean> = {};
+        const nextRepair: Record<string, boolean> = {};
         for (const item of toDetected(raw)) {
           const id = normalizeClientId(item.id);
           nextFound[id] = item.found;
+          nextRepair[id] = item.needs_repair === true;
           if (item.connected !== undefined) {
             nextConnected[id] = item.connected;
           }
         }
         setFound(nextFound);
+        setRepair(nextRepair);
         setConnected((current) => ({ ...current, ...nextConnected }));
       })
       .catch(() => undefined);
@@ -147,6 +220,22 @@ export function Connect() {
     detect();
     void loadLog();
     loadAnswers();
+    // A new "Allow «X»?" request, or an answer given in the app-wide prompt, refreshes the lists.
+    let alive = true;
+    let stop: Unlisten | null = null;
+    void listenEvent<unknown>(EVENTS.assistantsPending, () => loadAnswers()).then((unlisten) => {
+      if (alive) {
+        stop = unlisten;
+      } else {
+        unlisten();
+      }
+    });
+    window.addEventListener(ASSISTANTS_CHANGED, loadAnswers);
+    return () => {
+      alive = false;
+      stop?.();
+      window.removeEventListener(ASSISTANTS_CHANGED, loadAnswers);
+    };
   }, []);
 
   function loadAnswers() {
@@ -165,6 +254,7 @@ export function Connect() {
         const state = toAssistantsState(raw);
         setAnswers(state);
         setAllowed(state.allowed);
+        window.dispatchEvent(new CustomEvent(ASSISTANTS_CHANGED));
       })
       .catch(() => undefined);
   }
@@ -219,6 +309,7 @@ export function Connect() {
       setResult(outcome);
       if (outcome.ok) {
         setConnected((current) => ({ ...current, [selected]: true }));
+        setRepair((current) => ({ ...current, [selected]: false }));
         setPhase("waiting");
       } else if (outcome.needs_confirm) {
         setPhase("idle");
@@ -304,7 +395,7 @@ export function Connect() {
               size="lg"
               onClick={() => setShowGeneric((current) => !current)}
             />
-            {showGeneric ? <CodeBlock code={GENERIC_SNIPPET} language="json" hasCopyButton /> : null}
+            {showGeneric ? <CodeWithCopy code={GENERIC_SNIPPET} language="json" label={copy.connectCopyCode} /> : null}
           </VStack>
         </Card>
       ) : (
@@ -312,11 +403,26 @@ export function Connect() {
           <VStack gap={4}>
             <HStack gap={2} vAlign="center" wrap="wrap">
               <StatusDot
-                variant={currentConnected ? "success" : currentFound ? "success" : "neutral"}
-                label={currentConnected ? copy.connectConnected : currentFound ? copy.connectFound : copy.connectMissing}
+                variant={currentStatus === "repair" ? "warning" : currentStatus === "missing" ? "neutral" : "success"}
+                label={statusLabel(currentStatus, copy)}
               />
-              <Text>{currentConnected ? copy.connectConnected : currentFound ? copy.connectFound : copy.connectMissing}</Text>
+              <Text>{statusLabel(currentStatus, copy)}</Text>
             </HStack>
+            {currentStatus === "repair" ? (
+              <Banner
+                status="warning"
+                title={copy.connectNeedsRepair}
+                description={fill(copy.connectNeedsRepairBody, { name })}
+                endContent={
+                  <Button
+                    label={copy.connectStep1}
+                    variant="primary"
+                    isLoading={phase === "working"}
+                    onClick={openConsent}
+                  />
+                }
+              />
+            ) : null}
             <Text as="p" color="secondary">
               {stepHint(selected, copy)}
             </Text>
@@ -349,18 +455,18 @@ export function Connect() {
                     {preview.summary || fill(copy.connectChangeSummary, { name })}
                   </Text>
                   {preview.path ? <Text type="code">{preview.path}</Text> : null}
-                  {preview.snippet ? <CodeBlock code={preview.snippet} hasCopyButton isWrapped /> : null}
+                  {preview.snippet ? <CodeWithCopy code={preview.snippet} label={copy.connectCopyCode} /> : null}
                   {preview.url && preview.method === "deeplink" ? (
                     <VStack gap={2}>
                       <Text as="p" color="secondary">
                         {fill(copy.connectOpensLink, { name })}
                       </Text>
-                      <CodeBlock code={preview.url} isWrapped />
+                      <CodeWithCopy code={preview.url} label={copy.connectCopyCode} />
                     </VStack>
                   ) : null}
                   {preview.after ? (
                     <Collapsible trigger={copy.connectFileAfter} defaultIsOpen={false}>
-                      <CodeBlock code={preview.after} isWrapped />
+                      <CodeWithCopy code={preview.after} label={copy.connectCopyCode} />
                     </Collapsible>
                   ) : null}
                 </VStack>
@@ -469,7 +575,7 @@ export function Connect() {
           {phase === "failed" && manualSnippet ? (
             <VStack gap={2}>
               <Text as="p">{fill(copy.connectManual, { name })}</Text>
-              <CodeBlock code={manualSnippet} hasCopyButton isWrapped />
+              <CodeWithCopy code={manualSnippet} label={copy.connectCopyCode} />
             </VStack>
           ) : null}
         </VStack>
@@ -531,9 +637,9 @@ export function Connect() {
             {log.slice(0, 30).map((entry, index) => (
               <ListItem
                 key={`${entry.client}-${entry.at ?? index}-${index}`}
-                label={`${assistantName(entry.client, copy)}${entry.tool ? ` · ${entry.tool}` : ""}`}
+                label={`${logClientName(entry.client, copy)}${entry.tool ? ` · ${entry.tool}` : ""}`}
                 description={[
-                  entry.at ? new Date(entry.at).toLocaleString() : null,
+                  entry.at ? logTime(entry.at, uiLanguage) : null,
                   entry.query_len != null ? fill(copy.connectLogLength, { count: entry.query_len }) : null,
                   entry.allowed === false ? copy.connectLogDenied : null,
                 ]

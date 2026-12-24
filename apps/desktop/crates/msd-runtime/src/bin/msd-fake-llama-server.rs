@@ -3,8 +3,13 @@
 //! Speaks the parts of the llama-server HTTP API the runtime uses: `/health`, `/v1/embeddings`,
 //! `/v1/chat/completions` (SSE over chunked encoding), `/slots`, `/tokenize`, with the same
 //! `--port`, `--api-key`, `-m` and `-dev` flags. The model file name selects a fault:
-//! `crash` exits while loading, `lost` reports a lost Vulkan device when run on a GPU, `hang`
-//! never becomes healthy, `stuck` keeps its slot busy after a disconnect, `slow` streams slowly.
+//! `crash` exits while loading, `lost` reports a lost Vulkan device when run on a GPU,
+//! `gpuexit` exits during the load on a GPU with no device-lost line (what an out-of-memory
+//! Vulkan load looks like), `hang` never becomes healthy, `stuck` keeps its slot busy after a
+//! disconnect, `slow` streams slowly, `prefill` spends 10 s "reading the prompt" before the
+//! first token with the slot busy (like recent llama-server builds, the response head comes with
+//! the first token; `headfirst` sends the head at once), and frees the slot when the client
+//! disconnects meanwhile.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -18,6 +23,8 @@ struct Opts {
     model: String,
     device: String,
     embeddings: bool,
+    /// `-m` exactly as given.
+    model_arg: String,
 }
 
 fn parse() -> Opts {
@@ -31,7 +38,12 @@ fn parse() -> Opts {
     Opts {
         port: value("--port").parse().unwrap_or(0),
         key: value("--api-key"),
-        model: value("-m"),
+        // Faults are chosen by the model's file name; `-m` is an absolute path.
+        model: std::path::Path::new(&value("-m"))
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        model_arg: value("-m"),
         device: value("-dev"),
         embeddings: args.iter().any(|a| a == "--embeddings"),
     }
@@ -47,9 +59,28 @@ fn main() {
         "fake: loading {} on {} key={}",
         opts.model, opts.device, opts.key
     );
+    #[cfg(windows)]
+    {
+        // SAFETY: reads a process-wide flag.
+        let mode = unsafe { windows_sys::Win32::System::Diagnostics::Debug::GetErrorMode() };
+        eprintln!("fake: error_mode={mode}");
+    }
+    eprintln!(
+        "fake: cwd={} model_arg={}",
+        std::env::current_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default(),
+        opts.model_arg
+    );
     if opts.model.contains("crash") {
         eprintln!("fake: llama_model_load: error loading model");
         std::process::exit(3);
+    }
+    if opts.model.contains("gpuexit") && opts.device != "none" {
+        std::thread::sleep(Duration::from_millis(100));
+        eprintln!("llama_model_load_from_file_impl: using device Vulkan0");
+        eprintln!("load_tensors: loading model tensors, this can take a while...");
+        std::process::exit(-1_073_741_819); // 0xC0000005, no message
     }
     if opts.model.contains("lost") && opts.device != "none" {
         std::thread::sleep(Duration::from_millis(100));
@@ -182,6 +213,21 @@ fn reply(out: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
     )
 }
 
+/// True once the client has closed or reset the connection (it sends nothing after the request).
+fn client_gone(out: &TcpStream) -> bool {
+    if out.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let mut probe = [0u8; 1];
+    let gone = match out.peek(&mut probe) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    };
+    let _ = out.set_nonblocking(false);
+    gone
+}
+
 fn chunk(out: &mut TcpStream, data: &str) -> std::io::Result<()> {
     write!(out, "{:x}\r\n{data}\r\n", data.len())?;
     out.flush()
@@ -193,11 +239,30 @@ fn stream_chat(
     busy: &AtomicBool,
     json: &serde_json::Value,
 ) -> std::io::Result<()> {
-    write!(
-        out,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-    )?;
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    let head_first = !opts.model.contains("prefill") || opts.model.contains("headfirst");
+    if head_first {
+        write!(out, "{head}")?;
+        out.flush()?;
+    }
     busy.store(true, Ordering::SeqCst);
+    if opts.model.contains("prefill") {
+        // "Prompt processing": no token for 10 s; a disconnect cancels it (like llama-server).
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(10) {
+            if client_gone(out) {
+                eprintln!("fake: client closed during prompt processing");
+                if !opts.model.contains("stuck") {
+                    busy.store(false, Ordering::SeqCst);
+                }
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if !head_first {
+        write!(out, "{head}")?;
+    }
     let max = json["max_tokens"].as_u64().unwrap_or(64) as usize;
     let question = json["messages"]
         .as_array()

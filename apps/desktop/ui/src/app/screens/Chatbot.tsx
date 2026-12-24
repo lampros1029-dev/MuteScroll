@@ -9,7 +9,7 @@ import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { fill, useCopy } from "../../copy";
+import { fill, useCopy, type Copy } from "../../copy";
 import { copy as englishCopy } from "../../copy/en";
 import type { ChatbotProfile } from "../../ipc/bindings";
 import { toChatbot, toChatbots } from "../../ipc/adapters";
@@ -22,6 +22,11 @@ export const MAX_STARTERS = 4;
 /** Above this length the instructions start to crowd out quoted lines on small models. */
 export const LONG_INSTRUCTIONS = 400;
 
+/** The default profile exactly as the core creates it (`msd-index` catalog.rs), in English. */
+export const CORE_DEFAULT_NAME = "Ask my transcripts";
+export const CORE_DEFAULT_DESCRIPTION = "Answers from the transcripts on this PC.";
+export const CORE_DEFAULT_STARTERS = ["Where was it said?", "What did they say about pricing?"];
+
 export const DEFAULT_CHATBOT: ChatbotProfile = {
   id: DEFAULT_CHATBOT_ID,
   name: englishCopy.chatbotDefaultName,
@@ -31,9 +36,57 @@ export const DEFAULT_CHATBOT: ChatbotProfile = {
   language: "auto",
   length: "normal",
   strictness: "balanced",
-  starters: ["Where was it said?", "What did they say about pricing?"],
+  starters: CORE_DEFAULT_STARTERS,
   libraries: [],
 };
+
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
+/** Titles for starters: the newest of the person's own transcripts first, then the sample. */
+export function starterTitles(transcripts: readonly { title: string; is_sample?: boolean }[]): string[] {
+  const own = transcripts.filter((item) => !item.is_sample).map((item) => item.title);
+  const sample = transcripts.filter((item) => item.is_sample).map((item) => item.title);
+  return [...own.reverse(), ...sample];
+}
+
+/** Up to three starters from transcript titles (plan 1.3 step 7), else two plain ones. */
+export function startersFor(titles: readonly string[], copy: Copy): string[] {
+  const out: string[] = [];
+  for (const title of titles) {
+    const clean = title.replace(/\s+/g, " ").trim().slice(0, 80);
+    const question = clean ? fill(copy.chatbotStarterFromTitle, { title: clean }) : "";
+    if (question && !out.includes(question)) {
+      out.push(question);
+    }
+    if (out.length === 3) {
+      break;
+    }
+  }
+  return out.length > 0 ? out : [copy.chatbotDefaultStarter1, copy.chatbotDefaultStarter2];
+}
+
+/**
+ * While the person has not edited the default profile, show its name, description and starters
+ * in the UI language (the core stores them in English), with starters from transcript titles.
+ * Edited fields and every other profile are shown as they are.
+ */
+export function localizeChatbot(profile: ChatbotProfile, copy: Copy, titles: readonly string[]): ChatbotProfile {
+  if (profile.id !== DEFAULT_CHATBOT_ID) {
+    return profile;
+  }
+  const name = profile.name === CORE_DEFAULT_NAME || !profile.name.trim() ? copy.chatbotDefaultName : profile.name;
+  const description =
+    profile.description === CORE_DEFAULT_DESCRIPTION || !profile.description.trim()
+      ? copy.chatbotDefaultDescription
+      : profile.description;
+  const starters =
+    sameList(profile.starters ?? [], CORE_DEFAULT_STARTERS) || (profile.starters ?? []).length === 0
+      ? startersFor(titles, copy)
+      : profile.starters;
+  return { ...profile, name, description, starters };
+}
 
 function padStarters(starters: string[]): string[] {
   const next = starters.slice(0, MAX_STARTERS);
@@ -67,11 +120,14 @@ export function newChatbotId(existing: ChatbotProfile[]): string {
 
 export function Chatbot() {
   const copy = useCopy();
-  const { libraries: allLibraries } = useLibrary();
+  const { libraries: allLibraries, transcripts } = useLibrary();
+  const titles = starterTitles(transcripts);
   const libraries = allLibraries.filter((item) => !item.is_default);
-  const [profiles, setProfiles] = useState<ChatbotProfile[]>([DEFAULT_CHATBOT]);
-  const [profile, setProfile] = useState<ChatbotProfile>(DEFAULT_CHATBOT);
-  const [starters, setStarters] = useState<string[]>(padStarters(DEFAULT_CHATBOT.starters));
+  const [profiles, setProfiles] = useState<ChatbotProfile[]>(() => [localizeChatbot(DEFAULT_CHATBOT, copy, titles)]);
+  const [profile, setProfile] = useState<ChatbotProfile>(() => localizeChatbot(DEFAULT_CHATBOT, copy, titles));
+  const [starters, setStarters] = useState<string[]>(() =>
+    padStarters(localizeChatbot(DEFAULT_CHATBOT, copy, titles).starters),
+  );
   const [saved, setSaved] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -109,7 +165,7 @@ export function Chatbot() {
   function reload(selectId?: string) {
     return invokeCommand<unknown>("chatbot_list").then((raw) => {
       const list = toChatbots(raw, DEFAULT_CHATBOT);
-      const next = list.length > 0 ? list : [DEFAULT_CHATBOT];
+      const next = (list.length > 0 ? list : [DEFAULT_CHATBOT]).map((item) => localizeChatbot(item, copy, titles));
       setProfiles(next);
       return next.find((item) => item.id === selectId) ?? next[0] ?? DEFAULT_CHATBOT;
     });

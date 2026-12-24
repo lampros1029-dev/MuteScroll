@@ -71,6 +71,14 @@ export function readerRequested(request: number, lastShown: number): boolean {
   return request > lastShown;
 }
 
+/**
+ * The screen the core asks for with `app_take_screen` or `app://screen` (lane L5): "connect"
+ * after a click on "«X» asked to search your libraries". Anything else is ignored.
+ */
+export function requestedScreen(raw: unknown): Screen | null {
+  return raw === "connect" ? "connect" : null;
+}
+
 type KeyLike =Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">;
 
 /** Ctrl+N Ask, Ctrl+O Add transcripts, Ctrl+, Settings, F1 Help (6.11). Ctrl+K is the palette. */
@@ -91,4 +99,18 @@ export function shortcutTarget(event: KeyLike): Screen | null {
     default:
       return null;
   }
+}
+
+/**
+ * Onboarding state from the WebView profile (localStorage) and the core's settings
+ * (`onboarded`, `onboarding_step`). Either source saying "finished" wins; the local step wins over
+ * the core's, because both are written together and localStorage is the fallback when the core
+ * does not keep them yet.
+ */
+export function resolveOnboarding(
+  local: { onboarded: boolean; step: number | null },
+  core: { onboarded?: boolean; onboardingStep?: number } | null,
+): { onboarded: boolean; step: number | null } {
+  const onboarded = local.onboarded || core?.onboarded === true;
+  return { onboarded, step: onboarded ? null : (local.step ?? core?.onboardingStep ?? null) };
 }

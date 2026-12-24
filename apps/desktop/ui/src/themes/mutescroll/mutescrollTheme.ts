@@ -31,6 +31,22 @@ export const mutescrollTheme = defineTheme({
     "--color-text-accent": ["#b3361b", "#ff8a5c"],
     "--color-on-accent": ["#fffaf4", "#1d1b16"],
     "--color-accent-muted": ["rgba(179,54,27,0.12)", "rgba(255,138,92,0.16)"],
+    // Warm status colours (6.1): ink-blue info, olive success, ochre warning; red stays the
+    // accent's brick for errors. Pairs are checked in contrast.test.ts.
+    "--color-info": ["#3d5a73", "#8fb0c9"],
+    "--color-info-muted": ["#e2e4df", "#1f2730"],
+    "--color-on-info-muted": ["#253747", "#c3d5e4"],
+    "--color-text-info": ["#33506a", "#b3cbdc"],
+    "--color-success": ["#4f6b2e", "#9cbc6e"],
+    "--color-success-muted": ["#e4e8d2", "#222a19"],
+    "--color-on-success-muted": ["#2e4117", "#c9dba9"],
+    "--color-text-success": ["#40592a", "#b5cf8f"],
+    "--color-warning": ["#c98a1b", "#e0ab4a"],
+    "--color-warning-muted": ["#f3e2bf", "#33281a"],
+    "--color-on-warning-muted": ["#4a3305", "#efd29c"],
+    "--color-text-warning": ["#7a5208", "#ebc27a"],
+    // A 3 px ring (6.11).
+    "--focus-outline-width": "3px",
     "--radius-element": "8px",
     "--radius-container": "12px",
   },

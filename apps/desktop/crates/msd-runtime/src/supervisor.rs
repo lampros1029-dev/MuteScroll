@@ -1,8 +1,10 @@
 //! Restart policy (plan 4.3) and the managed server that applies it.
 //!
 //! Crash or hang → restart with backoff 1, 2, 4 s. Two GPU crashes within 10 min → CPU,
-//! remembered. A lost device → CPU immediately. Three CPU crashes → search only. Search never
-//! depends on the chat server.
+//! remembered. A lost device → CPU immediately. A GPU load that exits or never gets healthy is
+//! treated like a lost device: CPU at once, for the rest of the session (remembered only when
+//! RAM was not short, because a load that ran out of memory says nothing about the GPU). Three
+//! CPU crashes → search only. Search never depends on the chat server.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -205,12 +207,20 @@ struct State {
     pending_backoff: u64,
     /// DXGI adapter name for the GPU memory guard (follows `device`).
     gpu_name: Option<String>,
+    /// The CPU switch should outlive this session (saved in the tier history).
+    remember_cpu: bool,
+    /// What the memory guard said before the last load.
+    last_guard: Option<Guard>,
 }
+
+/// Free RAM in MB, `None` when unknown. Tests replace the real probe.
+pub type RamProbe = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 pub struct ManagedServer {
     pub cfg: ServerConfig,
     state: Mutex<State>,
     start_lock: Mutex<()>,
+    ram_probe: Mutex<Option<RamProbe>>,
 }
 
 impl ManagedServer {
@@ -235,8 +245,11 @@ impl ManagedServer {
                 forced_cpu: false,
                 pending_backoff: 0,
                 gpu_name,
+                remember_cpu: false,
+                last_guard: None,
             }),
             start_lock: Mutex::new(()),
+            ram_probe: Mutex::new(None),
         })
     }
 
@@ -325,8 +338,16 @@ impl ManagedServer {
                 }
                 Err(e) => {
                     last_error = e.user_message();
+                    // A GPU load that exits (out of memory, driver fault) or never gets healthy
+                    // is a lost GPU: the CPU next, not another GPU try.
+                    let gpu_load_failed = device.is_gpu()
+                        && matches!(e, StartError::Exited { .. } | StartError::Timeout(_));
+                    let ram_ok = !gpu_load_failed || self.ram_ok_for_cpu();
                     let mut st = self.lock();
-                    let wait = self.apply_crash(&mut st, e.gpu_lost())?;
+                    let wait = self.apply_crash(&mut st, e.gpu_lost() || gpu_load_failed)?;
+                    if gpu_load_failed && st.forced_cpu {
+                        st.remember_cpu = ram_ok;
+                    }
                     drop(st);
                     std::thread::sleep(Duration::from_secs(wait));
                 }
@@ -354,11 +375,12 @@ impl ManagedServer {
                 if backend == ChatBackend::Cpu && was_gpu {
                     st.device = Device::Cpu;
                     st.forced_cpu = true;
+                    st.remember_cpu = true;
                 }
                 Ok(after_secs)
             }
             SupervisorAction::SearchOnly => {
-                let message = "Answers stopped after repeated crashes. Search and assistants keep working; see Help → Repair.".to_string();
+                let message = CRASHED.to_string();
                 st.status = ServerStatus::SearchOnly;
                 st.message = Some(message.clone());
                 Err(message)
@@ -366,12 +388,47 @@ impl ManagedServer {
         }
     }
 
+    /// Replace the free-RAM probe (tests), or restore the real one with `None`.
+    pub fn set_ram_probe(&self, probe: Option<RamProbe>) {
+        if let Ok(mut slot) = self.ram_probe.lock() {
+            *slot = probe;
+        }
+    }
+
+    fn available_ram_mb(&self) -> Option<u64> {
+        let probe = self.ram_probe.lock().ok().and_then(|p| p.clone());
+        match probe {
+            Some(probe) => probe(),
+            None => msd_hw::available_ram_mb(),
+        }
+    }
+
+    /// Whether free RAM would let this model load on the CPU now.
+    fn ram_ok_for_cpu(&self) -> bool {
+        memory::check(
+            self.cfg.model_mb,
+            self.cfg.ctx,
+            None,
+            self.available_ram_mb(),
+        ) == Guard::Ok
+    }
+
     /// Memory guard: may move a GPU load to the CPU, or refuse.
     fn guard(&self, device: &Device) -> Result<Device, String> {
+        let verdict = self.guard_verdict(device);
+        let mut st = self.lock();
+        st.last_guard = Some(match &verdict {
+            Ok(_) => Guard::Ok,
+            Err(g) => g.clone(),
+        });
+        verdict.map_err(|_| low_memory_message())
+    }
+
+    fn guard_verdict(&self, device: &Device) -> Result<Device, Guard> {
         if self.cfg.role != ServerRole::Chat {
             return Ok(device.clone());
         }
-        let available = msd_hw::available_ram_mb();
+        let available = self.available_ram_mb();
         let gpu_name = self.lock().gpu_name.clone();
         let gpu = match (device, &gpu_name) {
             (Device::Gpu(_), Some(name)) => {
@@ -390,9 +447,9 @@ impl ManagedServer {
             Guard::GpuFull => match memory::check(self.cfg.model_mb, self.cfg.ctx, None, available)
             {
                 Guard::Ok => Ok(Device::Cpu),
-                _ => Err(low_memory_message()),
+                other => Err(other),
             },
-            Guard::RamLow { .. } => Err(low_memory_message()),
+            low @ Guard::RamLow { .. } => Err(low),
         }
     }
 
@@ -504,6 +561,19 @@ impl ManagedServer {
         self.lock().forced_cpu
     }
 
+    /// The CPU switch should be saved for the next start (two GPU crashes, a lost device, or a
+    /// GPU load failure while RAM was fine). A GPU load that failed while RAM was short only
+    /// moves this session to the CPU.
+    pub fn forced_cpu_remembered(&self) -> bool {
+        let st = self.lock();
+        st.forced_cpu && st.remember_cpu
+    }
+
+    /// What the memory guard decided before the last load attempt (`None` before the first).
+    pub fn last_guard(&self) -> Option<Guard> {
+        self.lock().last_guard.clone()
+    }
+
     /// Load counter: it grows by one each time a process becomes healthy.
     pub fn generation(&self) -> u64 {
         self.lock().generation
@@ -515,8 +585,17 @@ impl ManagedServer {
     }
 }
 
+/// Status message after repeated crashes.
+pub const CRASHED: &str =
+    "Answers stopped after repeated crashes. Search and assistants keep working; see Help → Repair.";
+
 fn low_memory_message() -> String {
     "Not enough free memory to load the answer model right now. Close some apps and try again; search keeps working.".into()
+}
+
+/// The low-memory status message (for tests in other modules).
+pub fn low_memory_text() -> String {
+    low_memory_message()
 }
 
 #[cfg(test)]

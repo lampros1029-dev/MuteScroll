@@ -4,6 +4,7 @@
 
 mod bridge_update;
 mod commands;
+mod core_text;
 mod headless;
 mod mcp_host;
 mod safemode;
@@ -88,6 +89,7 @@ fn main() {
             commands::import::import_sample,
             commands::import::import_choose,
             commands::system::runtime_status,
+            commands::system::app_take_screen,
         ])
         .build(tauri::generate_context!())
         .expect("error while starting MuteScroll Desktop");

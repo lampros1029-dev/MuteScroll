@@ -20,6 +20,7 @@ import type {
   ImportOutcome,
   ImportReport,
   Library,
+  RestoreOutcome,
   SearchHit,
   SearchResponse,
   Segment,
@@ -331,7 +332,9 @@ export function toSearchHit(raw: unknown, index = 0): SearchHit | null {
     title: str(pick(raw, "title", "transcript_title")) || undefined,
     start_ms: startMs,
     end_ms: num(raw.end_ms),
-    speaker: str(raw.speaker) ?? strings(raw.speakers)[0] ?? null,
+    // A passage can hold more than one speaker; naming only the first would credit Speaker 2's
+    // question to Speaker 1.
+    speaker: str(raw.speaker) ?? (strings(raw.speakers).join(", ") || null),
     source_url: str(raw.source_url),
     deep_link: seek ?? str(pick(raw, "deep_link", "seek_url")),
     score: num(raw.score),
@@ -370,7 +373,8 @@ export function toCitation(raw: unknown, index = 0): Citation | null {
   }
   const transcriptId = str(pick(value, "transcript_id", "transcript"));
   const quote = str(value.quote);
-  const text = quote && quote.trim() ? quote : str(pick(value, "text", "snippet"));
+  const windowText = str(pick(value, "text", "snippet"));
+  const text = quote && quote.trim() ? quote : windowText;
   if (!transcriptId || text == null) {
     return null;
   }
@@ -388,6 +392,7 @@ export function toCitation(raw: unknown, index = 0): Citation | null {
     end_ms: num(value.end_ms),
     source_url: isAnswerSource ? null : sourceUrl,
     deep_link: isAnswerSource ? sourceUrl : str(pick(value, "deep_link", "seek_url")),
+    ...(quote && quote.trim() && windowText && windowText !== quote ? { context: windowText } : {}),
   };
 }
 
@@ -448,15 +453,20 @@ export function toDone(raw: unknown): ChatDone {
     )
     .filter((badge): badge is NonNullable<typeof badge> => badge !== null);
   const flags = strings(pick(record, "flags"));
+  const sources = toCitations(record.sources ?? []);
+  const citedNumbers = Array.isArray(record.cited)
+    ? record.cited.filter((n): n is number => typeof n === "number" && Number.isInteger(n))
+    : [];
+  const kind = str(record.kind);
   return {
     request_id: str(pick(record, "request_id", "turn_id", "id")) ?? undefined,
     answer: str(record.answer) || str(record.text) || undefined,
-    citations: cited.length > 0 ? cited : toCitations(record.sources ?? []),
+    citations: cited.length > 0 ? cited : status === "refused" ? [] : citedSources(sources, citedNumbers),
     label: str(pick(record, "label", "ai_label")) || null,
     confidence: str(record.confidence) || null,
     refused: bool(record.refused) ?? (status === "refused" ? true : undefined),
     stopped: bool(pick(record, "stopped", "cancelled")) ?? (status === "stopped" ? true : undefined),
-    summary: bool(record.summary) ?? (record.kind === "summary" ? true : undefined),
+    summary: bool(record.summary) ?? (kind === "summary" ? true : undefined),
     flags: flags.length > 0 ? flags : badges.map((badge) => badge.detail).filter(Boolean),
     badges,
     error: str(record.error),
@@ -465,7 +475,27 @@ export function toDone(raw: unknown): ChatDone {
     closest: toCitations(record.closest ?? []),
     candidates: toTranscripts(record.candidates ?? []),
     low_confidence: bool(record.low_confidence) ?? undefined,
+    kind: kind ?? undefined,
+    text: str(record.text) ?? undefined,
+    sources,
+    cited: citedNumbers,
+    language: str(record.language) || null,
+    model: str(record.model) || null,
+    chatbot_id: str(record.chatbot_id) || null,
   };
+}
+
+/**
+ * The sources an answer cites, in order of first use (Rust `ChatDone::finish_fields`), or every
+ * source read when the answer cites none.
+ */
+export function citedSources(sources: Citation[], cited: number[]): Citation[] {
+  if (cited.length === 0) {
+    return sources;
+  }
+  return cited
+    .map((n) => sources.find((source) => source.n === n))
+    .filter((source): source is Citation => source !== undefined);
 }
 
 /** `chat://sources`: the passages an answer is about to read, sent before the first token. */
@@ -604,6 +634,8 @@ export function toDetected(raw: unknown): DetectedClient[] {
         id,
         found: bool(pick(item, "found", "detected", "installed")) ?? false,
         connected: bool(pick(item, "connected", "configured")) ?? undefined,
+        label: str(item.label) ?? undefined,
+        needs_repair: bool(item.needs_repair) ?? false,
       } satisfies DetectedClient;
     })
     .filter((item): item is NonNullable<typeof item> => item !== null);
@@ -718,6 +750,65 @@ export function toPathResult(raw: unknown): string | null {
     return str(pick(raw, "path", "file", "folder", "dir"));
   }
   return null;
+}
+
+/** `backup_restore` / `repair_restore_backup` (msd-types `RestoreOutcome`). */
+export function toRestoreOutcome(raw: unknown): (RestoreOutcome & { ok: boolean }) | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const count = (value: unknown) => {
+    const n = num(value);
+    return n != null && n >= 0 ? Math.floor(n) : undefined;
+  };
+  return {
+    ok: toOk(raw),
+    cancelled: raw.cancelled === true,
+    transcripts: count(raw.transcripts),
+    imported: count(raw.imported),
+    failed: strings(raw.failed),
+    catalog_restored: bool(raw.catalog_restored) ?? undefined,
+    libraries: count(raw.libraries),
+    titles: count(raw.titles),
+  };
+}
+
+/** The `settings_get` / `settings_set` fields the screens read beyond theme and language. */
+export type SettingsView = {
+  /** `en` or `el`: the language the core writes its own messages in (the safe-mode banner). */
+  language: string | null;
+  safeMode: boolean;
+  safeModeBanner: string | null;
+  /** Bytes per second; null = no limit. Undefined when the core does not send the field yet. */
+  downloadLimitBps: number | null | undefined;
+  /** Undefined when the core does not send the field yet. */
+  offline: boolean | undefined;
+  onboarded: boolean | undefined;
+  onboardingStep: number | undefined;
+};
+
+export function toSettingsView(raw: unknown): SettingsView {
+  const record = isRecord(raw) ? raw : {};
+  const safeMode = record.safe_mode === true;
+  const limit = record.download_limit_bps;
+  const step = num(record.onboarding_step);
+  return {
+    language: str(record.language) || null,
+    safeMode,
+    safeModeBanner: safeMode ? str(record.safe_mode_banner) || null : null,
+    downloadLimitBps:
+      limit === null ? null : typeof limit === "number" && Number.isFinite(limit) ? (limit > 0 ? Math.floor(limit) : null) : undefined,
+    offline: bool(record.offline) ?? undefined,
+    onboarded: bool(record.onboarded) ?? undefined,
+    onboardingStep: step != null && Number.isInteger(step) && step >= 0 ? step : undefined,
+  };
+}
+
+/** `assistants://pending` carries the client name (a string); tolerate `{ client }` too. */
+export function toPendingClient(raw: unknown): string | null {
+  const name = typeof raw === "string" ? raw : isRecord(raw) ? str(pick(raw, "client", "name")) : null;
+  const trimmed = name?.trim() ?? "";
+  return trimmed ? trimmed : null;
 }
 
 /**

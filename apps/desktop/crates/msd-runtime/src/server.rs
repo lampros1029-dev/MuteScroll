@@ -1,4 +1,5 @@
-//! One llama-server child process: spawn (no window, inside the Job Object, cwd = models folder),
+//! One llama-server child process: spawn (no window, inside the Job Object, cwd = the runtime's
+//! own folder, so ggml's backend loader never picks up a DLL from the models folder),
 //! stderr/stdout captured to `logs\llama-<role>.log` with a line cap and the key redacted,
 //! `/health` wait, and kill.
 
@@ -43,7 +44,7 @@ impl StartError {
     pub fn user_message(&self) -> String {
         match self {
             StartError::Blocked(_) => "Windows blocked the answer engine. Search and assistants keep working; see Help → Repair.".into(),
-            StartError::MissingDll(_) => "The answer engine is missing a Windows component (Microsoft Visual C++ runtime). Repair installs it again.".into(),
+            StartError::MissingDll(_) => "The answer engine is missing a Windows component (the Microsoft Visual C++ runtime). Reinstall MuteScroll Desktop, or install the Microsoft Visual C++ Redistributable (x64). Search keeps working.".into(),
             StartError::NotInstalled => "The answer engine is not installed yet. It downloads with the other components.".into(),
             StartError::Exited { .. } => "The answer engine stopped while loading the model.".into(),
             StartError::Timeout(_) => "The answer engine did not start in time.".into(),
@@ -102,12 +103,28 @@ pub struct ServerProcess {
 
 pub struct SpawnSpec<'a> {
     pub exe: &'a Path,
-    /// Full path of the model file; its folder becomes the working directory.
+    /// Full path of the model file, passed as an absolute path. The working directory is the
+    /// runtime's own folder: ggml loads `ggml-*.dll` backends from the working directory too, and
+    /// a models folder on another drive may be writable by other accounts.
     pub model: &'a Path,
     pub logs_dir: &'a Path,
     pub plan: LaunchPlan,
     /// Lower priority for background roles (embed, rerank).
     pub background: bool,
+}
+
+/// The `-m` argument: the model's absolute path. llama-server (b13465) reads its command line as
+/// UTF-16, so a Greek user name or folder name works (checked with a non-ASCII hard link).
+pub fn model_argument(model: &Path) -> Result<String, StartError> {
+    let absolute = if model.is_absolute() {
+        model.to_path_buf()
+    } else {
+        std::path::absolute(model).map_err(|e| StartError::Io(e.to_string()))?
+    };
+    absolute
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| StartError::Io("the model path is not valid text".into()))
 }
 
 impl ServerProcess {
@@ -118,20 +135,15 @@ impl ServerProcess {
         if !spec.model.is_file() {
             return Err(StartError::Io("the model file is missing".into()));
         }
-        let model_dir = spec
-            .model
+        let runtime_dir = spec
+            .exe
             .parent()
-            .ok_or_else(|| StartError::Io("model path has no folder".into()))?;
+            .ok_or_else(|| StartError::Io("the runtime path has no folder".into()))?;
         let mut plan = spec.plan;
-        plan.model_file = spec
-            .model
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| StartError::Io("model file name is not plain text".into()))?
-            .to_string();
+        plan.model_file = model_argument(spec.model)?;
         let mut cmd = Command::new(spec.exe);
         cmd.args(plan.args())
-            .current_dir(model_dir)
+            .current_dir(runtime_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -140,7 +152,7 @@ impl ServerProcess {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(job::creation_flags(spec.background));
         }
-        let mut child = cmd.spawn().map_err(classify_spawn_error)?;
+        let mut child = job::quiet_spawn(|| cmd.spawn()).map_err(classify_spawn_error)?;
         if let Err(e) = job::adopt(&child) {
             let _ = child.kill();
             let _ = child.wait();

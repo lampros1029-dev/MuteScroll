@@ -21,12 +21,10 @@ export type ModelOption = { value: string; label: string };
 export function modelOptions(rows: ComponentRow[], s: ShellStrings): ModelOption[] {
   const chat = rows.filter((row) => row.role === "chat");
   if (chat.length <= 1) {
+    // Only answer models the manifest really lists: no "larger" until one ships.
     const starter = chat[0];
     const starterLabel = starter?.modelName ? `${s.advStarter} · ${starter.modelName}` : s.advStarter;
-    return [
-      { value: "starter", label: starterLabel },
-      { value: "larger", label: s.advLarger },
-    ];
+    return [{ value: "starter", label: starterLabel }];
   }
   return chat.map((row, index) => {
     const base = index === 0 ? s.advStarter : (row.modelName ?? row.name ?? s.advLarger);
@@ -41,9 +39,11 @@ export function modelOptions(rows: ComponentRow[], s: ShellStrings): ModelOption
 type AdvancedProps = {
   /** Inside Settings the heading is a section heading. */
   headingLevel?: 1 | 2 | 3;
+  /** Inside Settings' Advanced section, which already has the heading and the explanation. */
+  isEmbedded?: boolean;
 };
 
-export function Advanced({ headingLevel = 1 }: AdvancedProps) {
+export function Advanced({ headingLevel = 1, isEmbedded = false }: AdvancedProps) {
   const s = useShellStrings();
   const { rows } = useComponents();
   const [model, setModel] = useState<string>("starter");
@@ -64,16 +64,21 @@ export function Advanced({ headingLevel = 1 }: AdvancedProps) {
 
   return (
     <VStack gap={4}>
-      <Heading level={headingLevel}>{s.advTitle}</Heading>
-      <Text as="p" color="secondary">
-        {s.setAdvancedBody}
-      </Text>
+      {isEmbedded ? null : (
+        <>
+          <Heading level={headingLevel}>{s.advTitle}</Heading>
+          <Text as="p" color="secondary">
+            {s.setAdvancedBody}
+          </Text>
+        </>
+      )}
       <Selector
         label={s.advModel}
         description={s.advModelHint}
         options={options}
         value={value}
         width="100%"
+        isDisabled={options.length < 2}
         onChange={(next) => {
           if (typeof next !== "string" || !next) {
             return;

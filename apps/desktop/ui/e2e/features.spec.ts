@@ -128,9 +128,22 @@ test("Stop ends a streaming answer and keeps what was written", async ({ page })
   await page.getByRole("textbox", { name: "Ask about your transcripts" }).fill("What about pricing?");
   await page.getByRole("button", { name: "Ask", exact: true }).nth(1).click();
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  // The mock writes one word every 400 ms from about 0.4 s: let a few words arrive first.
+  await page.waitForTimeout(1_300);
   await page.getByRole("button", { name: "Stop", exact: true }).click();
   await expect(page.getByText("Stopped. The part above is all that was written.")).toBeVisible({ timeout: 3_000 });
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
+});
+
+test("Stop before the first word says nothing was written", async ({ page }) => {
+  await open(page, { streamMs: 400 });
+  await loadSample(page);
+  await nav(page, "Ask");
+  await page.getByRole("textbox", { name: "Ask about your transcripts" }).fill("What about pricing?");
+  await page.getByRole("button", { name: "Ask", exact: true }).nth(1).click();
+  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(page.getByText("Stopped before the answer started.")).toBeVisible({ timeout: 3_000 });
+  await expect(page.getByText("Stopped. The part above is all that was written.")).toHaveCount(0);
 });
 
 test("questions the transcripts don't cover get a refusal, not a guess", async ({ page }) => {
@@ -171,7 +184,7 @@ test("several chatbots: create one, then ask with it", async ({ page }) => {
   await page.getByRole("button", { name: "Save chat profile" }).click();
   await expect(page.getByText("Chat profile saved on this PC.")).toBeVisible();
   await nav(page, "Ask");
-  await page.getByRole("combobox", { name: "Chatbot" }).click();
+  await page.getByRole("combobox", { name: "Chat profile" }).click();
   await page.getByRole("option", { name: "Coach bot" }).click();
   await page.getByRole("textbox", { name: "Ask about your transcripts" }).fill("Where was it said?");
   await page.getByRole("textbox", { name: "Ask about your transcripts" }).press("Enter");
@@ -240,11 +253,16 @@ test("connect shows one assistant at a time, the change, the consent and the log
 
 test("connect asks before replacing a foreign entry, and answers waiting assistants", async ({ page }) => {
   await open(page, { pending: ["LM Studio"] });
+  // An assistant that asked while the window was away gets the question on any screen.
+  const prompt = page.getByRole("dialog", { name: "Allow «LM Studio» to search your libraries?" });
+  await expect(prompt).toBeVisible();
+  await prompt.getByRole("button", { name: "Ask me later" }).click();
+  await expect(prompt).toHaveCount(0);
   await loadSample(page);
   await nav(page, "Connect");
-  await expect(page.getByText("Allow LM Studio to search your libraries?")).toBeVisible();
+  await expect(page.getByText("Allow «LM Studio» to search your libraries?")).toBeVisible();
   await page.getByRole("button", { name: "Allow", exact: true }).click();
-  await expect(page.getByText("Allow LM Studio to search your libraries?")).toHaveCount(0);
+  await expect(page.getByText("Allow «LM Studio» to search your libraries?")).toHaveCount(0);
   await expect(page.getByText("Can search your shared libraries")).toBeVisible();
   await page.getByRole("button", { name: "Codex", exact: true }).click();
   await page.getByRole("button", { name: "Connect", exact: true }).nth(1).click();

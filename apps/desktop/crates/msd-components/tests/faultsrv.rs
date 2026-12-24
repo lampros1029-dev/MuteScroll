@@ -1,6 +1,8 @@
 //! Fault-injection HTTP server (plan 7.6 / 9.1) and the downloader and manager tests that use it.
 //! Dropped connections, ignored ranges, changed ETags, corrupt bytes, 404 and 503 sources,
-//! refused redirects, pause / resume / cancel, preflight, offline mode and bandwidth caps.
+//! refused redirects, pause / resume / cancel, preflight, offline mode and bandwidth caps. Also
+//! the manager with the installer's runtime copy next to the app, and a models move that tells
+//! the uninstaller (marker file and a test-only `HKCU` key).
 
 use std::collections::HashMap;
 use std::fs;
@@ -11,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use msd_components::datafolder::{self, TestKey, DATA_MARKER};
 use msd_components::download::{fetch, Control, DownloadError, PartMeta, Target};
 use msd_components::manager::Manager;
 use msd_components::manifest::Manifest;
@@ -877,6 +880,9 @@ fn manager_pause_resume_cancel_and_move() {
         dir.join("c1"),
         cfg(),
     );
+    // Never the app's own key in a test.
+    let key = TestKey::new("manager-move");
+    manager.set_models_root_key(Some(key.0.clone()));
     manager.start("embed").unwrap();
     wait_for(|| manager.get("embed").unwrap().received.unwrap_or(0) > 100_000);
     manager.pause("embed").unwrap();
@@ -910,12 +916,214 @@ fn manager_pause_resume_cancel_and_move() {
     let rt = manager.get("runtime").unwrap();
     assert!(rt.status == "queued" || rt.status == "ready", "{rt:?}");
 
-    // Move the ready files to another folder.
+    // Move the ready files to another folder: the new folder gets the uninstaller's marker
+    // and the registry records it.
     let rows = manager.move_to(&dir.join("c2")).unwrap();
     let embed = rows.iter().find(|r| r.id == "embed").unwrap();
     assert_eq!(embed.status, "ready");
     assert!(dir.join("c2").join("models").join("embed.gguf").is_file());
     assert!(!dir.join("c1").join("models").exists());
+    assert!(dir.join("c2").join(DATA_MARKER).is_file());
+    assert_eq!(
+        datafolder::read_models_root(&key.0),
+        Some(dir.join("c2")),
+        "ModelsRoot points at the new folder"
+    );
+    assert!(
+        dir.join("c1").exists(),
+        "an unmarked old folder is left alone"
+    );
+    // Outside %LOCALAPPDATA% the new folder is private: protected, no other accounts.
+    #[cfg(windows)]
+    for path in [
+        dir.join("c2"),
+        dir.join("c2").join("models").join("embed.gguf"),
+    ] {
+        let sddl = msd_components::acl::dacl_sddl(&path).unwrap();
+        assert!(!sddl.contains(";AU)") && !sddl.contains(";BU)"), "{sddl}");
+    }
+    #[cfg(windows)]
+    assert!(msd_components::acl::dacl_sddl(&dir.join("c2"))
+        .unwrap()
+        .starts_with("D:P"));
+    // A target inside the current folder (or around it) is refused before anything moves.
+    let inside = dir.join("c2").join("models").join("deeper");
+    let err = manager.move_to(&inside).unwrap_err();
+    assert!(err.contains("outside the current models folder"), "{err}");
+    assert!(!inside.exists());
+    assert!(
+        manager.move_to(&dir).is_err(),
+        "a parent folder is refused too"
+    );
+    assert!(dir.join("c2").join("models").join("embed.gguf").is_file());
+
+    // A folder that already holds the user's files: recorded, but never marked (so the
+    // uninstaller cannot delete their files). The marked old folder is cleaned up.
+    let theirs = dir.join("their-folder");
+    fs::create_dir_all(&theirs).unwrap();
+    fs::write(theirs.join("holiday.jpg"), b"photo").unwrap();
+    manager.move_to(&theirs).unwrap();
+    assert!(theirs.join("models").join("embed.gguf").is_file());
+    assert!(!theirs.join(DATA_MARKER).exists());
+    // Their folder keeps its own permissions; only our sub-folders are made private.
+    #[cfg(windows)]
+    {
+        let own = msd_components::acl::dacl_sddl(&theirs).unwrap();
+        assert!(!own.starts_with("D:P"), "{own}");
+        let ours = msd_components::acl::dacl_sddl(&theirs.join("models")).unwrap();
+        assert!(ours.starts_with("D:P"), "{ours}");
+    }
+    assert_eq!(datafolder::read_models_root(&key.0), Some(theirs.clone()));
+    assert!(!dir.join("c2").exists(), "only our marker was left there");
+    drop(key);
+}
+
+/// An app folder with the installer's runtime copy (`runtime\llama-t1\llama-server.exe`).
+fn app_with_runtime(dir: &Path) -> PathBuf {
+    let app = dir.join("app");
+    let rt = app.join("runtime").join("llama-t1");
+    fs::create_dir_all(&rt).unwrap();
+    fs::write(rt.join("llama-server.exe"), b"MZ installed").unwrap();
+    app
+}
+
+#[test]
+fn manager_uses_the_installed_runtime_and_downloads_only_the_rest() {
+    let srv = FaultServer::start();
+    let model = data(300_000, 31);
+    let archive = zip_bytes();
+    let murl = srv.add(
+        "/embed.gguf",
+        FileSpec {
+            data: model.clone(),
+            etag: "\"e3\"".into(),
+            ..FileSpec::default()
+        },
+    );
+    let zurl = srv.add(
+        "/rt.zip",
+        FileSpec {
+            data: archive.clone(),
+            etag: "\"z3\"".into(),
+            ..FileSpec::default()
+        },
+    );
+    let dir = scratch("manager-installed");
+    let app = app_with_runtime(&dir);
+    let manager = Manager::new(
+        manifest_for(&murl, &model, &zurl, &archive),
+        dir.join("components"),
+        cfg(),
+    );
+    assert_eq!(manager.get("runtime").unwrap().status, "queued");
+    manager.set_app_dir(Some(app.clone()));
+    let installed = app.join("runtime").join("llama-t1");
+    let row = manager.get("runtime").unwrap();
+    assert_eq!(row.status, "ready", "{row:?}");
+    assert_eq!(
+        row.folder.as_deref(),
+        Some(installed.display().to_string().as_str())
+    );
+    assert_eq!(
+        manager.ready_path("runtime"),
+        Some(installed.join("llama-server.exe"))
+    );
+
+    manager.start_all();
+    assert!(manager.wait_idle(Duration::from_secs(30)));
+    assert!(manager.list().iter().all(|r| r.status == "ready"));
+    assert!(
+        !srv.log().iter().any(|l| l.path == "/rt.zip"),
+        "the runtime was not downloaded"
+    );
+    assert_eq!(manager.verify("runtime").unwrap().status, "ready");
+    // Remove deletes downloaded files only; the installer's copy belongs to the app.
+    assert_eq!(manager.remove("runtime").unwrap().status, "ready");
+    assert!(installed.join("llama-server.exe").is_file());
+
+    // Without the installer's copy the row needs a download again.
+    fs::remove_file(installed.join("llama-server.exe")).unwrap();
+    manager.set_app_dir(Some(app));
+    assert_eq!(manager.get("runtime").unwrap().status, "queued");
+    assert_eq!(manager.ready_path("runtime"), None);
+    manager.start("runtime").unwrap();
+    assert!(manager.wait_idle(Duration::from_secs(30)));
+    let downloaded = dir
+        .join("components")
+        .join("runtime")
+        .join("llama-t1")
+        .join("llama-server.exe");
+    assert_eq!(manager.ready_path("runtime"), Some(downloaded));
+}
+
+#[test]
+fn manager_verify_finds_a_damaged_installed_runtime_and_never_touches_the_app_folder() {
+    let manifest = Manifest::compiled();
+    let runtime = manifest.get("runtime").unwrap().clone();
+    let root = std::env::var_os("MSD_DATA_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"D:\msd-dev-data"));
+    let zip_path = root
+        .join("components")
+        .join("downloads")
+        .join(&runtime.file);
+    if !zip_path.is_file() {
+        eprintln!("skipped: the pinned runtime zip is not on this PC");
+        return;
+    }
+    let dir = scratch("manager-damaged");
+    let app = dir.join("app");
+    let installed = app.join("runtime").join("llama-b13465");
+    fs::create_dir_all(&installed).unwrap();
+    let mut zip = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).unwrap();
+        let name = entry
+            .name()
+            .map(|n| n.rsplit('/').next().unwrap_or("").to_string())
+            .unwrap_or_default();
+        if entry.is_dir() || !msd_components::server_files::is_kept_by_installer(&name) {
+            continue;
+        }
+        let mut out = fs::File::create(installed.join(&name)).unwrap();
+        std::io::copy(&mut entry, &mut out).unwrap();
+    }
+    let manager = Manager::new(manifest, dir.join("components"), cfg());
+    manager.set_app_dir(Some(app.clone()));
+    assert_eq!(manager.get("runtime").unwrap().status, "ready");
+    assert_eq!(manager.verify("runtime").unwrap().status, "ready");
+
+    // One byte flipped in a backend DLL (same size): Verify catches it by hash.
+    let victim = installed.join("ggml-vulkan.dll");
+    let good = fs::read(&victim).unwrap();
+    let mut bad = good.clone();
+    bad[8192] ^= 0x33;
+    fs::write(&victim, &bad).unwrap();
+    let row = manager.verify("runtime").unwrap();
+    assert_eq!(row.status, "failed", "{row:?}");
+    assert!(row.error.unwrap_or_default().contains("app folder"));
+    assert!(victim.is_file(), "the app folder is never deleted from");
+    assert_eq!(
+        manager.ready_path("runtime"),
+        None,
+        "the damaged copy is not used"
+    );
+    // A new manager (next start) still avoids it while the bytes are the same.
+    let again = Manager::new(Manifest::compiled(), dir.join("components"), cfg());
+    again.set_app_dir(Some(app.clone()));
+    assert_eq!(again.get("runtime").unwrap().status, "queued");
+
+    // Repaired (for example reinstalled): the next start uses it again.
+    fs::write(&victim, &good).unwrap();
+    let repaired = Manager::new(Manifest::compiled(), dir.join("components"), cfg());
+    repaired.set_app_dir(Some(app));
+    assert_eq!(repaired.get("runtime").unwrap().status, "ready");
+    assert_eq!(
+        repaired.ready_path("runtime"),
+        Some(installed.join("llama-server.exe"))
+    );
+    drop(zip);
+    fs::remove_dir_all(&dir).ok();
 }
 
 fn wait_for(cond: impl Fn() -> bool) {

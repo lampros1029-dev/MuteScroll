@@ -6,6 +6,8 @@
 //! - The chat server uses the tier's context; on T3 it runs on the mapped Vulkan device when the
 //!   benchmark (stored in `state\bench.json`) chose the GPU, and loads at start; on T1/T2 it
 //!   loads on the first question. It unloads after 10 min (T1) or 30 min (T2/T3) idle.
+//! - The runtime is the installer's copy in `<app folder>\runtime\llama-<tag>` when its server
+//!   files check out, else the downloaded one in the components folder.
 //! - Search never waits for any of this: empty slots mean BM25-only search.
 
 use std::io::Read;
@@ -17,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use msd_components::manager::quick_ready;
 use msd_components::manifest::{Component, Layout, Manifest, Role};
+use msd_components::server_files;
 use msd_hw::bench::{self, BenchFile, BenchResult};
 use msd_hw::tier::{self, Tier, TierChoice};
 use msd_hw::HardwareProfile;
@@ -156,6 +159,9 @@ pub fn status() -> RuntimeStatus {
         };
     let (embed, _, embed_msg) = describe(&rt.embed);
     let (chat, chat_device, chat_msg) = describe(&rt.chat);
+    let message = chat_msg
+        .or(embed_msg)
+        .or_else(|| rt.message.lock().ok().and_then(|m| m.clone()));
     RuntimeStatus {
         embed,
         chat,
@@ -164,9 +170,40 @@ pub fn status() -> RuntimeStatus {
             .unwrap_or_else(|| "none".into()),
         chat_model: rt.chat_model.lock().ok().and_then(|m| m.clone()),
         embed_model: rt.embed_model.lock().ok().and_then(|m| m.clone()),
-        message: chat_msg
-            .or(embed_msg)
-            .or_else(|| rt.message.lock().ok().and_then(|m| m.clone())),
+        message: message.clone(),
+        message_kind: message.as_deref().map(|m| message_kind(m).to_string()),
+    }
+}
+
+/// Message for "the answer engine is still downloading" (no runtime file yet).
+pub const STILL_DOWNLOADING: &str = "The answer engine is still downloading.";
+
+/// Kind of a runtime message (see [`RuntimeStatus::message_kind`]); the messages are written in
+/// this crate (server.rs, supervisor.rs, here), so the mapping is tested against each of them.
+pub fn message_kind(message: &str) -> &'static str {
+    let starts = |p: &str| message.starts_with(p);
+    if starts("Not enough free memory") {
+        "low_memory"
+    } else if starts("Answers stopped after repeated crashes") {
+        "crashed"
+    } else if starts("Windows blocked the answer engine") {
+        "blocked"
+    } else if starts("The answer engine is missing a Windows component") {
+        "missing_dll"
+    } else if starts("The answer engine is not installed yet") {
+        "not_installed"
+    } else if starts("The answer engine stopped while loading") {
+        "exited"
+    } else if starts("The answer engine did not start in time") {
+        "timeout"
+    } else if starts("The answer engine could not start") {
+        "io"
+    } else if message == STILL_DOWNLOADING {
+        "downloading"
+    } else if message == RUNTIME_DAMAGED {
+        "damaged"
+    } else {
+        "other"
     }
 }
 
@@ -211,6 +248,54 @@ pub fn chat_model_id(c: &Component) -> String {
         .unwrap_or_else(|| c.file.trim_end_matches(".gguf").to_string())
 }
 
+/// A runtime copy outside the app folder (the downloaded one in the components folder, which
+/// may live on another drive) has every server file hashed once before it is started. A copy
+/// that fails is not started; it is checked again a minute later (Repair may have replaced it).
+#[derive(Default)]
+struct RuntimeCheck {
+    verified: Option<PathBuf>,
+    failed: Option<(PathBuf, Instant)>,
+}
+
+/// Message shown while the downloaded runtime fails its hash check.
+pub const RUNTIME_DAMAGED: &str =
+    "Some answer engine files are damaged. Open Components and choose Repair.";
+
+impl RuntimeCheck {
+    fn allow(
+        &mut self,
+        c: &Component,
+        exe: &Path,
+        app_dir: Option<&Path>,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Option<PathBuf> {
+        let installed = app_dir
+            .and_then(|app| server_files::installed_dir(c, app))
+            .is_some_and(|dir| exe.starts_with(dir));
+        if installed || self.verified.as_deref() == Some(exe) {
+            return Some(exe.to_path_buf());
+        }
+        if let Some((path, at)) = &self.failed {
+            if path == exe && at.elapsed() < Duration::from_secs(60) {
+                return None;
+            }
+        }
+        let dir = exe.parent()?;
+        match server_files::verify_dir(dir, c, keep_going) {
+            Ok(()) => {
+                self.failed = None;
+                self.verified = Some(exe.to_path_buf());
+                Some(exe.to_path_buf())
+            }
+            Err(_) if !keep_going() => None,
+            Err(_) => {
+                self.failed = Some((exe.to_path_buf(), Instant::now()));
+                None
+            }
+        }
+    }
+}
+
 fn set_message(rt: &Runtime, message: Option<String>) {
     if let Ok(mut m) = rt.message.lock() {
         *m = message;
@@ -242,20 +327,31 @@ fn run(rt: Arc<Runtime>) {
     let mut embed_retry_at = Instant::now();
     let mut chat_retry_at = Instant::now();
     let mut forced_cpu_saved = false;
+    // The installer's runtime copy next to the app comes first (unless Verify found it
+    // damaged), then the downloaded one in the components folder.
+    let app_dir = server_files::app_dir();
+    if let Some(c) = manifest.by_role(Role::Runtime) {
+        server_files::revalidate_damage(c, &layout, app_dir.as_deref());
+    }
+
+    let mut runtime_check = RuntimeCheck::default();
 
     while !stopped(&rt) {
-        let exe = manifest
-            .by_role(Role::Runtime)
-            .filter(|c| quick_ready(c, &layout))
-            .and_then(|c| layout.executable(c));
+        let exe = manifest.by_role(Role::Runtime).and_then(|c| {
+            let exe = server_files::runtime_executable_in(c, &layout, app_dir.as_deref())?;
+            runtime_check.allow(c, &exe, app_dir.as_deref(), &|| !stopped(&rt))
+        });
+        if runtime_check.failed.is_some() {
+            set_message(&rt, Some(RUNTIME_DAMAGED.into()));
+        }
         let embed_c = manifest
             .by_role(Role::Embed)
             .filter(|c| quick_ready(c, &layout));
         let chat_c = manifest
             .by_role(Role::Chat)
             .filter(|c| quick_ready(c, &layout));
-        if exe.is_none() {
-            set_message(&rt, Some("The answer engine is still downloading.".into()));
+        if exe.is_none() && runtime_check.failed.is_none() {
+            set_message(&rt, Some(STILL_DOWNLOADING.into()));
         }
 
         // Embeddings: resident on the CPU.
@@ -383,7 +479,7 @@ fn run(rt: Arc<Runtime>) {
             if server.is_running() && server.idle_for() > idle {
                 server.stop();
             }
-            if server.forced_cpu() && !forced_cpu_saved {
+            if server.forced_cpu_remembered() && !forced_cpu_saved {
                 let mut history = tier::load_history(&rt.data_root);
                 history.force_cpu = true;
                 let _ = tier::save_history(&rt.data_root, &history);
@@ -486,7 +582,7 @@ pub fn list_devices_within(exe: &Path, limit: Duration) -> Vec<msd_hw::RuntimeDe
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(crate::job::creation_flags(false));
     }
-    let Ok(mut child) = cmd.spawn() else {
+    let Ok(mut child) = crate::job::quiet_spawn(|| cmd.spawn()) else {
         return Vec::new();
     };
     let _ = crate::job::adopt(&child);
@@ -667,6 +763,75 @@ pub fn prefix_agrees(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_runtime_message_has_its_kind() {
+        use crate::server::StartError;
+        let cases = [
+            (StartError::Blocked("x".into()).user_message(), "blocked"),
+            (
+                StartError::MissingDll("x".into()).user_message(),
+                "missing_dll",
+            ),
+            (StartError::NotInstalled.user_message(), "not_installed"),
+            (
+                StartError::Exited {
+                    code: Some(1),
+                    detail: String::new(),
+                    gpu_lost: false,
+                    port_in_use: false,
+                }
+                .user_message(),
+                "exited",
+            ),
+            (StartError::Timeout("x".into()).user_message(), "timeout"),
+            (StartError::Io("x".into()).user_message(), "io"),
+            (crate::supervisor::low_memory_text(), "low_memory"),
+            (crate::supervisor::CRASHED.to_string(), "crashed"),
+            (STILL_DOWNLOADING.to_string(), "downloading"),
+            (RUNTIME_DAMAGED.to_string(), "damaged"),
+            ("Something new".to_string(), "other"),
+        ];
+        for (message, kind) in cases {
+            assert_eq!(message_kind(&message), kind, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_downloaded_runtime_is_hashed_before_it_is_started() {
+        let c = Manifest::compiled()
+            .by_role(Role::Runtime)
+            .expect("runtime component")
+            .clone();
+        let exe_name = c.executable.clone().unwrap();
+        let dir = msd_components::scratch_dir().join(format!("rt-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A swapped server: right names, wrong bytes.
+        std::fs::write(dir.join(&exe_name), b"not the pinned server").unwrap();
+        let mut check = RuntimeCheck::default();
+        assert_eq!(check.allow(&c, &dir.join(&exe_name), None, &|| true), None);
+        assert!(check.failed.is_some());
+        // Within a minute it is not hashed again.
+        assert_eq!(check.allow(&c, &dir.join(&exe_name), None, &|| true), None);
+        // The installer's copy in the app folder is trusted without hashing here.
+        let app = dir.join("app");
+        let installed = server_files::installed_dir(&c, &app).unwrap();
+        let mut trusted = RuntimeCheck::default();
+        assert!(trusted
+            .allow(&c, &installed.join(&exe_name), Some(&app), &|| true)
+            .is_some());
+        // The real pinned build passes (when this PC has it).
+        let real = Path::new(r"D:\msd-dev-data\components\runtime\llama-b13465");
+        if real.join(&exe_name).is_file() {
+            let mut ok = RuntimeCheck::default();
+            assert!(ok
+                .allow(&c, &real.join(&exe_name), None, &|| true)
+                .is_some());
+            assert!(ok.failed.is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn benchmark_output_checks() {

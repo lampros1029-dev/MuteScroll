@@ -1,6 +1,7 @@
 //! Update checks send only the app version (D21). Installing waits for signed builds (D16): the
 //! updater plugin loads only when `plugins.updater` in `tauri.conf.json` (lane L7) carries a real
-//! public key, never the placeholder. Safe mode never installs updates.
+//! public key, never the placeholder. Safe mode never installs updates; offline mode (Settings)
+//! never loads the updater, so nothing is asked of the update feed.
 
 use tauri::{AppHandle, Runtime};
 
@@ -34,10 +35,21 @@ pub fn updater_configured(section: Option<&serde_json::Value>) -> bool {
     endpoints && !placeholder
 }
 
-/// Register `tauri-plugin-updater` when it is configured with a real key.
-pub fn register<R: Runtime>(app: &AppHandle<R>, safe_mode: bool) {
+/// Why the updater stays off for this run, if it does.
+pub fn off_reason(safe_mode: bool, offline: bool) -> Option<&'static str> {
     if safe_mode {
-        tracing::info!("safe mode: updates are not installed");
+        Some("safe mode: updates are not installed")
+    } else if offline {
+        Some("offline mode: update checks are off")
+    } else {
+        None
+    }
+}
+
+/// Register `tauri-plugin-updater` when it is configured with a real key.
+pub fn register<R: Runtime>(app: &AppHandle<R>, safe_mode: bool, offline: bool) {
+    if let Some(reason) = off_reason(safe_mode, offline) {
+        tracing::info!("{reason}");
         return;
     }
     if !updater_configured(app.config().plugins.0.get("updater")) {
@@ -67,6 +79,13 @@ mod tests {
     #[test]
     fn version_only_user_agent() {
         assert_eq!(user_agent("0.1.0"), "MuteScrollDesktop/0.1.0");
+    }
+
+    #[test]
+    fn safe_and_offline_modes_keep_the_updater_off() {
+        assert!(off_reason(true, false).unwrap().contains("safe mode"));
+        assert!(off_reason(false, true).unwrap().contains("offline"));
+        assert_eq!(off_reason(false, false), None);
     }
 
     #[test]

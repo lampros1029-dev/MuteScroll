@@ -53,7 +53,7 @@ impl Device {
 #[derive(Debug, Clone)]
 pub struct LaunchPlan {
     pub role: ServerRole,
-    /// File name relative to the working directory (the models folder).
+    /// Absolute path of the model file (the working directory is the runtime folder).
     pub model_file: String,
     pub ctx: u32,
     pub threads: u32,

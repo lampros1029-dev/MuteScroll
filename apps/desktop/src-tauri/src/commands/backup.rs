@@ -120,7 +120,10 @@ pub fn backup_create(app: AppHandle, folder: Option<String>) -> Result<BackupOut
     backup_into(&folder)
 }
 
-/// Restore `file` into the open library.
+/// Restore `file` into the open library. The engine lock is held for the whole restore, so no
+/// command writes in between; other connections (the warm-up reader, the app's catalog
+/// connection, the assistant pipe) are waited for while they hold a lock
+/// (`msd_engine::backup::BusyRetry`). No database file is replaced.
 pub fn restore_from(file: &Path) -> Result<RestoreOutcome, String> {
     if let Some(parent) = file.parent() {
         check_folder(parent)?;
@@ -143,6 +146,7 @@ pub fn restore_from(file: &Path) -> Result<RestoreOutcome, String> {
         transcripts = summary.transcripts,
         imported = summary.imported,
         failed = summary.failed.len(),
+        titles = summary.titles,
         "backup restored"
     );
     Ok(RestoreOutcome {
@@ -152,6 +156,7 @@ pub fn restore_from(file: &Path) -> Result<RestoreOutcome, String> {
         failed: summary.failed,
         catalog_restored: summary.catalog_restored,
         libraries: summary.libraries,
+        titles: summary.titles,
     })
 }
 

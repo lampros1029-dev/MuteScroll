@@ -11,6 +11,8 @@ import { useShellStrings } from "../shell/strings";
 export type HealthResult = {
   healthy: boolean;
   message: string | null;
+  /** `RuntimeStatus.message_kind`, so Repair can say it in the UI language. */
+  kind?: string | null;
   /** The core started in safe mode after a problem (no GPU, no chat autoload). */
   safeMode?: boolean;
 };
@@ -23,8 +25,11 @@ export function reportsSafeMode(...answers: unknown[]): boolean {
 }
 
 type SplashProps = {
-  /** `healthy: false` when the quick self-test failed; the app then opens Repair. */
-  onDone: (result: HealthResult) => void;
+  /**
+   * `healthy: false` when the quick self-test failed; the app then opens Repair. `settings` is
+   * the `settings_get` answer (null when it failed), so the app can resume onboarding from it.
+   */
+  onDone: (result: HealthResult, settings: unknown) => void;
 };
 
 /** `repair_*` commands answer `true` (Rust) or `{ ok: true }` (older mocks). */
@@ -51,18 +56,19 @@ export function healthFrom(settingsOk: boolean, runtime: unknown, settings: unkn
     return { healthy: false, message: null, safeMode: true };
   }
   if (runtime && typeof runtime === "object") {
-    const status = runtime as { embed?: unknown; chat?: unknown; message?: unknown };
+    const status = runtime as { embed?: unknown; chat?: unknown; message?: unknown; message_kind?: unknown };
     if (status.embed === "failed" || status.chat === "failed") {
       return {
         healthy: false,
         message: typeof status.message === "string" && status.message ? status.message : null,
+        kind: typeof status.message_kind === "string" && status.message_kind ? status.message_kind : null,
       };
     }
   }
   return { healthy: true, message: null };
 }
 
-async function quickSelfTest(): Promise<HealthResult> {
+async function quickSelfTest(): Promise<{ result: HealthResult; settings: unknown }> {
   let settings: unknown = null;
   const settingsOk = await invokeCommand<unknown>("settings_get")
     .then((answer) => {
@@ -71,7 +77,7 @@ async function quickSelfTest(): Promise<HealthResult> {
     })
     .catch(() => false);
   const runtime = await invokeOptional<unknown>("runtime_status").catch(() => undefined);
-  return healthFrom(settingsOk, runtime, settings);
+  return { result: healthFrom(settingsOk, runtime, settings), settings };
 }
 
 export function Splash({ onDone }: SplashProps) {
@@ -81,9 +87,9 @@ export function Splash({ onDone }: SplashProps) {
 
   useEffect(() => {
     let cancelled = false;
-    void quickSelfTest().then((result) => {
+    void quickSelfTest().then(({ result, settings }) => {
       if (!cancelled) {
-        done.current(result);
+        done.current(result, settings);
       }
     });
     return () => {

@@ -121,6 +121,8 @@ export type Citation = {
   end_ms?: number | null;
   source_url?: string | null;
   deep_link?: string | null;
+  /** The whole passage window the model read, when `text` is only the cited lines. */
+  context?: string;
 };
 
 export type AnswerEvent = {
@@ -136,6 +138,8 @@ export type ChatAskArgs = {
   transcript_id: string | null;
   request_id: string;
   summary: boolean;
+  /** The `conversation_id` from the last `chat://done`, so a follow-up keeps its history; null starts a new chat. */
+  conversation_id?: string | null;
 };
 
 /** Payload of the `chat://delta` event. */
@@ -146,7 +150,7 @@ export type ChatDelta = {
 
 export type AnswerBadge = {
   /** `missing_source`, `number_not_found`, `number_other_source`, `unsupported`,
-   * `language_mismatch`, `low_confidence`, `stopped`, `timeout`. */
+   * `language_mismatch`, `low_confidence`, `stopped`, `timeout`, `truncated`. */
   kind: string;
   detail: string;
   value: string | null;
@@ -173,6 +177,20 @@ export type ChatDone = {
   /** `pick_transcript`: the transcripts a summary request could mean. */
   candidates?: Transcript[];
   low_confidence?: boolean;
+  /** `answer` or `summary`. */
+  kind?: string;
+  /** The answer text (`answer` repeats it). */
+  text?: string;
+  /** Every source the model read, numbered as cited. */
+  sources?: Citation[];
+  /** Source numbers the answer cites, in order of first use. */
+  cited?: number[];
+  /** `en` or `el`: the language the answer is written in. */
+  language?: string | null;
+  /** Answer model name, when a model wrote the text. */
+  model?: string | null;
+  /** The chat profile that answered. */
+  chatbot_id?: string | null;
 };
 
 /** Payload of the `chat://progress` event (whole-transcript summaries). */
@@ -236,6 +254,10 @@ export type DetectedClient = {
   id: string;
   found: boolean;
   connected?: boolean;
+  /** Lane L4: display name from the core. */
+  label?: string;
+  /** Lane L4: our entry points at a helper that is gone; Connect again fixes it. */
+  needs_repair?: boolean;
 };
 
 export type ConnectPreview = {
@@ -286,6 +308,39 @@ export type DiagReport = {
 export type Settings = {
   theme: "system" | "light" | "dark";
   model: "starter" | "larger";
+  language?: "en" | "el";
+  advanced?: boolean;
+  proxy_mode?: "system" | "none" | "manual";
+  proxy_url?: string | null;
+  models_dir?: string | null;
+  backup_schedule?: string;
+  backup_folder?: string | null;
+  backup_last_at?: number | null;
+  /** Lane L5: this run is in safe mode (no GPU, no chat autoload, no background embedding). */
+  safe_mode?: boolean;
+  /** Lane L5: the safe-mode banner in the app's language, while `safe_mode` is on. */
+  safe_mode_banner?: string | null;
+  /** Download speed cap in bytes per second; null means no cap (`settings_set` takes 0 to clear it, at least 64 KB/s). */
+  download_limit_bps?: number | null;
+  /** Offline mode: downloads do not start and running ones pause. */
+  offline?: boolean;
+  /** First-start onboarding finished (localStorage stays the fallback). */
+  onboarded?: boolean;
+  /** Onboarding step to resume at, 0 to 2. */
+  onboarding_step?: number;
+};
+
+/** `backup_restore` / `repair_restore_backup` result (msd-types `RestoreOutcome`). */
+export type RestoreOutcome = {
+  cancelled: boolean;
+  transcripts?: number;
+  imported?: number;
+  failed?: string[];
+  catalog_restored?: boolean;
+  /** Lane L5: user libraries brought back, with their sharing switches and members. */
+  libraries?: number;
+  /** Titles renamed in the app that came back with the backup. */
+  titles?: number;
 };
 
 export const COMMANDS = [
@@ -376,6 +431,8 @@ export const OPTIONAL_COMMANDS = [
   "copy_answer",
   "copy_cited_passages",
   "runtime_status",
+  /** Lane L5: the screen the app was opened for ("connect" after the approval notice), once. */
+  "app_take_screen",
 ] as const;
 
 export type OptionalCommandName = (typeof OPTIONAL_COMMANDS)[number];
@@ -388,6 +445,10 @@ export const EVENTS = {
   chatSources: "chat://sources",
   chatStatus: "chat://status",
   appNavigate: "app://navigate",
+  /** Lane L5: open a screen in a page that is already running (payload "connect"). */
+  appScreen: "app://screen",
+  /** Lane L4: an assistant asked to search; the payload is its client name. */
+  assistantsPending: "assistants://pending",
   importProgress: "import://progress",
   componentsProgress: "components://progress",
 } as const;
@@ -415,6 +476,10 @@ export type ComponentRow = ComponentState & {
   eta_secs?: number | null;
   error?: string | null;
   folder?: string | null;
+  /** `offline`, `network`, `disk_full`, `hash_mismatch`, `installed_damaged`, `source_failed`, `io`, `other`. */
+  error_kind?: string | null;
+  /** First download address. */
+  url?: string | null;
 };
 
 export type ComponentProgress = {
@@ -427,6 +492,7 @@ export type ComponentProgress = {
   speed_bps?: number | null;
   eta_secs?: number | null;
   error?: string | null;
+  error_kind?: string | null;
 };
 
 export type GpuInfo = {

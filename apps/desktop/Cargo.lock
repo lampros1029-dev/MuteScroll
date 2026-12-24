@@ -2374,13 +2374,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "zip",
 ]
 
 [[package]]
 name = "msd-llm"
 version = "0.1.0"
 dependencies = [
+ "msd-hw",
  "msd-normalize",
+ "msd-runtime",
  "msd-types",
  "serde",
  "serde_json",

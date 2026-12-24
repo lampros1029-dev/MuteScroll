@@ -159,6 +159,15 @@ const STATIC_ENTRIES = [
   },
   {
     kind: "installer",
+    name: "Microsoft Visual C++ 2015-2022 Redistributable (x64) runtime DLLs",
+    version: "",
+    license: null,
+    repository: "https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files",
+    note: "msvcp140.dll, vcruntime140.dll and vcruntime140_1.dll ship next to the answer engine in release builds. Distributed under the Microsoft Visual Studio redistribution terms.",
+    noGate: true,
+  },
+  {
+    kind: "installer",
     name: "Microsoft Edge WebView2 Runtime bootstrapper",
     version: "",
     license: null,
