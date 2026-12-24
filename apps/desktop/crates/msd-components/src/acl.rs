@@ -251,6 +251,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
         make_private(&dir).unwrap();
         let sid = current_user_sid().unwrap();
+        // SDDL writes the built-in Administrator (RID 500, the CI runner's account) as LA and the
+        // built-in Guest (RID 501) as LG instead of the SID string.
+        let alias = match sid.rsplit('-').next() {
+            Some("500") => "LA",
+            Some("501") => "LG",
+            _ => sid.as_str(),
+        };
+        let me = |t: &str| t == sid || t == alias;
         for path in [
             dir.clone(),
             dir.join("runtime"),
@@ -258,7 +266,10 @@ mod tests {
             dir.join("runtime").join("ggml-cpu.dll"),
         ] {
             let sddl = dacl_sddl(&path).unwrap();
-            assert!(sddl.contains(&sid), "{sddl}");
+            assert!(
+                sddl.contains(&format!(";{sid})")) || sddl.contains(&format!(";{alias})")),
+                "{sddl}"
+            );
             // Only this user, SYSTEM and Administrators: no Authenticated Users (AU), Users (BU),
             // Everyone (WD) or other accounts.
             for other in [";AU)", ";BU)", ";WD)"] {
@@ -270,9 +281,7 @@ mod tests {
                 .filter_map(|ace| ace.trim_end_matches(')').rsplit(';').next())
                 .collect();
             assert!(
-                trustees
-                    .iter()
-                    .all(|t| *t == sid || *t == "SY" || *t == "BA"),
+                trustees.iter().all(|t| me(t) || *t == "SY" || *t == "BA"),
                 "{}: {sddl}",
                 path.display()
             );
