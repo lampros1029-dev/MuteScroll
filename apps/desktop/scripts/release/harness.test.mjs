@@ -148,6 +148,14 @@ test("every desktop workflow keeps the Desktop path filter", () => {
     assert.ok(!/VC\\Redist\\MSVC/.test(wf), `${f}: finds the VC++ redist with find-vc-redist.ps1, not its own vswhere -find`);
   }
   for (const wf of [runtime, release, suite]) assert.match(wf, /scripts\/release\/find-vc-redist\.ps1/);
+  // Elevated runners: WebView2 takes its debugging port from the machine policy, which holds
+  // one port, so every harness run in a workflow that sets it uses that same port.
+  const e2e = readFileSync(path.join(dir, "desktop-e2e.yml"), "utf8");
+  for (const [name, wf, portFlag] of [["desktop-e2e.yml", e2e, /--cdp-port (\d+)/g], ["desktop-installer.yml", suite, /-DebugPort (\d+)/g]]) {
+    const policy = /ci-webview2-port\.ps1 -Port (\d+)/.exec(wf)?.[1];
+    assert.ok(policy, `${name} sets the WebView2 debugging port policy`);
+    for (const m of wf.matchAll(portFlag)) assert.equal(m[1], policy, `${name}: ${m[0]} matches the policy port ${policy}`);
+  }
   const finder = readFileSync(path.join(DESKTOP, "scripts", "release", "find-vc-redist.ps1"), "utf8");
   assert.match(finder, /Sort-Object Version -Descending/, "the newest folder by file version");
   assert.match(finder, /param\(\[string\]\$MinVersion = "14\.40"\)/);

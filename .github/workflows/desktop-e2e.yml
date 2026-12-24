@@ -76,6 +76,7 @@ jobs:
       - name: WebView2 debugging port by machine policy (throw-away runner)
         # The job runs elevated, and there WebView2 started the app's browser without the
         # --remote-debugging-port from WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS (tools/cdp-diag.ps1).
+        # The policy holds one port, so both E2E steps below use 9333 (they run one at a time).
         run: pwsh -NoProfile -File tests/e2e-native/tools/ci-webview2-port.ps1 -Port 9333
       - name: Native E2E with the fake runtime
         run: >
@@ -94,7 +95,7 @@ jobs:
           --bridge "$env:CARGO_TARGET_DIR\debug\mutescroll-desktop-mcp.exe"
           --runtime none
           --work "$env:RUNNER_TEMP\e2e-work-none"
-          --cdp-port 9334
+          --cdp-port 9333
       - name: Upload screenshots, logs and reports
         if: always()
         uses: actions/upload-artifact@v4
