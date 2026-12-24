@@ -4,8 +4,8 @@ use msd_types::{CanonicalSegment, CanonicalTranscript, TimeQuality, UncertainSpa
 use serde_json::Value;
 
 use crate::merge::{
-    drop_empty, fill_end_times, job_id_from_name, map_speakers, repair_non_monotonic,
-    title_from_name,
+    drop_empty, fill_end_times, job_id_from_name, map_speakers, plausible_duration,
+    repair_non_monotonic, title_from_name,
 };
 
 pub fn looks_like_json(text: &str) -> bool {
@@ -118,7 +118,8 @@ fn from_transcription(
         .or_else(|| number_field(&metadata, "duration"))
         .or_else(|| number_field(transcription, "duration_s"))
         .or_else(|| number_field(transcription, "duration"))
-        .filter(|d| d.is_finite() && *d > 0.0);
+        .filter(|d| *d > 0.0)
+        .and_then(plausible_duration);
     fill_end_times(&mut transcript.segments, transcript.duration_s);
     transcript
 }
@@ -244,6 +245,24 @@ fn number_field(value: &Value, key: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_implausible_duration_is_ignored() {
+        use crate::merge::{plausible_duration, MAX_DURATION_S};
+        assert_eq!(plausible_duration(125.0), Some(125.0));
+        assert_eq!(plausible_duration(MAX_DURATION_S + 1.0), None);
+        assert_eq!(plausible_duration(-1.0), None);
+        assert_eq!(plausible_duration(f64::NAN), None);
+        for huge in ["1e308", "604801"] {
+            let raw = format!(
+                r#"{{"title":"T","metadata":{{"duration_seconds":{huge}}},"segments":[{{"start":1,"text":"Only line."}}]}}"#
+            );
+            let parsed = parse_json("t.json", &raw).expect("parses");
+            assert_eq!(parsed.duration_s, None, "{huge}");
+            // The last segment's end comes from its length, never from u64::MAX milliseconds.
+            assert!(parsed.segments[0].end_ms.unwrap() < 60_000, "{huge}");
+        }
+    }
 
     #[test]
     fn parses_export_json_segments() {

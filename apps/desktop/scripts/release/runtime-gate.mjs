@@ -265,6 +265,28 @@ export function cpuBackendModules(before) {
     .flatMap((r) => r.rest.join(",").split(",").map((m) => m.trim()).filter(Boolean));
 }
 
+/**
+ * Windows and compiler runtime DLLs whose own CPU dispatch reads the features Windows reports
+ * (IsProcessorFeaturePresent, shared memory), which Intel SDE cannot emulate: on the runner's
+ * AVX-512 Xeon, vcruntime140's memcpy takes its AVX path even under `-nhm`. On a real old CPU,
+ * Windows reports the real features. An illegal instruction there is SDE's view, not ours.
+ */
+export const SDE_HOST_DISPATCH_DLLS = new Set(["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "ucrtbase.dll", "ntdll.dll", "kernelbase.dll", "kernel32.dll"]);
+
+/**
+ * The chip-check errors in SDE's output (`-chip_check_die 0`: warn and continue):
+ * [{ chip, instruction, image }], image the DLL or exe base name ("(unknown)" without one).
+ */
+export function sdeChipErrors(log) {
+  const errors = [];
+  const re = /SDE-ERROR: Executed instruction not valid for specified chip \(([^)]+)\): \S+: ([^\r\n]+)(?:\r?\n\s*Image: ([^\r\n]+))?/g;
+  for (const m of String(log).matchAll(re)) {
+    const image = m[3] ? path.win32.basename(m[3].replace(/\+0x[0-9a-f]+\s*$/i, "").trim()) : "(unknown)";
+    errors.push({ chip: m[1], instruction: m[2].trim(), image });
+  }
+  return errors;
+}
+
 /** Runs one role. Returns { role, ok, detail, stderrTail, ms, cpuModules }. */
 export async function smokeRole(role, { exe, model, sde, sdeCpu, timeoutMs = 120000, env = {}, probeCpu = false }) {
   const before = probeCpu ? llamaServerPids() : new Set();
@@ -272,7 +294,9 @@ export async function smokeRole(role, { exe, model, sde, sdeCpu, timeoutMs = 120
   const key = `smoke-${Math.random().toString(36).slice(2)}`;
   const args = roleArgs(role, { model, port, key });
   const command = sde ? sde : exe;
-  const commandArgs = sde ? [`-${sdeCpu}`, "--", exe, ...args] : args;
+  // `-chip_check_die 0`: SDE reports an instruction the emulated chip lacks and goes on, so the
+  // gate can tell the runtime's own code from host-dispatched Windows code (SDE_HOST_DISPATCH_DLLS).
+  const commandArgs = sde ? [`-${sdeCpu}`, "-chip_check_die", "0", "--", exe, ...args] : args;
   const started = Date.now();
   // Like msd-runtime: the runtime's own folder is the working directory, the model an absolute path.
   const child = spawn(command, commandArgs, { cwd: path.dirname(exe), env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
@@ -377,6 +401,18 @@ async function main() {
       const r = await smokeRole(role, { exe, model, sde, sdeCpu, probeCpu: Boolean(expectCpu), timeoutMs: Number(arg("timeout-s", sde ? 900 : 120)) * 1000 });
       console.log(`${r.ok ? "PASS" : "FAIL"} ${role}${sde ? ` under SDE -${sdeCpu}` : ""}: ${r.detail} (${(r.ms / 1000).toFixed(1)} s)`);
       for (const line of r.stderrTail) console.log(`    ${line}`);
+      if (sde) {
+        // Any instruction the emulated chip lacks in the runtime's own files fails the gate.
+        const errors = sdeChipErrors(r.log);
+        const ours = errors.filter((e) => !SDE_HOST_DISPATCH_DLLS.has(e.image.toLowerCase()));
+        const host = errors.filter((e) => SDE_HOST_DISPATCH_DLLS.has(e.image.toLowerCase()));
+        if (host.length) console.log(`    NOTE ${host.length} SDE chip warning(s) in Windows runtime DLLs (host-dispatched): ${[...new Set(host.map((e) => `${e.image}: ${e.instruction}`))].slice(0, 3).join("; ")}`);
+        for (const e of ours.slice(0, 5)) console.log(`    SDE: ${e.image} executed ${e.instruction}, not valid on ${e.chip}`);
+        if (ours.length) {
+          console.log(`FAIL ${role}: ${ours.length} instruction(s) the ${sdeCpu} chip lacks in the runtime's own files`);
+          r.ok = false;
+        }
+      }
       if (r.ok && expectCpu) {
         // The loaded ggml-cpu-<variant>.dll (tasklist /m), not a log line: b13465 logs the backend
         // only at verbosity 4, and verbose logging under SDE trips a host-only vcruntime path.

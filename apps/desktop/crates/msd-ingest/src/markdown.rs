@@ -11,7 +11,7 @@ use msd_types::{CanonicalSegment, CanonicalTranscript, TimeQuality};
 
 use crate::merge::{
     drop_empty, fill_end_times, job_id_from_name, map_speakers, parse_timestamp_ms,
-    repair_non_monotonic, split_speaker_prefix, title_from_name,
+    plausible_duration, repair_non_monotonic, split_speaker_prefix, title_from_name,
 };
 
 const SOURCE_LABELS: &[(&str, &str, Option<&str>)] = &[
@@ -190,15 +190,19 @@ fn parse_copy_facts(line: &str, facts: &mut Facts) {
     }
 }
 
-/// `00:02:05`, `2:05`, `1:02:03` or `125s`.
+/// `00:02:05`, `2:05`, `1:02:03` or `125s`; `None` for anything that is not a plausible length
+/// (the fuzzer found `m * 60` overflowing on a huge minutes value).
 fn parse_duration(raw: &str) -> Option<f64> {
     let parts: Vec<&str> = raw.split(':').collect();
     let numbers: Option<Vec<u64>> = parts.iter().map(|p| p.trim().parse::<u64>().ok()).collect();
-    match numbers.as_deref() {
-        Some([m, s]) if *s < 60 => Some((m * 60 + s) as f64),
-        Some([h, m, s]) if *m < 60 && *s < 60 => Some((h * 3600 + m * 60 + s) as f64),
-        _ => raw.trim_end_matches('s').trim().parse().ok(),
-    }
+    let seconds = match numbers.as_deref() {
+        Some([m, s]) if *s < 60 => m.checked_mul(60)?.checked_add(*s)? as f64,
+        Some([h, m, s]) if *m < 60 && *s < 60 => {
+            h.checked_mul(3600)?.checked_add(m * 60 + s)? as f64
+        }
+        _ => raw.trim_end_matches('s').trim().parse::<f64>().ok()?,
+    };
+    plausible_duration(seconds)
 }
 
 /// English language names written by `Intl.DisplayNames(["en"])` back to ISO 639-1.
@@ -289,6 +293,24 @@ mod tests {
         assert_eq!(parsed.segments[1].speaker.as_deref(), Some("Speaker 1"));
         assert_eq!(parsed.segments[1].end_ms, Some(3_725_000));
         assert_eq!(parsed.format_rank, 3);
+    }
+
+    #[test]
+    fn an_implausible_duration_is_no_duration_and_never_panics() {
+        // The fuzzer's crash (desktop-linux, markdown_api): `m * 60` overflowed on its
+        // `duration 0444444444444444440:02`.
+        let bytes = include_bytes!("../tests/fixtures/fuzz-crashes/markdown_api-657e99dc.md");
+        let parsed = parse_markdown("crash.md", &String::from_utf8_lossy(bytes));
+        assert_eq!(parsed.duration_s, None);
+        assert_eq!(parse_duration("0444444444444444440:02"), None);
+        assert_eq!(parse_duration("18446744073709551615:00:00"), None);
+        assert_eq!(parse_duration("-5s"), None);
+        assert_eq!(parse_duration("NaN"), None);
+        assert_eq!(parse_duration("1e400s"), None);
+        assert_eq!(parse_duration("700000s"), None, "longer than a week");
+        assert_eq!(parse_duration("2:05"), Some(125.0));
+        assert_eq!(parse_duration("1:02:03"), Some(3723.0));
+        assert_eq!(parse_duration("125s"), Some(125.0));
     }
 
     #[test]

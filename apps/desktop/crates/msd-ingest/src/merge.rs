@@ -295,8 +295,19 @@ pub fn drop_empty(segments: Vec<CanonicalSegment>) -> (Vec<CanonicalSegment>, us
     (kept, dropped)
 }
 
+/// The longest length a transcript may declare: a week. A longer, negative or not-finite value
+/// (a damaged or hand-edited file) is no duration at all.
+pub const MAX_DURATION_S: f64 = 7.0 * 24.0 * 3600.0;
+
+/// `Some(seconds)` when `seconds` is a plausible transcript length (0 to [`MAX_DURATION_S`]).
+pub fn plausible_duration(seconds: f64) -> Option<f64> {
+    (seconds.is_finite() && (0.0..=MAX_DURATION_S).contains(&seconds)).then_some(seconds)
+}
+
 /// Fill missing end times from the next start, then duration, then chars/15.
 pub fn fill_end_times(segments: &mut [CanonicalSegment], duration_s: Option<f64>) {
+    // An implausible duration (1e308 would round to u64::MAX milliseconds) is ignored.
+    let duration_s = duration_s.and_then(plausible_duration);
     for i in 0..segments.len() {
         if segments[i].end_ms.is_some() {
             continue;

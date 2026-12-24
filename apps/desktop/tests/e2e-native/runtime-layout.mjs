@@ -6,10 +6,12 @@
 //   fake: msd-fake-llama-server.exe (crates/msd-runtime) as the installer's runtime copy next to
 //         the app, behind fake-runtime/launcher.exe padded to the pinned llama-server.exe size,
 //         every other pinned server file as a zero file of its pinned size, and model files of
-//         the manifest's sizes with the `.sha256` sidecars verification leaves. The app's startup
-//         checks (sizes, sidecars) pass, so it starts the fake server for embeddings and answers.
-//         The real hashes are never computed at startup for the installer copy; Verify and Repair
-//         would report this layout as damaged, which is what they should do.
+//         the manifest's sizes with the `.sha256` sidecars verification leaves, and the
+//         `state\runtime-verified.json` marker a verified install of this app version leaves
+//         (the app hashes the installer's copy once per version, then checks sizes only). The
+//         app's startup checks (marker, sizes, sidecars, `--version`) pass, so it starts the fake
+//         server for embeddings and answers. Verify and Repair would report this layout as
+//         damaged, which is what they should do.
 //   none: nothing (search-only mode; Ask shows the download state).
 import { copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { closeSync, ftruncateSync, openSync } from "node:fs";
@@ -45,6 +47,14 @@ export function readComponents(text = readFileSync(path.join(DESKTOP, "resources
 export function serverFiles() {
   const src = readFileSync(path.join(DESKTOP, "crates", "msd-components", "src", "server_files.rs"), "utf8");
   return [...src.matchAll(/file\(\s*"([^"]+)"\s*,\s*(\d+)\s*,\s*"([0-9a-f]{64})"\s*\)/g)].map((m) => ({ name: m[1], size: Number(m[2]) }));
+}
+
+/** The workspace version (`[workspace.package] version` in Cargo.toml): the app's version. */
+export function appVersion(text = readFileSync(path.join(DESKTOP, "Cargo.toml"), "utf8")) {
+  const table = text.slice(text.indexOf("[workspace.package]"));
+  const m = /\nversion\s*=\s*"([^"]+)"/.exec(table);
+  if (!m) throw new Error("Cargo.toml has no [workspace.package] version");
+  return m[1];
 }
 
 function sizedFile(file, size) {
@@ -103,6 +113,11 @@ export function layoutRuntime({ mode, appDir, dataRoot, components = process.env
     }
   }
   copyFileSync(fakeServer, path.join(dir, "msd-fake-llama-server.exe"));
+  // What a full hash of this copy under this app version leaves (msd-runtime models.rs
+  // VerifiedMarker: the app version and the installed folder as the app joins it).
+  const state = path.join(dataRoot, "state");
+  mkdirSync(state, { recursive: true });
+  writeFileSync(path.join(state, "runtime-verified.json"), JSON.stringify({ app_version: appVersion(), dir: path.resolve(dir) }, null, 2));
   for (const m of models) {
     const file = path.join(target, "models", m.file);
     sizedFile(file, m.size);

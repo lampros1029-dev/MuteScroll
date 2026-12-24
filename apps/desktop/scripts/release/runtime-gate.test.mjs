@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { compareVersions, peFileVersion, peImports, peLinkerVersion, vcRuntimeFloor } from "./peimports.mjs";
-import { dependencyGate, DESKTOP, flagsFromRust, helpFlags, isSystemDll, parseTasklist, roleArgs, serverFilesFromRust } from "./runtime-gate.mjs";
+import { dependencyGate, DESKTOP, flagsFromRust, helpFlags, isSystemDll, parseTasklist, roleArgs, SDE_HOST_DISPATCH_DLLS, sdeChipErrors, serverFilesFromRust } from "./runtime-gate.mjs";
 import { tinyGguf, tinyVocab } from "./tiny-gguf.mjs";
 
 /** A minimal PE32+ image: one section holding an import table and a delay-load table. */
@@ -166,6 +166,27 @@ function fakeVersioned(version, at = 0x40) {
   buf.writeUInt32LE(((c << 16) | d) >>> 0, at + 12);
   return buf;
 }
+
+test("SDE chip errors are read per image, and Windows runtime DLLs are host-dispatched", () => {
+  // Output seen on the windows-2025 runner (Xeon 8573C) under -nhm, plus a made-up one of ours.
+  const log = [
+    "TID 0 SDE-ERROR: Executed instruction not valid for specified chip (NEHALEM): 0x7ffde7adbbc7: vmovdqu ymm0, ymmword ptr [rdx]",
+    "Image: D:\\a\\_temp\\runtime\\VCRUNTIME140.dll+0x1bbc7",
+    "Function: __NLG_Return2",
+    "TID 3 SDE-ERROR: Executed instruction not valid for specified chip (NEHALEM): 0x7ffd00001234: vfmadd231ps ymm1, ymm2, ymm3",
+    "Image: D:\\a\\_temp\\runtime\\ggml-cpu-x64.dll+0x1234",
+    "TID 4 SDE-ERROR: Executed instruction not valid for specified chip (NEHALEM): 0x1000: vzeroupper",
+  ].join("\r\n");
+  const errors = sdeChipErrors(log);
+  assert.deepEqual(errors, [
+    { chip: "NEHALEM", instruction: "vmovdqu ymm0, ymmword ptr [rdx]", image: "VCRUNTIME140.dll" },
+    { chip: "NEHALEM", instruction: "vfmadd231ps ymm1, ymm2, ymm3", image: "ggml-cpu-x64.dll" },
+    { chip: "NEHALEM", instruction: "vzeroupper", image: "(unknown)" },
+  ]);
+  const ours = errors.filter((e) => !SDE_HOST_DISPATCH_DLLS.has(e.image.toLowerCase())).map((e) => e.image);
+  assert.deepEqual(ours, ["ggml-cpu-x64.dll", "(unknown)"], "the runtime's own code and code without an image fail the gate");
+  assert.deepEqual(sdeChipErrors("PASS chat"), []);
+});
 
 test("tasklist rows name the CPU backend each llama-server loaded", () => {
   const rows = parseTasklist('"llama-server.exe","35004","ggml-cpu-icelake.dll"\r\n"llama-server.exe","13836","ggml-cpu-sandybridge.dll"\r\nINFO: No tasks are running which match the specified criteria.\r\n');
