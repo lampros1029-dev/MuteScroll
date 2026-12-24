@@ -64,6 +64,14 @@ export interface DesktopComponent {
   readonly source: "github.com" | "huggingface.co";
   /** When the app needs it. */
   readonly neededFor: string;
+  /** The pinned build or model revision, as components.toml writes it (/desktop/notices). */
+  readonly version: string;
+  /** File name the app downloads. */
+  readonly file: string;
+  /** Where the licence (and, for a model, the model card) can be read. */
+  readonly licenseUrl: string;
+  /** Pinned download addresses, in the order the app tries them. */
+  readonly urls: readonly string[];
 }
 
 /**
@@ -81,6 +89,10 @@ export const DESKTOP_COMPONENTS: readonly DesktopComponent[] = [
     license: "MIT",
     source: "github.com",
     neededFor: "Meaning search and answers",
+    version: "b13465",
+    file: "llama-b13465-bin-win-vulkan-x64.zip",
+    licenseUrl: "https://github.com/ggml-org/llama.cpp/blob/b13465/LICENSE",
+    urls: ["https://github.com/ggml-org/llama.cpp/releases/download/b13465/llama-b13465-bin-win-vulkan-x64.zip"],
   },
   {
     id: "embed",
@@ -92,6 +104,12 @@ export const DESKTOP_COMPONENTS: readonly DesktopComponent[] = [
     license: "Apache-2.0",
     source: "huggingface.co",
     neededFor: "Meaning search",
+    version: "embeddinggemma-2 Q8_0 @ 6ea3e3a",
+    file: "embeddinggemma-2-Q8_0.gguf",
+    licenseUrl: "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF",
+    urls: [
+      "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/6ea3e3a309d12a4779cfda98b8c19800d2d5da71/embeddinggemma-2-Q8_0.gguf",
+    ],
   },
   {
     id: "answers",
@@ -103,6 +121,12 @@ export const DESKTOP_COMPONENTS: readonly DesktopComponent[] = [
     license: "Apache-2.0",
     source: "huggingface.co",
     neededFor: "Answers and summaries",
+    version: "Qwen3.5-2B Q4_K_M @ f6d5376",
+    file: "Qwen3.5-2B-Q4_K_M.gguf",
+    licenseUrl: "https://huggingface.co/Qwen/Qwen3.5-2B/blob/main/LICENSE",
+    urls: [
+      "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
+    ],
   },
 ];
 

@@ -1,4 +1,4 @@
-/* /desktop only. Site tokens from globals.css; the hero follows the homepage cinema stage. */
+/* /desktop and its beta, licence and notices pages. Site tokens from globals.css; the /desktop hero follows the homepage cinema stage. */
 
 .desktop-effort {
   color: #f6f2ea;
@@ -139,4 +139,89 @@
 
 .desktop-nowrap {
   white-space: nowrap;
+}
+
+/* ---------- /desktop/license and /desktop/notices ---------- */
+
+.desktop-legal-langs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  font-weight: 600;
+}
+
+.desktop-legal-langs a[aria-current="page"] {
+  color: var(--ink);
+  text-decoration: none;
+  border-bottom: 2px solid #ff8a5c;
+}
+
+.desktop-legal-text {
+  display: grid;
+  gap: 0.9rem;
+  min-width: 0;
+}
+
+.desktop-legal-text h2 {
+  margin-top: 1.5rem;
+}
+
+.desktop-legal-h3 {
+  margin-top: 0.75rem;
+  font-family: var(--sans);
+  font-size: 1.1rem;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.desktop-legal-title {
+  margin-top: 0.5rem;
+  margin-bottom: -0.5rem;
+  font-weight: 700;
+}
+
+.desktop-legal-quote {
+  margin: 0;
+  padding-left: 1rem;
+  border-left: 3px solid var(--rule);
+  color: var(--ink-soft);
+}
+
+.desktop-notice {
+  margin-top: 0.75rem;
+}
+
+.desktop-notice-urls {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.legal .desktop-notice-urls {
+  list-style: none;
+  padding-left: 0;
+}
+
+.desktop-notice-line {
+  display: block;
+}
+
+/* ---------- /desktop/beta ---------- */
+
+.desktop-beta {
+  display: grid;
+  gap: clamp(2.25rem, 5vw, 3.25rem);
+  max-width: 52rem;
+  min-width: 0;
+}
+
+.desktop-beta-section {
+  display: grid;
+  justify-items: start;
+  gap: 0.9rem;
+  min-width: 0;
+}
+
+.desktop-beta-section > .desktop-subhead {
+  margin-top: 1rem;
 }

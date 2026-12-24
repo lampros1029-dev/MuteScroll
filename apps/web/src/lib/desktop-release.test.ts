@@ -182,6 +182,7 @@ describe("components table", () => {
       .map((block) => {
         const field = (name: string) => new RegExp(`^${name}\\s*=\\s*"([^"]*)"`, "m").exec(block)?.[1];
         const size = /^size\s*=\s*(\d+)/m.exec(block)?.[1];
+        const urls = /^urls\s*=\s*\[([^\]]*)\]/m.exec(block)?.[1];
         return {
           id: field("id"),
           sizeBytes: size === undefined ? undefined : Number(size),
@@ -189,6 +190,10 @@ describe("components table", () => {
           license: field("license"),
           source: field("source"),
           madeFrom: field("model_name"),
+          version: field("version"),
+          file: field("file"),
+          licenseUrl: field("license_url"),
+          urls: urls === undefined ? undefined : [...urls.matchAll(/"([^"]*)"/g)].map((match) => match[1]),
         };
       });
   }
@@ -205,6 +210,11 @@ describe("components table", () => {
       expect(row?.license, `${component.id} license`).toBe(component.license);
       expect(row?.source, `${component.id} source`).toBe(component.source);
       if (row?.madeFrom !== undefined) expect(row.madeFrom, `${component.id} model`).toBe(component.madeFrom);
+      // The /desktop/notices rows.
+      expect(row?.version, `${component.id} version`).toBe(component.version);
+      expect(row?.file, `${component.id} file`).toBe(component.file);
+      expect(row?.licenseUrl, `${component.id} license_url`).toBe(component.licenseUrl);
+      expect(row?.urls, `${component.id} urls`).toEqual(component.urls);
     }
   });
 });

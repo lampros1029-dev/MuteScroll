@@ -202,15 +202,7 @@ export function DesktopView({ release, gate }: { readonly release: DesktopReleas
           </h2>
         </div>
         <VerifyBox release={release} />
-        <h3 className="section-title-small desktop-subhead">What Windows may show</h3>
-        <ul className="desktop-list">
-          <li>Your browser may say the file is not commonly downloaded. Open the download list and choose Keep.</li>
-          <li>
-            {release.signer === null
-              ? "This build is not code-signed yet, so Windows SmartScreen shows “Unknown publisher”. Check the SHA-256 first, then select More info and Run anyway."
-              : `Windows SmartScreen may ask before the first run. Check that the publisher reads ${release.signer}, then select More info and Run anyway.`}
-          </li>
-        </ul>
+        <WindowsWarnings release={release} />
       </section>
 
       <section id="privacy" className="section container" aria-labelledby="privacy-title">
@@ -303,7 +295,25 @@ function DownloadBlock({ release }: { readonly release: DesktopRelease }) {
   );
 }
 
-function VerifyBox({ release }: { readonly release: DesktopRelease }) {
+/** Browser and SmartScreen prompts before the first run. Shared with /desktop/beta. */
+export function WindowsWarnings({ release }: { readonly release: DesktopRelease }) {
+  return (
+    <>
+      <h3 className="section-title-small desktop-subhead">What Windows may show</h3>
+      <ul className="desktop-list">
+        <li>Your browser may say the file is not commonly downloaded. Open the download list and choose Keep.</li>
+        <li>
+          {release.signer === null
+            ? "This build is not code-signed yet, so Windows SmartScreen shows “Unknown publisher”. Check the SHA-256 first, then select More info and Run anyway."
+            : `Windows SmartScreen may ask before the first run. Check that the publisher reads ${release.signer}, then select More info and Run anyway.`}
+        </li>
+      </ul>
+    </>
+  );
+}
+
+/** SHA-256, publisher and the PowerShell check for a published installer. Shared with /desktop/beta. */
+export function VerifyBox({ release }: { readonly release: DesktopRelease }) {
   const installer = release.installer;
   if (installer === null) {
     return (
