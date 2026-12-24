@@ -42,6 +42,7 @@ import {
   sha256File,
   signCommandFor,
 } from "./lib.mjs";
+import { compareVersions, peFileVersion, peLinkerVersion, vcRuntimeFloor } from "./peimports.mjs";
 
 export function writeInstallerLicenses(desktopDir = DESKTOP_DIR) {
   const written = [];
@@ -147,7 +148,27 @@ async function stageRuntime(opt, component, stageRuntimeDir) {
     if (src && existsSync(src)) copyFileSync(src, path.join(stageRuntimeDir, dll));
     else missingVc.push(dll);
   }
-  return { dir: stageRuntimeDir, verified, missingVc, dropped };
+  // VC++ DLLs next to llama-server win over the PC's own copy, so an old one (the 14.29 redist a
+  // VS 2026 image also carries) crashes it on every PC: at least 14.40, and at least the newest
+  // MSVC toolset among the runtime files (runtime-gate.mjs deps applies the same rule).
+  const isVc = (n) => vc.some((d) => d.toLowerCase() === n.toLowerCase());
+  const vcFloor = vcRuntimeFloor(
+    readdirSync(stageRuntimeDir)
+      .filter((n) => /\.(exe|dll)$/i.test(n) && !isVc(n))
+      .map((n) => peLinkerVersion(readFileSync(path.join(stageRuntimeDir, n)))),
+  );
+  for (const dll of vc) {
+    const staged = path.join(stageRuntimeDir, dll);
+    if (!existsSync(staged)) continue;
+    const version = peFileVersion(readFileSync(staged));
+    if (!version || compareVersions(version, vcFloor) < 0) {
+      rmSync(staged);
+      throw new Error(
+        `${dll} ${version ?? "(no file version)"} from ${opt.vcRedistDir ?? stageRuntimeDir} is older than ${vcFloor}: llama-server would crash at start with it next to it. Pass the newest VC++ redist folder (scripts/release/find-vc-redist.ps1).`,
+      );
+    }
+  }
+  return { dir: stageRuntimeDir, verified, missingVc, dropped, vcFloor };
 }
 
 function stageBridge(opt, stageBinDir) {

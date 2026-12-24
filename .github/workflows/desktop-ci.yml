@@ -96,6 +96,8 @@ jobs:
         run: |
           npm ci --prefix ui
           npm run build --prefix ui
+      - name: Fetch crates (the supply-chain test reads cargo metadata offline)
+        run: cargo fetch --locked
       - name: Release script tests (templates, licences, workflow rules)
         run: node --test "scripts/release/*.test.mjs"
       - name: Format

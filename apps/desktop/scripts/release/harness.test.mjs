@@ -141,6 +141,16 @@ test("every desktop workflow keeps the Desktop path filter", () => {
     "foreach ($run in 1..4)",
   ]) assert.ok(suite.includes(step), `desktop-installer.yml: ${step}`);
   assert.ok(!/secrets\./.test(suite), "desktop-installer.yml reads no secret");
+  // vswhere lists the VC++ redist folders oldest first (14.29 on a VS 2026 image), and that copy
+  // next to llama-server.exe crashes it at start: every workflow takes find-vc-redist.ps1's newest.
+  for (const f of readdirSync(dir).filter((n) => /^desktop-.*\.yml$/.test(n))) {
+    const wf = readFileSync(path.join(dir, f), "utf8");
+    assert.ok(!/VC\\Redist\\MSVC/.test(wf), `${f}: finds the VC++ redist with find-vc-redist.ps1, not its own vswhere -find`);
+  }
+  for (const wf of [runtime, release, suite]) assert.match(wf, /scripts\/release\/find-vc-redist\.ps1/);
+  const finder = readFileSync(path.join(DESKTOP, "scripts", "release", "find-vc-redist.ps1"), "utf8");
+  assert.match(finder, /Sort-Object Version -Descending/, "the newest folder by file version");
+  assert.match(finder, /param\(\[string\]\$MinVersion = "14\.40"\)/);
   assert.ok(!/elevated\.ps1|second-user\.ps1/.test(suite), "the VM-only scripts stay off the runner");
 });
 

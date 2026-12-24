@@ -86,6 +86,60 @@ export function peImportsOfFile(file) {
   return peImports(readFileSync(file));
 }
 
+/**
+ * The file version in a PE's VS_FIXEDFILEINFO ("14.52.37029.0"), or null when it has none.
+ * Found by its signature 0xFEEF04BD, which the version resource puts on a 4-byte boundary.
+ */
+export function peFileVersion(buffer) {
+  const b = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  const sig = Buffer.from([0xbd, 0x04, 0xef, 0xfe]);
+  for (let at = b.indexOf(sig); at >= 0; at = b.indexOf(sig, at + 1)) {
+    if (at % 4 !== 0 || at + 16 > b.length) continue;
+    const ms = b.readUInt32LE(at + 8);
+    const ls = b.readUInt32LE(at + 12);
+    return `${ms >>> 16}.${ms & 0xffff}.${ls >>> 16}.${ls & 0xffff}`;
+  }
+  return null;
+}
+
+/** The linker version in a PE's optional header ("14.52"), or null for a file that is not a PE. */
+export function peLinkerVersion(buffer) {
+  const b = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  if (b.length < 0x40 || b.toString("latin1", 0, 2) !== "MZ") return null;
+  const pe = b.readUInt32LE(0x3c);
+  if (pe + 28 > b.length || b.toString("latin1", pe, pe + 4) !== "PE\0\0") return null;
+  return `${b[pe + 26]}.${b[pe + 27]}`;
+}
+
+/** Compares dotted numeric versions ("14.44.35211.0" < "14.52"); missing parts count as 0. */
+export function compareVersions(a, b) {
+  const x = String(a).split(".").map(Number);
+  const y = String(b).split(".").map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i += 1) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d) return d < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * The oldest VC++ runtime that may sit next to the runtime. An msvcp140.dll older than 14.40
+ * crashes binaries built with a newer toolset (0xC0000005 at the first std::mutex lock; seen with
+ * the 14.29 redist a VS 2026 image also carries), and Microsoft requires a redist at least as new
+ * as the newest toolset used. `linkerVersions` are the runtime files' PE linker versions: MSVC's
+ * link.exe writes 14.<toolset> (14.52), lld writes 14.0, so only minors of 10 and up count.
+ */
+export const VC_RUNTIME_MIN = "14.40";
+export function vcRuntimeFloor(linkerVersions) {
+  let floor = VC_RUNTIME_MIN;
+  for (const v of linkerVersions) {
+    if (!v) continue;
+    const [major, minor] = v.split(".").map(Number);
+    if (major === 14 && minor >= 10 && compareVersions(v, floor) > 0) floor = `${major}.${minor}`;
+  }
+  return floor;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const dir = process.argv[2];
   if (!dir) {

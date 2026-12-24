@@ -12,10 +12,10 @@
 // runtime can sit next to it without touching the build folder. Output: MSD_E2E_OUT (default
 // tests/e2e-native/out): report.json, screenshots, app logs.
 // Exit code 1 when a check fails.
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { newProcesses, processes, quitApp, startApp } from "./app.mjs";
-import { askInUi, connect, DESKTOP, installCspWatch, nav, OUT, waitChatReady } from "./lib.mjs";
+import { askInUi, connect, DESKTOP, installCspWatch, LOGS, nav, OUT, waitChatReady } from "./lib.mjs";
 import { mcpFlow } from "./mcp-client.mjs";
 import { makeProfile, realConfigState } from "./profile.mjs";
 import { layoutRuntime } from "./runtime-layout.mjs";
@@ -246,6 +246,16 @@ try {
   const realAfter = realConfigState();
   check("real assistant configs are unchanged", JSON.stringify(realAfter) === JSON.stringify(realBefore), realAfter.filter((x, i) => x !== realBefore[i]).join("; "));
   writeFileSync(path.join(OUT, `report-${mode}.json`), JSON.stringify({ mode, app: appExe, work, at: new Date().toISOString(), results }, null, 1));
+  // The app's own logs from the throw-away data root, before the work folder goes (a start that
+  // never shows its page leaves nothing on stdout).
+  const appLogs = path.join(env.MSD_DATA_ROOT, "logs");
+  if (existsSync(appLogs)) {
+    try {
+      cpSync(appLogs, path.join(LOGS, `data-root-${mode}`), { recursive: true });
+    } catch (err) {
+      console.log(`NOTE the app logs could not be copied (${err.code})`);
+    }
+  }
   if (!keep) {
     try {
       rmSync(work, { recursive: true, force: true, maxRetries: 30, retryDelay: 2000 });

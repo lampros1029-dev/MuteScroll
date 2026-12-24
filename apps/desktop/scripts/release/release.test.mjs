@@ -513,9 +513,38 @@ test("a release bundle refuses a runtime without the VC++ DLLs", async () => {
   const args = ["--stage", path.join(root, "stage"), "--target-dir", target, "--runtime-dir", runtime];
   const quiet = console.log;
   console.log = () => {};
+  // A file with a VS_FIXEDFILEINFO of this version, and a PE header with this linker version.
+  const versioned = (version) => {
+    const [a, b, c, d] = version.split(".").map(Number);
+    const buf = Buffer.alloc(0x80);
+    buf.write("MZ", 0, "latin1");
+    buf.writeUInt32LE(0xfeef04bd, 0x40);
+    buf.writeUInt32LE(((a << 16) | b) >>> 0, 0x48);
+    buf.writeUInt32LE(((c << 16) | d) >>> 0, 0x4c);
+    return buf;
+  };
+  const linkedWith = (major, minor) => {
+    const buf = Buffer.alloc(0x80);
+    buf.write("MZ", 0, "latin1");
+    buf.writeUInt32LE(0x40, 0x3c);
+    buf.write("PE\0\0", 0x40, "latin1");
+    buf[0x40 + 26] = major;
+    buf[0x40 + 27] = minor;
+    return buf;
+  };
+  const redistOf = (version) => {
+    for (const dll of ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]) writeFileSync(path.join(redist, dll), versioned(version));
+  };
   try {
     await assert.rejects(prepareBundle([...args, "--require-runtime"]), /VC\+\+ DLLs missing/);
-    for (const dll of ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]) writeFileSync(path.join(redist, dll), "MZ");
+    // The 14.29 redist a VS 2026 image also carries crashes llama-server (0xC0000005).
+    redistOf("14.29.30157.0");
+    await assert.rejects(prepareBundle([...args, "--require-runtime", "--vc-redist-dir", redist]), /14\.29\.30157\.0 .* older than 14\.40/);
+    // A runtime file linked by MSVC 14.52 raises the floor to that toolset.
+    writeFileSync(path.join(runtime, "ggml-vulkan.dll"), linkedWith(14, 52));
+    redistOf("14.44.35211.0");
+    await assert.rejects(prepareBundle([...args, "--require-runtime", "--vc-redist-dir", redist]), /older than 14\.52/);
+    redistOf("14.52.37029.0");
     await prepareBundle([...args, "--require-runtime", "--vc-redist-dir", redist]);
     const staged = readdirSync(path.join(root, "stage", "runtime"), { withFileTypes: true }).find((e) => e.isDirectory());
     for (const dll of ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]) {
@@ -639,7 +668,7 @@ test("release workflow runs only on manual dispatch, in the desktop-release envi
   assert.match(wf, /CARGO_TARGET_DIR: \$\{\{ github\.workspace \}\}\\apps\\desktop\\target/);
   assert.match(wf, /"--target-dir", "target"/);
   assert.match(wf, /\$global:LASTEXITCODE = 0/);
-  assert.match(wf, /vcruntime140_1\.dll" \|/, "vswhere -find looks for a file, not a folder");
+  assert.match(wf, /scripts\/release\/find-vc-redist\.ps1/, "the newest VC++ redist folder, never vswhere's first match");
   const ci = readFileSync(path.join(DESKTOP_DIR, "..", "..", ".github", "workflows", "desktop-ci.yml"), "utf8");
   assert.match(ci, /CARGO_TARGET_DIR: \$\{\{ github\.workspace \}\}\\apps\\desktop\\target/);
   assert.match(ci, /workspaces: apps\/desktop -> target/);

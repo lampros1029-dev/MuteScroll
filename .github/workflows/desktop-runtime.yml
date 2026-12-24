@@ -75,12 +75,11 @@ jobs:
         run: node scripts/release/runtime-gate.mjs deps --dir $env:MSD_RUNTIME_DIR --vcredist bundled
 
       - name: Dependency gate with the VC++ DLLs next to it (the shipped layout)
+        # The newest redist folder by file version: vswhere lists 14.29 first, and that copy makes
+        # llama-server crash at start (0xC0000005). The flag and smoke steps below run with these.
         run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $dll = & $vswhere -latest -products * -find "VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT\vcruntime140_1.dll" |
-            Where-Object { $_ -notmatch '\\onecore\\' } | Select-Object -First 1
-          if (-not $dll) { throw "VC++ redist DLLs not found" }
-          $crt = Split-Path -Parent $dll
+          $crt = pwsh -NoProfile -File scripts/release/find-vc-redist.ps1 | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0 -or -not $crt -or -not (Test-Path $crt)) { throw "no VC++ redist folder" }
           foreach ($name in "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll") { Copy-Item (Join-Path $crt $name) $env:MSD_RUNTIME_DIR }
           node scripts/release/runtime-gate.mjs deps --dir $env:MSD_RUNTIME_DIR --vcredist require
 

@@ -22,7 +22,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSyn
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { peImportsOfFile } from "./peimports.mjs";
+import { compareVersions, peFileVersion, peImportsOfFile, peLinkerVersion, vcRuntimeFloor } from "./peimports.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const DESKTOP = path.resolve(here, "../..");
@@ -120,9 +120,20 @@ export function isSystemDll(name) {
   return n.startsWith("api-ms-win-") || n.startsWith("ext-ms-win-") || SYSTEM_DLLS.has(n);
 }
 
+const readPe = (f, read) => {
+  try {
+    return read(readFileSync(f));
+  } catch {
+    return null;
+  }
+};
+
 /**
  * Classifies every import of every shipped file. `importsOf(file)` returns the DLL names a file
- * imports (tests pass a fake). Returns { ok, rows: [{ file, dll, kind }], problems: [string] }.
+ * imports (tests pass a fake). VC++ DLLs next to the runtime must be at least `vcFloor` (from the
+ * shipped files' linker versions, never below 14.40): an older msvcp140.dll there wins over the
+ * PC's own copy and crashes llama-server at start. `versionOf` and `linkerOf` read the files
+ * (tests pass fakes). Returns { ok, rows: [{ file, dll, kind }], problems: [string], vcFloor }.
  */
 export function dependencyGate({
   dir,
@@ -133,11 +144,22 @@ export function dependencyGate({
     return [...imports, ...delayImports];
   },
   listDir = readdirSync,
+  versionOf = (f) => readPe(f, peFileVersion),
+  linkerOf = (f) => readPe(f, peLinkerVersion),
 }) {
   const present = new Set(listDir(dir).map((f) => f.toLowerCase()));
   const shippedLower = new Set(shipped.map((f) => f.toLowerCase()));
   const rows = [];
   const problems = [];
+  const vcFloor = vcRuntimeFloor(shipped.filter((f) => present.has(f.toLowerCase())).map((f) => linkerOf(path.join(dir, f))));
+  for (const name of listDir(dir)) {
+    if (!VC_RUNTIME.has(name.toLowerCase())) continue;
+    const version = versionOf(path.join(dir, name));
+    if (!version) problems.push(`${name} next to the runtime has no file version, so it cannot be checked against ${vcFloor}`);
+    else if (compareVersions(version, vcFloor) < 0) {
+      problems.push(`${name} next to the runtime is ${version}, older than ${vcFloor}: llama-server would crash at start (0xC0000005). Take the newest VC++ redist folder (scripts/release/find-vc-redist.ps1).`);
+    }
+  }
   for (const file of shipped) {
     if (!present.has(file.toLowerCase())) {
       problems.push(`${file}: missing from ${dir}`);
@@ -163,7 +185,7 @@ export function dependencyGate({
       }
     }
   }
-  return { ok: problems.length === 0, rows, problems };
+  return { ok: problems.length === 0, rows, problems, vcFloor };
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +296,7 @@ async function main() {
     const byKind = {};
     for (const r of result.rows) byKind[r.kind] = (byKind[r.kind] ?? new Set()).add(r.dll.toLowerCase());
     for (const [kind, dlls] of Object.entries(byKind)) console.log(`${kind}: ${[...dlls].sort().join(", ")}`);
+    console.log(`vc-runtime floor for DLLs next to it: ${result.vcFloor}`);
     for (const p of result.problems) console.error(`FAIL ${p}`);
     console.log(result.ok ? `deps: ok (${shipped.length} server files, ${result.rows.length} imports)` : `deps: ${result.problems.length} problem(s)`);
     return result.ok;

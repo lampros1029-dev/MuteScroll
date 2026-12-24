@@ -74,15 +74,11 @@ jobs:
           "MSD_RUNTIME_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Find the VC++ runtime DLLs for llama-server.exe
+        # The newest redist folder by file version, never vswhere's first match (14.29, which
+        # makes llama-server crash at start); prepare-bundle refuses an older copy.
         run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $dll = & $vswhere -latest -products * -find "VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT\vcruntime140_1.dll" |
-            Where-Object { $_ -notmatch '\\onecore\\' } | Select-Object -First 1
-          if (-not $dll) { throw "VC++ redist DLLs not found" }
-          $crt = Split-Path -Parent $dll
-          foreach ($name in "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll") {
-            if (-not (Test-Path (Join-Path $crt $name))) { throw "$name missing in $crt" }
-          }
+          $crt = pwsh -NoProfile -File scripts/release/find-vc-redist.ps1 | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0 -or -not $crt -or -not (Test-Path $crt)) { throw "no VC++ redist folder" }
           "MSD_VC_REDIST=$crt" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build the installer N from this commit (unsigned, with the VC++ DLLs)

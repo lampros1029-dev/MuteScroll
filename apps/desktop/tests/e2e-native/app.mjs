@@ -2,6 +2,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { openSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { LOGS } from "./lib.mjs";
 
 /** Image names of the processes a run may leave behind. */
@@ -54,8 +55,17 @@ export async function startApp({ exe, env, cdpPort, args = [], tag = "run", read
     }
   }, readyMs);
   if (!ready) {
+    // A native dialog of the app's own (a start problem) can hold the window back: photograph that
+    // dialog only and read its texts (tools/dialog-shot.ps1), so the report says what it was.
+    const shot = spawnSync(
+      "powershell",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(path.dirname(fileURLToPath(import.meta.url)), "tools", "dialog-shot.ps1"),
+        "-AppPid", String(child.pid), "-Out", path.join(LOGS, `start-dialog-${tag}-${stamp}.png`), "-TimeoutSec", "3"],
+      { encoding: "utf8", windowsHide: true, timeout: 60000 },
+    );
+    const dialog = (shot.stdout || "").trim().split(/\r?\n/).pop() || "";
     child.kill();
-    throw new Error(`no tauri.localhost page on CDP port ${cdpPort} within ${readyMs / 1000} s`);
+    throw new Error(`no tauri.localhost page on CDP port ${cdpPort} within ${readyMs / 1000} s; app dialog: ${dialog || "(none read)"}`);
   }
   return child;
 }

@@ -106,6 +106,9 @@ jobs:
           npm ci --prefix ui
           npm run build --prefix ui
 
+      - name: Fetch crates (the supply-chain test reads cargo metadata offline)
+        run: cargo fetch --locked
+
       - name: Release tests (template drift, licences, config)
         run: node --test "scripts/release/*.test.mjs"
 
@@ -123,17 +126,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "app build failed" }
 
       - name: Find the VC++ runtime DLLs for llama-server.exe
+        # The newest redist folder by file version, never vswhere's first match: the 14.29 copy
+        # a VS 2026 image also carries makes llama-server crash at start on every PC.
         run: |
-          # vswhere -find matches files: find the DLL and take its folder.
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $dll = & $vswhere -latest -products * -find "VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT\vcruntime140_1.dll" |
-            Where-Object { $_ -notmatch '\\onecore\\' } | Select-Object -First 1
-          if (-not $dll) { throw "VC++ redist DLLs not found" }
-          $crt = Split-Path -Parent $dll
-          foreach ($name in "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll") {
-            if (-not (Test-Path (Join-Path $crt $name))) { throw "$name missing in $crt" }
-          }
-          Write-Host "VC++ redist: $crt"
+          $crt = pwsh -NoProfile -File scripts/release/find-vc-redist.ps1 | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0 -or -not $crt -or -not (Test-Path $crt)) { throw "no VC++ redist folder" }
           "MSD_VC_REDIST=$crt" >> $env:GITHUB_ENV
 
       - name: Prepare the bundle (runtime, bridge, overlay)

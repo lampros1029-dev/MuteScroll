@@ -1,9 +1,9 @@
 // node --test scripts/release/runtime-gate.test.mjs
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { peImports } from "./peimports.mjs";
+import { compareVersions, peFileVersion, peImports, peLinkerVersion, vcRuntimeFloor } from "./peimports.mjs";
 import { dependencyGate, DESKTOP, flagsFromRust, helpFlags, isSystemDll, roleArgs, serverFilesFromRust } from "./runtime-gate.mjs";
 import { tinyGguf, tinyVocab } from "./tiny-gguf.mjs";
 
@@ -115,6 +115,7 @@ test("the dependency gate classifies every import", () => {
   const dir = path.join(DESKTOP, "scripts", "release"); // any folder; the gate only needs the names below
   const shipped = Object.keys(imports);
   const fakeDir = { ls: [...shipped, "vcruntime140.dll"] };
+  const fake = { versions: { "vcruntime140.dll": "14.52.37029.0" }, linkers: { "ggml-vulkan.dll": "14.52" } };
   const run = (vcredist, extra = {}) =>
     dependencyGate({
       dir,
@@ -122,11 +123,28 @@ test("the dependency gate classifies every import", () => {
       vcredist,
       importsOf: (file) => ({ ...imports, ...extra })[path.basename(file)] ?? [],
       listDir: () => fakeDir.ls,
+      versionOf: (file) => fake.versions[path.basename(file)] ?? null,
+      linkerOf: (file) => fake.linkers[path.basename(file)] ?? "14.0",
     });
   assert.equal(isSystemDll("API-MS-WIN-CRT-HEAP-L1-1-0.DLL"), true);
   assert.equal(isSystemDll("msvcp140.dll"), false);
   assert.deepEqual(run("bundled").problems, []);
   assert.deepEqual(run("require").problems, [], "vcruntime140.dll is next to it");
+  assert.equal(run("require").vcFloor, "14.52", "the newest MSVC toolset among the server files");
+  // An old VC++ DLL next to the runtime wins over the PC's copy and crashes llama-server.
+  fake.versions["vcruntime140.dll"] = "14.29.30157.0";
+  assert.match(run("require").problems.join("\n"), /vcruntime140\.dll next to the runtime is 14\.29\.30157\.0, older than 14\.52/);
+  fake.versions["vcruntime140.dll"] = "14.44.35211.0";
+  assert.match(run("bundled").problems.join("\n"), /older than 14\.52/, "Microsoft: a redist at least as new as the toolset");
+  fake.linkers = {}; // only lld-linked files (14.0): the 14.40 floor
+  assert.equal(run("require").vcFloor, "14.40");
+  assert.deepEqual(run("require").problems, []);
+  fake.versions["vcruntime140.dll"] = "14.38.33135.0";
+  assert.match(run("require").problems.join("\n"), /older than 14\.40/);
+  delete fake.versions["vcruntime140.dll"];
+  assert.match(run("require").problems.join("\n"), /has no file version/);
+  fake.versions["vcruntime140.dll"] = "14.52.37029.0";
+  fake.linkers = { "ggml-vulkan.dll": "14.52" };
   fakeDir.ls = [...shipped];
   assert.match(run("require").problems.join("\n"), /VCRUNTIME140\.dll, which is neither/);
   assert.match(run("bundled", { "ggml.dll": ["vulkan-1.dll"] }).problems.join("\n"), /ggml\.dll imports vulkan-1\.dll/, "only ggml-vulkan may need the driver DLL");
@@ -135,6 +153,40 @@ test("the dependency gate classifies every import", () => {
   assert.match(run("bundled", { "ggml.dll": ["llama-common.dll"] }).problems.join("\n"), /not a pinned server file/);
   fakeDir.ls = shipped.filter((f) => f !== "ggml.dll");
   assert.match(run("bundled").problems.join("\n"), /ggml\.dll: missing/);
+});
+
+/** A buffer holding a VS_FIXEDFILEINFO with this file version (the rest is padding). */
+function fakeVersioned(version, at = 0x40) {
+  const [a, b, c, d] = version.split(".").map(Number);
+  const buf = Buffer.alloc(at + 64);
+  buf.write("MZ", 0, "latin1");
+  buf.writeUInt32LE(0xfeef04bd, at);
+  buf.writeUInt32LE(0x00010000, at + 4);
+  buf.writeUInt32LE(((a << 16) | b) >>> 0, at + 8);
+  buf.writeUInt32LE(((c << 16) | d) >>> 0, at + 12);
+  return buf;
+}
+
+test("PE file and linker versions, and the VC++ runtime floor", () => {
+  assert.equal(peFileVersion(fakeVersioned("14.52.37029.0")), "14.52.37029.0");
+  const unaligned = fakeVersioned("14.44.35211.0");
+  unaligned.writeUInt32LE(0xfeef04bd, 0x21);
+  assert.equal(peFileVersion(unaligned), "14.44.35211.0", "an unaligned signature is skipped");
+  assert.equal(peFileVersion(Buffer.from("MZ no version")), null);
+  assert.equal(peLinkerVersion(Buffer.from("not a PE")), null);
+  assert.equal(compareVersions("14.29.30157.0", "14.40"), -1);
+  assert.equal(compareVersions("14.52.37029.0", "14.52"), 1);
+  assert.equal(compareVersions("14.40", "14.40.0.0"), 0);
+  assert.equal(vcRuntimeFloor(["14.0", null, "14.0"]), "14.40", "lld writes 14.0");
+  assert.equal(vcRuntimeFloor(["14.0", "14.52", "14.44"]), "14.52");
+  assert.equal(vcRuntimeFloor(["14.38"]), "14.40", "never below the std::mutex floor");
+  // The real files when this PC has them (the dev PC; CI has the System32 copies).
+  for (const f of ["C:\\Windows\\System32\\msvcp140.dll", "C:\\Windows\\System32\\vcruntime140.dll"]) {
+    if (!existsSync(f)) continue;
+    const bytes = readFileSync(f);
+    assert.match(peFileVersion(bytes) ?? "", /^14\.\d+\.\d+\.\d+$/, f);
+    assert.match(peLinkerVersion(bytes) ?? "", /^14\.\d+$/, f);
+  }
 });
 
 test("the tiny GGUF has the header, keys and tensors llama.cpp reads", () => {
