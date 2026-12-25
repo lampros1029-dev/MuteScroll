@@ -27,9 +27,9 @@ use tauri::{AppHandle, Emitter, Runtime};
 
 pub const PRIMARY_ENDPOINT: &str = "https://mutescroll.xyz/desktop/latest.json";
 pub const FALLBACK_ENDPOINT: &str =
-    "https://github.com/lampros1029-dev/MuteScroll/releases/latest/download/latest.json";
+    "https://github.com/lampros1029-dev/MuteScroll-Desktop/releases/latest/download/latest.json";
 /// Where "Reinstall previous version" sends people when no older installer was kept.
-pub const RELEASES_PAGE: &str = "https://github.com/lampros1029-dev/MuteScroll/releases";
+pub const RELEASES_PAGE: &str = "https://github.com/lampros1029-dev/MuteScroll-Desktop/releases";
 /// The GitHub copy is consulted only after the primary feed failed for this long.
 pub const FALLBACK_AFTER_SECS: u64 = 7 * 24 * 3600;
 pub const CHECK_EVERY_SECS: u64 = 24 * 3600;

@@ -79,7 +79,7 @@ export function bannerKind(status: UpdateStatus | null): "blocked" | "ready" | n
 }
 
 /** The app's releases page (the same page Repair opens). */
-export const RELEASES_URL = "https://github.com/lampros1029-dev/MuteScroll/releases";
+export const RELEASES_URL = "https://github.com/lampros1029-dev/MuteScroll-Desktop/releases";
 
 /**
  * What a blocked version's banner offers (UX3-03): Install now only once the fixed version is

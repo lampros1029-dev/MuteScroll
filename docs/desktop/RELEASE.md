@@ -1,6 +1,6 @@
 # MuteScroll Desktop: installer, updater and release pipeline
 
-Lane L7 `package`, 23 December 2026. Plan: `ULTRAPLAN.md` §7 (packaging), §8.4 (notices), §9.1 (installer rows). Operator gates that still hold: D5 (no certificate is bought), D16 (the two signing keys exist since 24 December 2026, private halves only with the operator; the `desktop-release` environment does not exist yet), D24 (Greek strings need the operator's review), D30 (counsel reviews the EULA).
+Lane L7 `package`, 23 December 2026. Plan: `ULTRAPLAN.md` §7 (packaging), §8.4 (notices), §9.1 (installer rows). Operator gates that still hold: D5 (no certificate is bought), D16 (the two signing keys exist since 24 December 2026, private halves only with the operator; the updater secrets are repository secrets, without an environment, since 25 December 2026), D24 (Greek strings need the operator's review), D30 (counsel reviews the EULA).
 
 ## Files
 
@@ -16,7 +16,7 @@ Lane L7 `package`, 23 December 2026. Plan: `ULTRAPLAN.md` §7 (packaging), §8.4
 | `apps/desktop/resources/legal/eula.{en,el}.md` | EULA bundled in the app: the Required Notice, the PolyForm Noncommercial 1.0.0 text, the trademark and third-party notes. The Greek file adds a Greek summary and keeps the English text as the official text. |
 | `apps/desktop/scripts/release/` | `lib.mjs` (helpers), `prepare-bundle.mjs`, `third-party-notices.mjs`, `fetch-runtime.mjs`, `release-assets.mjs`, `build-installer.ps1`, `smoke-install.ps1`, `sign.ps1`, `verify-signatures.ps1`, `make-installer-art.py`, `runtime-gate.mjs`, `peimports.mjs`, `tiny-gguf.mjs`, and the `*.test.mjs` files. Build machines only: the app never runs PowerShell. |
 | `apps/desktop/tests/`, `apps/desktop/fuzz/`, `apps/desktop/deny.toml` | Native E2E, MCP conformance, installer and soak tests; cargo-fuzz targets; cargo-deny configuration (section "Gates, harnesses and test workflows"). |
-| `.github/workflows/desktop-release.yml` | Manual-dispatch release build in the `desktop-release` environment. |
+| `.github/workflows/desktop-release.yml` | Manual-dispatch release build (artifact only). |
 
 ## What the installer does
 
@@ -90,9 +90,17 @@ Tauri names the installer after `productName` (`MuteScroll Desktop_<v>_x64-setup
 
 ## Release in CI (`desktop-release.yml`)
 
-Manual dispatch only, with the tag (`desktop-vX.Y.Z`, `-rc.N`, `-beta.N`) and a `draft_release` switch. Checks that the tag matches the app version and, for a draft release, that the tag is on `main` (Phase 9 todo 6). Then: UI build, release tests, the runtime zip from `components.toml` with its SHA-256 checked (`fetch-runtime.mjs`), cargo release builds with JSON messages, the VC++ runtime DLLs from the runner's VS redist folder next to `llama-server.exe`, the notices and licence gate, `prepare-bundle.mjs`, `tauri build`, SHA256SUMS, `npm sbom` for the UI, an artifact attestation, the artifact upload, and with `draft_release` a **draft** GitHub release (pre-releases with `--prerelease --latest=false`, §7.4), followed by the "latest" guard, which reports the tag `releases/latest` resolves to and warns when it is not a `desktop-v*` app release. The workflow never publishes. After the manual publish (Phase 11, its own operator YES), run the same guard by hand: `gh api repos/lampros1029-dev/MuteScroll/releases/latest --jq .tag_name` must start with `desktop-v`, and every non-app release on this repo must be created with `--latest=false`.
+Manual dispatch only, with the tag (`desktop-vX.Y.Z`, `-rc.N`, `-beta.N`). Checks that the tag matches the app version and, when the updater key is present, that the tag is on `main` (Phase 9 todo 6). Then: UI build, release tests, the runtime zip from `components.toml` with its SHA-256 checked (`fetch-runtime.mjs`), cargo release builds with JSON messages, the VC++ runtime DLLs from the runner's VS redist folder next to `llama-server.exe`, the notices and licence gate, `prepare-bundle.mjs`, `tauri build`, SHA256SUMS, `npm sbom` for the UI, an artifact attestation (only while the repository is public: GitHub has none for private repositories outside Enterprise Cloud) and the artifact upload. The workflow makes no release.
 
-Secrets and variables the operator enters in the `desktop-release` environment (D16, not created yet):
+### Releasing to the downloads repository
+
+Decided 25 December 2026: the code repository goes private, and installers, the fallback feed and later the models mirror live in the public repository `lampros1029-dev/MuteScroll-Desktop`. It never gets source code. After the build, and with the operator's own YES for publishing (Phase 11):
+
+1. Download the run's artifact and check the files against `SHA256SUMS`.
+2. Create a draft there: `gh release create desktop-vX.Y.Z --repo lampros1029-dev/MuteScroll-Desktop --draft --title "MuteScroll Desktop X.Y.Z" <files>`. Add `--prerelease --latest=false` for `-rc.N` and `-beta.N` (§7.4).
+3. Publish the draft, then run the "latest" guard: `gh api repos/lampros1029-dev/MuteScroll-Desktop/releases/latest --jq .tag_name` must start with `desktop-v`. Every non-app release there is created with `--latest=false`.
+
+Repository secrets and variables on the code repository (D16). They are not in an environment, because a private repository on a free plan has no environments or required reviewers:
 
 | Name | Kind | Used for |
 |---|---|---|
@@ -134,7 +142,7 @@ Results on this PC (24 Dec, wave 3):
 - Installer tests with 0.1.0 (the 01:15 build) and 0.1.1 (the 09:51 build), built with `build-versions.ps1` (tree unchanged): `silent.ps1` 20/20, `uninstall-keep-data.ps1` 21/21, `downgrade.ps1` 17/17 (the older app reads the library the newer one wrote), `upgrade-locked.ps1` 24/25: the held bridge survives the upgrade, is swapped by rename into `bin\old`, its session keeps working against N without a new initialize, and the next start clears `bin\old`; **but the held bridge starts the app (`--headless`) while the installer is still copying files** (2 of 4 runs; in 1 of 4 the installer exited with code 2 and N was not installed). The fix needs the installer and the bridge together (a `Local\MuteScrollDesktopSetup` mutex the bridge waits on); see the wave-3 contract notes. `elevated.ps1` and `second-user.ps1` are written for the test VMs (R3-B8).
 ## Updater
 
-`plugins.updater`: primary `https://mutescroll.xyz/desktop/latest.json`, fallback `https://github.com/lampros1029-dev/MuteScroll/releases/latest/download/latest.json`, `windows.installMode: passive`, `requireSignedVersion: true` (rejects an old signed build announced under a newer version). `pubkey` is the placeholder `MINISIGN_PUBLIC_KEY_PENDING_OPERATOR_D16`, so no update can verify and none installs. `createUpdaterArtifacts` stays `false`; the release overlay turns it on and sets the real key only when `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_UPDATER_PUBKEY` exist. Keys are not generated by any agent (D16). The rollout bucket, the 7-day fallback rule and the kill switches (§7.5) belong to `src-tauri/src/update.rs` (lane L5) and `apps/web` (lane L8).
+`plugins.updater`: primary `https://mutescroll.xyz/desktop/latest.json`, fallback `https://github.com/lampros1029-dev/MuteScroll-Desktop/releases/latest/download/latest.json`, `windows.installMode: passive`, `requireSignedVersion: true` (rejects an old signed build announced under a newer version). `pubkey` is the placeholder `MINISIGN_PUBLIC_KEY_PENDING_OPERATOR_D16`, so no update can verify and none installs. `createUpdaterArtifacts` stays `false`; the release overlay turns it on and sets the real key only when `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_UPDATER_PUBKEY` exist. Keys are not generated by any agent (D16). The rollout bucket, the 7-day fallback rule and the kill switches (§7.5) belong to `src-tauri/src/update.rs` (lane L5) and `apps/web` (lane L8).
 
 ## Blocking a bad version (`components.json`)
 

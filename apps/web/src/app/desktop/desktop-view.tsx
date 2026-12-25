@@ -5,7 +5,6 @@ import { CopyButton } from "../../components/copy-button";
 import {
   componentsTotalBytes,
   DESKTOP_COMPONENTS,
-  DESKTOP_REPO_URL,
   DESKTOP_REQUIREMENTS,
   formatBytes,
   formatReleaseDate,
@@ -246,8 +245,7 @@ export function DesktopView({ release, gate }: { readonly release: DesktopReleas
           ))}
         </div>
         <p className="fine-print desktop-license">
-          Licence: <a href={LICENSE_URL}>PolyForm Noncommercial License 1.0.0</a>. Source code:{" "}
-          <a href={DESKTOP_REPO_URL}>GitHub</a>.
+          Licence: <a href={LICENSE_URL}>PolyForm Noncommercial License 1.0.0</a>.
         </p>
       </section>
 

@@ -39,10 +39,10 @@ pub fn allowed_url(raw: &str) -> Result<String, String> {
     // The app's own release pages (update notes, "Reinstall previous version"), nothing else
     // on that host.
     let own_releases = host == "github.com"
-        && (url.path() == "/lampros1029-dev/MuteScroll/releases"
+        && (url.path() == "/lampros1029-dev/MuteScroll-Desktop/releases"
             || url
                 .path()
-                .starts_with("/lampros1029-dev/MuteScroll/releases/"));
+                .starts_with("/lampros1029-dev/MuteScroll-Desktop/releases/"));
     if own_site || own_releases || msd_export::has_seek_form(url.as_str()) {
         Ok(url.to_string())
     } else {
@@ -110,12 +110,14 @@ mod tests {
         // The app's own release pages, and nothing else on github.com.
         assert!(allowed_url(crate::update::RELEASES_PAGE).is_ok());
         assert!(allowed_url(
-            "https://github.com/lampros1029-dev/MuteScroll/releases/tag/desktop-v0.2.0"
+            "https://github.com/lampros1029-dev/MuteScroll-Desktop/releases/tag/desktop-v0.2.0"
         )
         .is_ok());
         for bad in [
-            "https://github.com/lampros1029-dev/MuteScroll",
-            "https://github.com/lampros1029-dev/MuteScroll/releasesX",
+            "https://github.com/lampros1029-dev/MuteScroll-Desktop",
+            "https://github.com/lampros1029-dev/MuteScroll-Desktop/releasesX",
+            // the code repository is private and is not the downloads repository
+            "https://github.com/lampros1029-dev/MuteScroll/releases",
             "https://github.com/someone/else/releases",
             "http://mutescroll.xyz/",
             "https://mutescroll.xyz.evil.example/",

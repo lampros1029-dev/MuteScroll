@@ -208,7 +208,7 @@ mod tests {
             "components": [{
                 "id": embed.id,
                 "version": embed.version,
-                "urls": ["https://github.com/lampros1029-dev/MuteScroll/releases/download/m/x.gguf"]
+                "urls": ["https://github.com/lampros1029-dev/MuteScroll-Desktop/releases/download/m/x.gguf"]
             }],
             "gpu_denylist": [{ "vendor_id": 0x8086, "driver_lt": "31.0.101.6000" }]
         }))

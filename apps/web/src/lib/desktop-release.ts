@@ -10,7 +10,8 @@
  */
 
 /** GitHub repository that hosts the installer, the runtime and the model mirror (D7). */
-export const DESKTOP_REPO_URL = "https://github.com/lampros1029-dev/MuteScroll";
+/** The public downloads repository (installers and update files, no source code). */
+export const DESKTOP_REPO_URL = "https://github.com/lampros1029-dev/MuteScroll-Desktop";
 
 /** File types the desktop app imports. Kept apart from `lib/upload.ts`, which lists web upload formats. */
 export const DESKTOP_IMPORT_FORMATS_LABEL = "TXT, Markdown, SRT, VTT, JSON and DOCX";

@@ -26,7 +26,7 @@ Full comparison: `docs/desktop/signing-options-2026-12.md`.
 2. Choose **1 Year $129.00**. Skip expedited validation (+$599). Skip YubiKey.
 3. Add **eSigner Cloud Signing**. Prefer the **annual Tier 1** after the free 30 days: $180/year, 240 signings. Monthly Tier 1 is $20 for only 20 signings and is too small for one PE set.
 4. Complete identity validation on SSL.com’s site. Standard listing is 3–5 days after a complete submission and callback; allow days to weeks.
-5. After issuance, enrol the certificate in eSigner. Store eSigner credentials in gitignored `.secrets` and in the GitHub environment used by `desktop-release.yml`. Never commit them.
+5. After issuance, enrol the certificate in eSigner. Store eSigner credentials in gitignored `.secrets` and in the GitHub repository secrets used by `desktop-release.yml`. Never commit them.
 
 ## While validation is pending
 

@@ -1,8 +1,8 @@
 # Signs one or more files with signtool and the SSL.com eSigner Cloud Key Adapter (ULTRAPLAN 7.3).
 # Build machines only (CI `desktop-release` job); the app never runs PowerShell.
 #
-# Not usable until the operator buys the certificate (D5) and enters the secrets in the
-# `desktop-release` environment (D16). Until then the release workflow skips every signing step.
+# Not usable until the operator buys the certificate (D5) and enters them as
+# repository secrets (D16). Until then the release workflow skips every signing step.
 # Tauri calls this once per binary through bundle.windows.signCommand (%1 = file), including the
 # uninstaller through the template's !uninstfinalize.
 #

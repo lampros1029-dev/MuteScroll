@@ -1,10 +1,12 @@
 name: Desktop release
 
 # MuteScroll Desktop installer build (docs/desktop/RELEASE.md, ULTRAPLAN 7.3-7.5, Phase 9).
-# Manual dispatch only: never on push, pull request or schedule. The job runs in the
-# `desktop-release` environment, which the operator creates with themselves as required
-# reviewer and fills with the secrets (D16). While a secret is absent its step is skipped, so
-# the job still builds an unsigned installer artifact for testing. No step deploys anything.
+# Manual dispatch only: never on push, pull request or schedule. The two updater secrets are
+# repository secrets: a private repository on a free plan has no environments, so a build that
+# holds the key needs a tag on main instead. While a secret is absent its step is skipped, so the
+# job still builds an unsigned installer artifact for testing. No step deploys or releases
+# anything: the operator makes the release by hand in the public downloads repository
+# (lampros1029-dev/MuteScroll-Desktop, docs/desktop/RELEASE.md).
 on:
   workflow_dispatch:
     inputs:
@@ -12,11 +14,6 @@ on:
         description: "Release tag: desktop-vX.Y.Z, desktop-vX.Y.Z-rc.N or desktop-vX.Y.Z-beta.N"
         required: true
         type: string
-      draft_release:
-        description: "Create the draft GitHub release (the tag must be on a main commit)"
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -28,10 +25,9 @@ concurrency:
 jobs:
   installer:
     runs-on: windows-2025
-    environment: desktop-release
     timeout-minutes: 150
     permissions:
-      contents: write # draft release only
+      contents: read
       id-token: write # artifact attestation
       attestations: write
     defaults:
@@ -59,6 +55,8 @@ jobs:
           "MSD_SIGN_LOG=$env:RUNNER_TEMP\msd-signatures.log" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Check the tag and version
+        env:
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           if ($env:RELEASE_TAG -notmatch '^desktop-v(\d+\.\d+\.\d+(-(rc|beta)\.\d+)?)$') { throw "Tag must look like desktop-v1.2.3, -rc.N or -beta.N" }
           $version = $Matches[1]
@@ -69,8 +67,8 @@ jobs:
           $onMain = $LASTEXITCODE -eq 0
           # The pwsh step ends with the last native exit code: a tag off main is not a failure.
           $global:LASTEXITCODE = 0
-          if ("${{ inputs.draft_release }}" -eq "true" -and -not $onMain) { throw "A draft release needs the tag on a main commit (Phase 9 todo 6)." }
-          if (-not $onMain) { Write-Host "::warning::$env:RELEASE_TAG is not on main: artifact only, no release." }
+          if ($env:HAS_UPDATER_KEY -eq "true" -and -not $onMain) { throw "A build with the updater key needs the tag on a main commit (Phase 9 todo 6)." }
+          if (-not $onMain) { Write-Host "::warning::$env:RELEASE_TAG is not on main: test build only, never release it." }
           "MSD_VERSION=$version" >> $env:GITHUB_ENV
 
       - name: Which secrets are present
@@ -207,7 +205,9 @@ jobs:
           Get-Content "$out\SHA256SUMS"
           "MSD_RELEASE_DIR=$out" >> $env:GITHUB_ENV
 
+      # GitHub offers attestations for private repositories on Enterprise Cloud only.
       - uses: actions/attest-build-provenance@v2
+        if: ${{ !github.event.repository.private }}
         with:
           subject-path: ${{ env.MSD_RELEASE_DIR }}\*-setup.exe
 
@@ -216,28 +216,3 @@ jobs:
           name: mutescroll-desktop-${{ env.MSD_VERSION }}
           path: ${{ env.MSD_RELEASE_DIR }}
           if-no-files-found: error
-
-      - name: Draft GitHub release
-        if: inputs.draft_release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Drafts only; publishing happens by hand after Phase 10. Pre-releases never become
-          # "latest", so the updater's GitHub fallback keeps pointing at an app release (7.4).
-          $flags = @("--draft", "--title", "MuteScroll Desktop $env:MSD_VERSION", "--notes", "Draft. See SHA256SUMS.")
-          if ($env:MSD_VERSION -match '-(rc|beta)\.') { $flags += @("--prerelease", "--latest=false") }
-          gh release create $env:RELEASE_TAG @flags (Get-ChildItem $env:MSD_RELEASE_DIR -File | ForEach-Object FullName)
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
-
-      - name: Latest guard (the updater's GitHub fallback needs an app release as "latest")
-        if: inputs.draft_release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # A draft never becomes "latest". This reports what the fallback endpoint
-          # releases/latest/download/latest.json resolves to today (7.4); after the manual
-          # publish the operator re-runs the same check (docs/desktop/RELEASE.md).
-          $latest = gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>$null
-          if ($LASTEXITCODE -ne 0 -or -not $latest) { Write-Host "No published release is marked latest yet."; exit 0 }
-          if ($latest -notlike "desktop-v*") { Write-Host "::warning::The latest release is $latest, not a desktop-v* app release: the updater's GitHub fallback would miss latest.json." }
-          else { Write-Host "Latest release: $latest" }

@@ -67,7 +67,7 @@
       "requireSignedVersion": true,
       "endpoints": [
         "https://mutescroll.xyz/desktop/latest.json",
-        "https://github.com/lampros1029-dev/MuteScroll/releases/latest/download/latest.json"
+        "https://github.com/lampros1029-dev/MuteScroll-Desktop/releases/latest/download/latest.json"
       ],
       "windows": { "installMode": "passive" }
     }

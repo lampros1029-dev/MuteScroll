@@ -17,14 +17,14 @@ const NOT_FOUND = { digest: "NEXT_HTTP_ERROR_FALLBACK;404" };
 const PUBLISHED: DesktopRelease = {
   version: "1.0.0",
   pubDate: "2027-01-20T09:00:00Z",
-  notesUrl: "https://github.com/lampros1029-dev/MuteScroll/releases/tag/desktop-v1.0.0",
+  notesUrl: "https://github.com/lampros1029-dev/MuteScroll-Desktop/releases/tag/desktop-v1.0.0",
   signer: "Example Publisher",
   installer: {
     fileName: "MuteScrollDesktop_1.0.0_x64-setup.exe",
-    url: "https://github.com/lampros1029-dev/MuteScroll/releases/download/desktop-v1.0.0/MuteScrollDesktop_1.0.0_x64-setup.exe",
+    url: "https://github.com/lampros1029-dev/MuteScroll-Desktop/releases/download/desktop-v1.0.0/MuteScrollDesktop_1.0.0_x64-setup.exe",
     sizeBytes: 35_000_000,
     sha256: "0123456789abcdef".repeat(4),
-    sha256SumsUrl: "https://github.com/lampros1029-dev/MuteScroll/releases/download/desktop-v1.0.0/SHA256SUMS",
+    sha256SumsUrl: "https://github.com/lampros1029-dev/MuteScroll-Desktop/releases/download/desktop-v1.0.0/SHA256SUMS",
     updaterSignature: null,
   },
   rolloutPct: 0,

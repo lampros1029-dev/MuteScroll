@@ -358,7 +358,8 @@ export function buildOverlay({ runtimeDir, runtimeInstallDir, bridgeStem, notice
 // Release assets and the updater feed (ULTRAPLAN 7.4, 7.5)
 // ---------------------------------------------------------------------------
 
-export const RELEASE_REPO = "lampros1029-dev/MuteScroll";
+// Installers and the fallback feed live in a small public repository; the code repository is private.
+export const RELEASE_REPO = "lampros1029-dev/MuteScroll-Desktop";
 // tauri-plugin-updater 2.14 looks up this key for a 64-bit Windows build (apps/web UPDATER_TARGET)
 export const UPDATER_TARGET = "windows-x86_64";
 

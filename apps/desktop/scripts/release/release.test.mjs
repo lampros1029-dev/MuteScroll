@@ -448,7 +448,7 @@ test("updater: mutescroll.xyz first, GitHub fallback, signed versions, the opera
   const u = conf().plugins.updater;
   assert.deepEqual(u.endpoints, [
     "https://mutescroll.xyz/desktop/latest.json",
-    "https://github.com/lampros1029-dev/MuteScroll/releases/latest/download/latest.json",
+    "https://github.com/lampros1029-dev/MuteScroll-Desktop/releases/latest/download/latest.json",
   ]);
   assert.equal(u.requireSignedVersion, true);
   assert.equal(u.windows.installMode, "passive");
@@ -654,20 +654,22 @@ test("app version comes from the workspace", () => {
   assert.match(appVersion(), /^\d+\.\d+\.\d+/);
 });
 
-test("release workflow runs only on manual dispatch, in the desktop-release environment", () => {
+test("release workflow runs only on manual dispatch and never releases", () => {
   const file = path.join(DESKTOP_DIR, "..", "..", ".github", "workflows", "desktop-release.yml");
   const wf = readFileSync(file, "utf8");
   const on = wf.slice(wf.indexOf("\non:"), wf.indexOf("\npermissions:"));
   assert.match(on, /workflow_dispatch:/);
   const triggers = [...on.matchAll(/^ {2}(\w+):/gm)].map((m) => m[1]);
   assert.deepEqual(triggers, ["workflow_dispatch"], "manual dispatch is the only trigger");
-  assert.match(wf, /environment:\s*desktop-release/);
+  // The code repository is private on a free plan, where environments and their reviewers do not
+  // work: a build that holds the updater key needs a tag on main instead.
+  assert.ok(!/^\s*environment:/m.test(wf));
+  assert.match(wf, /HAS_UPDATER_KEY -eq "true" -and -not \$onMain\) \{ throw/);
   // signing runs only when the operator has entered the secrets
   const signSteps = wf.split(/\n\s*- name: /).filter((s) => /sign/i.test(s.split("\n")[0]));
   assert.ok(signSteps.length >= 1);
   for (const s of signSteps) assert.match(s, /if: .*(has_esigner|has_updater_key)/, `guarded: ${s.split("\n")[0]}`);
   assert.ok(!/TAURI_SIGNING_PRIVATE_KEY:\s*\$\{\{\s*secrets/.test(wf.slice(0, wf.indexOf("jobs:"))), "no secrets at workflow level");
-  assert.match(wf, /--latest=false/);
   // .cargo/config.toml builds into C:\msd-target on the dev PC: CI must build where its later
   // steps look (target\release\...), and a tag off main must not fail the tag check.
   assert.match(wf, /CARGO_TARGET_DIR: \$\{\{ github\.workspace \}\}\\apps\\desktop\\target/);
@@ -680,11 +682,8 @@ test("release workflow runs only on manual dispatch, in the desktop-release envi
   assert.match(wf, /sha256/i);
   // assets come from release-assets.mjs (renamed installer, latest.json with rollout 0, sums)
   assert.match(wf, /node scripts\/release\/release-assets\.mjs/);
-  assert.match(wf, /releases\/latest" --jq \.tag_name/, "the latest guard reads what the fallback resolves to");
-  // drafts only: nothing in the workflow publishes a release
-  assert.ok(!/gh release (edit|upload)[^\n]*--draft=false/.test(wf));
-  assert.match(wf, /gh release create \$env:RELEASE_TAG @flags/);
-  assert.match(wf, /"--draft"/);
+  // the build only uploads an artifact; releases are made by hand in the public downloads repository
+  assert.ok(!/gh release|contents: write/.test(wf));
 });
 
 test("test scripts run the uninstaller only with a fake profile (no real assistant config)", () => {
