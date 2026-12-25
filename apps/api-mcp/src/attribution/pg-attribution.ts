@@ -1,9 +1,10 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 
 import type {
   AttributionData,
   ConversionAggregation,
   ConversionEventStore,
+  Purchase,
   UserAttributionRecord,
   UserAttributionStore,
 } from "./types.js";
@@ -89,6 +90,31 @@ export class PgUserAttributionStore implements UserAttributionStore {
   }
 }
 
+/** For `PgBillingEventLog`, which records the Paddle event id in the same transaction. */
+export async function insertPurchase(client: PoolClient, purchase: Purchase, createdAt: number): Promise<void> {
+  const { userId, attribution, amountCents, currency } = purchase;
+  await client.query(
+    `INSERT INTO conversion_events (
+      user_id, event_type, utm_source, utm_medium, utm_campaign, utm_content, utm_term,
+      referrer_host, landing_path, amount_cents, currency, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+    [
+      userId,
+      "purchase",
+      attribution.utmSource,
+      attribution.utmMedium,
+      attribution.utmCampaign,
+      attribution.utmContent,
+      attribution.utmTerm,
+      attribution.referrerHost,
+      attribution.landingPath,
+      amountCents,
+      currency,
+      new Date(createdAt),
+    ],
+  );
+}
+
 export class PgConversionEventStore implements ConversionEventStore {
   constructor(private readonly pool: Pool) {}
 
@@ -108,35 +134,6 @@ export class PgConversionEventStore implements ConversionEventStore {
         attribution.utmTerm,
         attribution.referrerHost,
         attribution.landingPath,
-        new Date(createdAt),
-      ],
-    );
-  }
-
-  async recordPurchase(
-    userId: string,
-    attribution: Omit<AttributionData, "capturedAt">,
-    amountCents: number | null,
-    currency: string | null,
-    createdAt: number,
-  ): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO conversion_events (
-        user_id, event_type, utm_source, utm_medium, utm_campaign, utm_content, utm_term,
-        referrer_host, landing_path, amount_cents, currency, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-      [
-        userId,
-        "purchase",
-        attribution.utmSource,
-        attribution.utmMedium,
-        attribution.utmCampaign,
-        attribution.utmContent,
-        attribution.utmTerm,
-        attribution.referrerHost,
-        attribution.landingPath,
-        amountCents,
-        currency,
         new Date(createdAt),
       ],
     );

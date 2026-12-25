@@ -142,11 +142,15 @@ export class PgUserStore implements UserStore {
     });
   }
 
-  async revokeSeat(key: string, userId: string): Promise<boolean> {
+  async revokeSeat(key: string, userId: string, now: number): Promise<boolean> {
     return withTransaction(this.pool, async (client) => {
       await lockUser(client, userId);
-      const released = await client.query("DELETE FROM billing_grants WHERE grant_key = $1 AND user_id = $2 AND kind = 'seat'", [key, userId]);
-      if ((released.rowCount ?? 0) === 0) return false;
+      if (await insertGrant(client, key, userId, "seat_ended", now)) return false;
+      const ended = await client.query("UPDATE billing_grants SET kind = 'seat_ended' WHERE grant_key = $1 AND user_id = $2 AND kind = 'seat'", [
+        key,
+        userId,
+      ]);
+      if ((ended.rowCount ?? 0) === 0) return false;
       await client.query("UPDATE users SET extra_seats = GREATEST(0, extra_seats - 1) WHERE id = $1", [userId]);
       return true;
     });
