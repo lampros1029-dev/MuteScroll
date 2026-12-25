@@ -115,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(args, "media_error", 6)
     except AsrError as exc:
         print(f"transcription failed: {exc}", file=sys.stderr)
-        return _fail(args, "asr_error", 3)
+        return _fail(args, "asr_error", 3, exc.reason)
     except PermissionError as exc:
         print(f"blocked: {exc}", file=sys.stderr)
         return _fail(args, "blocked", 4)
