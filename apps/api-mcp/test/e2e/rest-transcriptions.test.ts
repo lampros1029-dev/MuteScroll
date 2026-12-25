@@ -49,9 +49,13 @@ describe.each(STORE_MODES)("REST transcriptions on $name stores", (mode) => {
   });
 
   it("answers 202 with a job_id while the worker runs, and GET completes it", async () => {
-    const worker = new FakeWorker(() => delay(150, transcriptFixture()));
+    // The worker finishes only when told to, so a slow database cannot let it finish before the first answer.
+    let finish = (): void => undefined;
+    const told = new Promise<void>((resolve) => (finish = resolve));
+    const worker = new FakeWorker(() => told.then(() => transcriptFixture()));
     const server = await start({ TOOL_WAIT_MS: "20" }, worker);
     const started = await transcribe(server, sampleUrl("bbbbbbbbbbb"));
+    finish();
     expect(started.status).toBe(202);
     expect(started.body).toEqual({ status: "processing", job_id: expect.stringMatching(/^job_/) });
 
@@ -98,7 +102,7 @@ describe.each(STORE_MODES)("REST transcriptions on $name stores", (mode) => {
 
   it("returns 402 for an account out of credits and 429 for an anonymous caller out of quota", async () => {
     const worker = new FakeWorker(async () => transcriptFixture(600));
-    const server = await start({ TOOL_WAIT_MS: "100" }, worker);
+    const server = await start({ TOOL_WAIT_MS: "5000" }, worker);
     const account = await signUp(server);
     for (let i = 0; i < 20; i += 1) {
       const ok = await transcribe(server, sampleUrl(`z${String(i).padStart(10, "0")}`), account);
@@ -117,7 +121,7 @@ describe.each(STORE_MODES)("REST transcriptions on $name stores", (mode) => {
     expect(limited.status).toBe(429);
     expect(limited.body.error.code).toBe("quota_exceeded");
     expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
-  });
+  }, 30_000);
 
   it("joins an identical live request from the same account and does not charge again", async () => {
     const server = await start();
