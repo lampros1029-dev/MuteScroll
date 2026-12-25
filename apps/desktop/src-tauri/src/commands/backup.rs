@@ -15,7 +15,8 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::headless;
 use crate::setup::{
-    current_settings, data_root, engine, persist_settings, reload_settings, settings, MAIN_WINDOW,
+    change_saved_settings, change_settings, current_settings, data_root, engine, reload_settings,
+    AppSettings, MAIN_WINDOW,
 };
 
 /// Scheduled backups kept in the chosen folder.
@@ -79,10 +80,12 @@ pub fn backup_into(folder: &Path) -> Result<BackupOutcome, String> {
             .map_err(|_| "The library is busy. Try again.".to_string())?;
         create_backup(&guard, &dest)?
     };
-    if let Ok(mut guard) = settings().lock() {
-        guard.backup_last_at = Some(now_ms());
-        let _ = persist_settings(&guard);
-    }
+    let _ = change_settings(|current| {
+        Ok(AppSettings {
+            backup_last_at: Some(now_ms()),
+            ..current.clone()
+        })
+    });
     tracing::info!(
         transcripts = summary.transcripts,
         bytes = summary.bytes,
@@ -218,18 +221,17 @@ pub fn set_schedule(
             .ok_or_else(|| "Choose a folder for scheduled backups.".to_string())?;
         check_folder(Path::new(chosen))?;
     }
-    let mut guard = settings()
-        .lock()
-        .map_err(|_| "Settings are busy. Try again.".to_string())?;
-    let mut next = guard.clone();
-    next.backup_schedule = parsed.as_str().to_string();
-    next.backup_folder = folder;
-    persist_settings(&next)?;
-    *guard = next;
+    let saved = change_saved_settings(|current| {
+        Ok(AppSettings {
+            backup_schedule: parsed.as_str().to_string(),
+            backup_folder: folder,
+            ..current.clone()
+        })
+    })?;
     Ok(BackupScheduleState {
-        schedule: guard.backup_schedule.clone(),
-        folder: guard.backup_folder.clone(),
-        last_at: guard.backup_last_at,
+        schedule: saved.backup_schedule,
+        folder: saved.backup_folder,
+        last_at: saved.backup_last_at,
         cancelled: false,
     })
 }

@@ -22,7 +22,7 @@ pub struct ConnectionRow {
     pub query_len: u32,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn connections_log() -> Result<Vec<ConnectionRow>, String> {
     Ok(crate::mcp_host::policy()
         .log()

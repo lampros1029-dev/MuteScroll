@@ -380,13 +380,31 @@ impl SqliteStore {
         Self::init(conn, path)
     }
 
+    /// A second connection to a library that [`Self::open`] opened, for reading only. In WAL
+    /// mode it reads while the other one writes, and sees every finished write.
+    pub fn open_reader(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref().to_path_buf();
+        let mut conn = Connection::open(&path).map_err(|err| err.to_string())?;
+        conn.pragma_update(None, "mmap_size", 268_435_456i64)
+            .map_err(|err| err.to_string())?;
+        let deadline = Self::prepare(&mut conn)?;
+        conn.pragma_update(None, "query_only", "ON")
+            .map_err(|err| err.to_string())?;
+        Ok(Self {
+            conn,
+            path,
+            deadline,
+        })
+    }
+
     /// A private in-memory corpus (tests, the CLI, and `Engine::new`).
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|err| err.to_string())?;
         Self::init(conn, PathBuf::from(":memory:"))
     }
 
-    fn init(mut conn: Connection, path: PathBuf) -> Result<Self, String> {
+    /// Settings both connections use.
+    fn prepare(conn: &mut Connection) -> Result<Deadline, String> {
         let deadline = Deadline::default();
         let check = deadline.clone();
         conn.progress_handler(PROGRESS_STEPS, Some(move || check.passed()))
@@ -399,6 +417,11 @@ impl SqliteStore {
             .map_err(|err| err.to_string())?;
         conn.busy_timeout(std::time::Duration::from_millis(5_000))
             .map_err(|err| err.to_string())?;
+        Ok(deadline)
+    }
+
+    fn init(mut conn: Connection, path: PathBuf) -> Result<Self, String> {
+        let deadline = Self::prepare(&mut conn)?;
         assert_sqlite(&conn)?;
         migrate(&conn)?;
         ensure_default_library(&conn)?;
@@ -682,32 +705,22 @@ impl SqliteStore {
     // ---------------------------------------------------------------- query cache
 
     /// Cached query vector (plan 3.7). `key` comes from [`query_cache_key`].
+    /// Reading changes nothing; [`Self::query_cache_put`] marks a vector as used.
     pub fn query_cache_get(&self, key: &str) -> Result<Option<Vec<f32>>, String> {
-        let found: Option<(Vec<u8>, i64)> = self
+        let blob: Option<Vec<u8>> = self
             .conn
             .query_row(
-                "SELECT v, used_at FROM query_cache WHERE key = ?1",
+                "SELECT v FROM query_cache WHERE key = ?1",
                 params![key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()
             .map_err(|err| err.to_string())?;
-        let Some((blob, used_at)) = found else {
-            return Ok(None);
-        };
-        let now = now_ms();
-        // Touch at most once a minute, so a hot query does not write on every search.
-        if now - used_at > 60_000 {
-            let _ = self.conn.execute(
-                "UPDATE query_cache SET used_at = ?2 WHERE key = ?1",
-                params![key, now],
-            );
-        }
-        Ok(Some(
+        Ok(blob.map(|blob| {
             blob.chunks_exact(4)
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect(),
-        ))
+                .collect()
+        }))
     }
 
     /// Store a query vector; the least recently used rows beyond `capacity` go.

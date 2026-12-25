@@ -5,6 +5,7 @@ import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Heading } from "@astryxdesign/core/Heading";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { Selector } from "@astryxdesign/core/Selector";
+import { Spinner } from "@astryxdesign/core/Spinner";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Switch } from "@astryxdesign/core/Switch";
 import { Text } from "@astryxdesign/core/Text";
@@ -28,6 +29,8 @@ const ALL = "all";
 
 /** Search while typing. */
 const SEARCH_AFTER_MS = 120;
+/** A search still running this long after typing says so (most take a tenth of a second). */
+const SAY_SEARCHING_AFTER_MS = 500;
 /** Once typing stops, let the reranker (a second or two on a processor) improve the order. */
 const REFINE_AFTER_MS = 700;
 /** How long to go without asking for a reranker after the app said it has none (it may still be starting). */
@@ -107,6 +110,8 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
   const [lab, setLab] = useState(false);
   const [response, setResponse] = useState<SearchResponse | null>(null);
   const [failed, setFailed] = useState(false);
+  /** The search for what is typed now takes long enough to say so. */
+  const [searching, setSearching] = useState(false);
   const turn = useRef(0);
   /** The pointer moved over the results, or the keyboard is in them, since they were shown. */
   const listInUse = useRef(false);
@@ -132,14 +137,23 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
         }),
       );
     let refined = false;
+    const searchingTimer = setTimeout(() => setSearching(Boolean(query.trim())), SAY_SEARCHING_AFTER_MS);
+    const answered = () => {
+      clearTimeout(searchingTimer);
+      setSearching(false);
+    };
     const quickTimer = setTimeout(() => {
       if (!query.trim()) {
+        answered();
         setResponse(null);
         setFailed(false);
         return;
       }
       search(false).then(
         (quick) => {
+          if (mine === turn.current) {
+            answered();
+          }
           if (mine === turn.current && !refined) {
             listInUse.current = false;
             setResponse(quick);
@@ -147,6 +161,9 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
           }
         },
         () => {
+          if (mine === turn.current) {
+            answered();
+          }
           if (mine === turn.current && !refined) {
             setFailed(true);
           }
@@ -164,6 +181,7 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
           }
           if (mine === turn.current && better.rerank_mode === "on") {
             refined = true;
+            answered();
             setResponse((quick) => refineResults(quick, better, listInUse.current));
             setFailed(false);
           }
@@ -173,6 +191,7 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
       );
     }, REFINE_AFTER_MS);
     return () => {
+      clearTimeout(searchingTimer);
       clearTimeout(quickTimer);
       clearTimeout(refineTimer);
     };
@@ -262,9 +281,10 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
         <Switch label={copy.searchLab} value={lab} onChange={setLab} />
       </HStack>
       {failed ? <Banner status="error" title={copy.searchFailed} /> : null}
+      {searching && hasTranscripts ? <Spinner label={copy.searchRunning} aria-label={copy.searchRunning} /> : null}
       {!hasTranscripts ? (
         <EmptyState title={copy.searchIdle} description={copy.addFootnote} headingLevel={2} />
-      ) : response === null ? (
+      ) : response === null && searching ? null : response === null ? (
         <EmptyState title={copy.searchIdle} description={copy.searchBody} headingLevel={2} />
       ) : response.results.length === 0 ? (
         <VStack gap={4}>

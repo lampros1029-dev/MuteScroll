@@ -37,6 +37,7 @@ export const copy = {
   searchEmpty: "Nothing matched. Try fewer or different words, or search all libraries.",
   searchEmptyHint: "Your transcripts may not cover this.",
   searchIdle: "Search finds the moment a word was said.",
+  searchRunning: "Searching your transcripts…",
   searchLab: "Search details",
   searchMode: "Mode",
   searchConfidence: "Confidence",

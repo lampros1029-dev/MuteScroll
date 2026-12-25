@@ -84,6 +84,20 @@ embedding is not included.
 own code on this PC (i5-11400F, five threads): loads in 7.4 s in the background, reads 20 passages in
 1.1 s, and puts the right one first for an English and a Greek question over English text.
 
+Searching right after a first start from a hard disk (a throwaway profile on a 7,200 rpm disk, file
+cache emptied, the 1.3 GB answer model loading from the same disk, a settings save every 0.4 s),
+measured in the app's window from typing to results on screen:
+
+| Build | Starts | Median | 95th percentile | Slowest |
+|---|---|---|---|---|
+| Before | 2 | 0.20 s | 5.7 s, 3.6 s | 11.6 s, 11.2 s |
+| After | 3 | 0.17–0.19 s | 0.22–0.23 s | 0.4 s, 1.6 s, 4.0 s |
+
+Before, a search saved its own query vector, and one settings save held the window's main thread, so
+both waited for the disk. Now a search reads through a connection of its own, the background worker
+saves query vectors, and commands that touch the disk run off the main thread. What is left is the
+first search of a start; after half a second the screen says that it is searching.
+
 ## Tried and left out
 
 | Idea | Result (Recall@5 / MRR@10, development, ranking only; app 0.795 / 0.700) | Why not |

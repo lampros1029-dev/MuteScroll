@@ -318,7 +318,7 @@ pub fn profile_for(id: Option<&str>) -> Profile {
         .unwrap_or_else(default_profile)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chatbot_list() -> Result<Vec<Chatbot>, String> {
     if let Some(store) = catalog() {
         let guard = store.lock().map_err(|_| busy())?;
@@ -329,7 +329,7 @@ pub fn chatbot_list() -> Result<Vec<Chatbot>, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn chatbot_save(
     id: Option<String>,
     name: Option<String>,
@@ -381,7 +381,7 @@ pub fn chatbot_save(
     Ok(Chatbot::from(&saved))
 }
 
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn chatbot_delete(id: Option<String>) -> Result<Chatbot, String> {
     if let Some(store) = catalog() {
         let guard = store.lock().map_err(|_| busy())?;

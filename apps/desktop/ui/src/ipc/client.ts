@@ -31,11 +31,24 @@ export function withArgAliases(args: unknown): Record<string, unknown> | undefin
   return out;
 }
 
+/**
+ * Reading and changing settings happens in the order the page asked. In the app each call runs
+ * on a thread of its own, so of two changes the later one could be saved first.
+ */
+const IN_ORDER: ReadonlySet<CommandName> = new Set<CommandName>(["settings_get", "settings_set"]);
+let lastInOrder: Promise<unknown> = Promise.resolve();
+
 export async function invokeCommand<T>(command: CommandName, args?: unknown): Promise<T> {
   if (!inTauri()) {
     return mockInvoke<T>(command, args);
   }
-  return invoke<T>(command, withArgAliases(args));
+  const call = () => invoke<T>(command, withArgAliases(args));
+  if (!IN_ORDER.has(command)) {
+    return call();
+  }
+  const mine = lastInOrder.then(call);
+  lastInOrder = mine.catch(() => undefined);
+  return mine;
 }
 
 /**

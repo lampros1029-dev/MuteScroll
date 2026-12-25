@@ -10,7 +10,7 @@ use tauri::AppHandle;
 
 use crate::update::{self, UpdateStatus};
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_status() -> Result<UpdateStatus, String> {
     Ok(update::status())
 }

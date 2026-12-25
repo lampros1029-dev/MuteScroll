@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::setup::{persist_settings, settings, AppSettings};
+use crate::setup::{change_settings, settings, AppSettings};
 
 /// Smallest download limit accepted (64 KB/s); `0` clears the limit.
 pub const MIN_DOWNLOAD_LIMIT_BPS: u64 = 64 * 1024;
@@ -345,7 +345,7 @@ pub fn validate_models_dir(raw: &str, el: bool) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn settings_get() -> Result<Settings, String> {
     let guard = settings()
         .lock()
@@ -356,7 +356,7 @@ pub fn settings_get() -> Result<Settings, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn settings_set(
     theme: Option<String>,
     model: Option<String>,
@@ -373,42 +373,31 @@ pub fn settings_set(
     ask_on_metered: Option<bool>,
     embed_on_battery: Option<bool>,
 ) -> Result<Settings, String> {
-    let mut guard = settings()
-        .lock()
-        .map_err(|_| "Settings are busy. Try again.".to_string())?;
-    let next = apply_patch(
-        &guard,
-        SettingsPatch {
-            theme,
-            model,
-            language,
-            advanced,
-            proxy_mode,
-            proxy_url,
-            models_dir,
-            download_limit_bps,
-            offline,
-            onboarded,
-            onboarding_step,
-            update_checks,
-        },
-    )?;
-    if let Err(err) = persist_settings(&next) {
-        tracing::warn!("settings kept for this session only: {err}");
-    }
-    let language_changed = next.language != guard.language;
-    let theme_changed = next.theme != guard.theme;
-    let net_changed = next.proxy_mode != guard.proxy_mode
-        || next.proxy_url != guard.proxy_url
-        || next.download_limit_bps != guard.download_limit_bps
-        || next.offline != guard.offline;
-    let went_offline = next.offline && !guard.offline;
-    let went_online = !next.offline && guard.offline;
-    let updates_changed =
-        next.update_checks != guard.update_checks || next.offline != guard.offline;
-    *guard = next;
-    let result = Settings::from(&*guard).with_mode(crate::setup::mode().safe_mode);
-    drop(guard);
+    let patch = SettingsPatch {
+        theme,
+        model,
+        language,
+        advanced,
+        proxy_mode,
+        proxy_url,
+        models_dir,
+        download_limit_bps,
+        offline,
+        onboarded,
+        onboarding_step,
+        update_checks,
+    };
+    let (was, next) = change_settings(|current| apply_patch(current, patch))?;
+    let language_changed = next.language != was.language;
+    let theme_changed = next.theme != was.theme;
+    let net_changed = next.proxy_mode != was.proxy_mode
+        || next.proxy_url != was.proxy_url
+        || next.download_limit_bps != was.download_limit_bps
+        || next.offline != was.offline;
+    let went_offline = next.offline && !was.offline;
+    let went_online = !next.offline && was.offline;
+    let updates_changed = next.update_checks != was.update_checks || next.offline != was.offline;
+    let result = Settings::from(&next).with_mode(crate::setup::mode().safe_mode);
     // Group RT: the metered-connection question and background embedding on battery.
     let before = host_prefs();
     let prefs = HostPrefs {

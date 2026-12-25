@@ -707,7 +707,7 @@ pub struct ChatModelStatus {
     pub queued: usize,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_status() -> Result<ChatModelStatus, String> {
     let model = msd_types::models().chat();
     let gate = GenerationGate::global();
@@ -887,7 +887,7 @@ pub fn export_conversation(
     ))
 }
 
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn chat_list(chatbot: Option<String>) -> Result<Vec<ChatTurn>, String> {
     let Some(store) = catalog() else {
         return Ok(Vec::new());
@@ -897,7 +897,7 @@ pub fn chat_list(chatbot: Option<String>) -> Result<Vec<ChatTurn>, String> {
 }
 
 /// Messages of one conversation (the latest when no id is given).
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn chat_get(conversation_id: Option<String>) -> Result<Vec<ChatMessageView>, String> {
     let Some(store) = catalog() else {
         return Ok(Vec::new());
@@ -910,7 +910,7 @@ pub fn chat_get(conversation_id: Option<String>) -> Result<Vec<ChatMessageView>,
 }
 
 /// Delete one conversation (the latest when no id is given), or every chat with `all`.
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn chat_delete(conversation_id: Option<String>, all: Option<bool>) -> Result<bool, String> {
     let Some(store) = catalog() else {
         return Ok(true);
@@ -926,7 +926,7 @@ pub fn chat_delete(conversation_id: Option<String>, all: Option<bool>) -> Result
     Ok(true)
 }
 
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn chat_export(conversation_id: Option<String>) -> Result<String, String> {
     let Some(store) = catalog() else {
         return Ok(String::new());

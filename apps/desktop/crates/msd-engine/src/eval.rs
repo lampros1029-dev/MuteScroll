@@ -124,7 +124,7 @@ impl Engine {
             .filter(|id| !names.contains_key(id))
             .collect();
         if !missing.is_empty() {
-            for (id, row) in self.store()?.chunks_by_rowids(&missing)? {
+            for (id, row) in self.read()?.chunks_by_rowids(&missing)? {
                 names.insert(id, (row.chunk.public_id, row.chunk.transcript_id));
             }
         }

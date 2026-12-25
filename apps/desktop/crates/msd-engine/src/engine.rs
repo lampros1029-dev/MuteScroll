@@ -37,14 +37,13 @@ use msd_types::{IndexedChunk, Normalizer, Reranker, RetrieveHit};
 use crate::cite_hit::{answer_source_from_passage, build_passage, search_hit_from_candidate};
 use crate::embed_queue::{
     registry_embedder, registry_reranker, spawn_worker, EmbedState, EmbedderSource, PauseReason,
-    PauseRequest, RerankerSource, Shared,
+    PauseRequest, QueryVector, RerankerSource, Shared, QUERY_CACHE_SIZE,
 };
 
 /// Candidates read from each list (ULTRAPLAN 3.6, 3.7).
 const LIST_DEPTH: usize = 100;
 pub const DEFAULT_LIMIT: usize = 10;
 pub const MAX_LIMIT: usize = 50;
-const QUERY_CACHE_SIZE: usize = 2_000;
 pub const NO_MATCH_NOTE: &str = "No passage in these libraries matched closely. Tell the user their transcripts do not appear to cover this.";
 
 /// How the engine gets models and whether it embeds in the background.
@@ -386,7 +385,7 @@ impl Engine {
     pub fn new_with(options: EngineOptions) -> Result<Self, String> {
         let store = SqliteStore::open_in_memory()?;
         let catalog = CatalogStore::open_in_memory().ok();
-        Self::assemble(store, catalog, None, options)
+        Self::assemble(store, None, catalog, None, options)
     }
 
     /// Open (or create) the library under `data_root` (see `msd_types::paths`).
@@ -401,9 +400,18 @@ impl Engine {
         let sources = msd_types::paths::sources_dir(root);
         std::fs::create_dir_all(&sources).map_err(|err| err.to_string())?;
         let store = SqliteStore::open(msd_types::paths::corpus_db(root))?;
+        // After the line above, which creates or upgrades the file. Without a second connection
+        // the library still works; searches then wait for what is being written.
+        let reader = SqliteStore::open_reader(msd_types::paths::corpus_db(root)).ok();
         let catalog = CatalogStore::open(msd_types::paths::catalog_db(root))?;
         let warm = options.embed_worker;
-        let engine = Self::assemble(store, Some(catalog), Some(root.to_path_buf()), options)?;
+        let engine = Self::assemble(
+            store,
+            reader,
+            Some(catalog),
+            Some(root.to_path_buf()),
+            options,
+        )?;
         if warm {
             let corpus = msd_types::paths::corpus_db(root);
             let shared = Arc::downgrade(&engine.shared);
@@ -435,11 +443,12 @@ impl Engine {
 
     fn assemble(
         store: SqliteStore,
+        reader: Option<SqliteStore>,
         catalog: Option<CatalogStore>,
         data_root: Option<PathBuf>,
         options: EngineOptions,
     ) -> Result<Self, String> {
-        let shared = Arc::new(Shared::new(store, options.embedder)?);
+        let shared = Arc::new(Shared::new(store, reader, options.embedder)?);
         if options.embed_worker && data_root.is_some() {
             // `open_with` starts the warm-up thread, which sets this back (before the worker
             // starts, so it cannot load vectors ahead of the warm-up).
@@ -478,11 +487,20 @@ impl Engine {
         })
     }
 
+    /// The connection that writes. A write can wait seconds for a busy hard disk, so anything
+    /// that only reads takes [`Self::read`].
     pub(crate) fn store(&self) -> Result<MutexGuard<'_, SqliteStore>, String> {
         self.shared
             .store
             .lock()
             .map_err(|_| "The library is busy. Try again.".to_string())
+    }
+
+    /// The connection that reads: no write holds it up, and it sees every finished write.
+    pub(crate) fn read(&self) -> Result<MutexGuard<'_, SqliteStore>, String> {
+        self.shared
+            .read()
+            .ok_or_else(|| "The library is busy. Try again.".to_string())
     }
 
     pub fn data_root(&self) -> Option<&Path> {
@@ -537,7 +555,7 @@ impl Engine {
     pub fn stats(&self) -> EngineStats {
         let embedder = (self.shared.embedder)();
         let model_id = embedder.as_ref().map(|e| e.model_id());
-        let (counts, pending) = match self.store() {
+        let (counts, pending) = match self.read() {
             Ok(store) => {
                 let counts = store.counts(model_id.as_deref()).unwrap_or_default();
                 let pending = match &model_id {
@@ -640,19 +658,23 @@ impl Engine {
             return Some((hit, model_id));
         }
         let stored = self
-            .store()
+            .read()
             .ok()
             .and_then(|store| store.query_cache_get(&key).ok().flatten())
             .filter(|v| v.len() == embedder.dim());
-        if let Some(vector) = stored {
-            if let Ok(mut cache) = self.query_cache.lock() {
-                cache.put(key, vector.clone());
-            }
-            return Some((vector, model_id));
-        }
-        let vector = embedder.embed_query(query).ok()?;
-        if let Ok(store) = self.store() {
-            let _ = store.query_cache_put(&key, &model_id, &vector, QUERY_CACHE_SIZE);
+        let vector = match stored {
+            Some(vector) => vector,
+            None => embedder.embed_query(query).ok()?,
+        };
+        // Saved after the search, by the worker: a search never waits for the disk. A vector
+        // that was read back is saved again, which marks it as used.
+        self.shared.save_query_vector_later(QueryVector {
+            key: key.clone(),
+            model_id: model_id.clone(),
+            vector: vector.clone(),
+        });
+        if self._worker.is_none() {
+            self.shared.save_query_vectors();
         }
         if let Ok(mut cache) = self.query_cache.lock() {
             cache.put(key, vector.clone());
@@ -665,16 +687,14 @@ impl Engine {
         if let Ok(mut cache) = self.query_cache.lock() {
             *cache = QueryCache::default();
         }
-        if let Ok(store) = self.store() {
-            let _ = store.query_cache_clear(None);
-        }
+        self.shared.forget_query_vectors();
     }
 
     /// Cached query vectors held in memory and on disk (tests, diagnostics counts).
     pub fn query_cache_len(&self) -> (usize, usize) {
         let memory = self.query_cache.lock().map(|c| c.map.len()).unwrap_or(0);
         let disk = self
-            .store()
+            .read()
             .ok()
             .and_then(|store| store.query_cache_len().ok())
             .unwrap_or(0);
@@ -720,7 +740,7 @@ impl Engine {
         let none = run.confidence == Confidence::None;
         let (results, closest) = {
             // Released before the re-embedding check below, which takes the same lock.
-            let store = self.store()?;
+            let store = self.read()?;
             let hit = |candidate: &Candidate, also: &[String]| {
                 search_hit_from_candidate(&store, candidate, also, &request.query)
             };
@@ -758,7 +778,7 @@ impl Engine {
         if run.confidence == Confidence::None {
             return Vec::new();
         }
-        let Ok(store) = self.store() else {
+        let Ok(store) = self.read() else {
             return Vec::new();
         };
         run.results
@@ -901,7 +921,7 @@ impl Engine {
     pub(crate) fn retrieve(&self, request: &SearchQuery) -> Result<Retrieved, String> {
         let query = request.query.trim();
         let (filter, language, bm25, allowed, keyword_partial) = {
-            let store = self.store()?;
+            let store = self.read()?;
             let filter = self.resolve_filter(&store, request)?;
             let language = store.query_language(query)?;
             // ULTRAPLAN 3.6: 1.5 s for the first query after start (cold cache), 250 ms after.
@@ -928,7 +948,7 @@ impl Engine {
             if let Some((vector, model_id)) = self.query_vector(query) {
                 let allowed = match allowed {
                     Some(set) => Some(set),
-                    None => self.store()?.allowed_chunk_ids(&filter)?,
+                    None => self.read()?.allowed_chunk_ids(&filter)?,
                 };
                 if let Ok(guard) = self.shared.vectors.read() {
                     // The current model's vectors, or during a shadow re-embed the previous
@@ -954,7 +974,7 @@ impl Engine {
         let dense_ids: Vec<i64> = dense.iter().map(|(id, _)| *id).collect();
         let dense_cos: HashMap<i64, f32> = dense.iter().copied().collect();
         // The keyword hits' rows come first: their vote is the share of the query they contain.
-        let mut rows = self.store()?.chunks_by_rowids(&bm25_ids)?;
+        let mut rows = self.read()?.chunks_by_rowids(&bm25_ids)?;
         let coverages: HashMap<i64, f64> = rows
             .iter()
             .map(|(id, row)| (*id, row_coverage(row, &terms.content_stems)))
@@ -976,7 +996,7 @@ impl Engine {
                 .map(|item| item.id)
                 .filter(|id| !rows.contains_key(id))
                 .collect();
-            rows.extend(self.store()?.chunks_by_rowids(&wanted)?);
+            rows.extend(self.read()?.chunks_by_rowids(&wanted)?);
             for item in fused.iter().take(LIST_DEPTH) {
                 let Some(row) = rows.remove(&item.id) else {
                     continue;
@@ -1244,7 +1264,7 @@ impl Engine {
 
     /// Small-to-big window around one chunk (MCP `fetch`, the reader, citations).
     pub fn get_passage(&self, chunk_id: &str, window: PassageWindow) -> Result<Passage, String> {
-        let store = self.store()?;
+        let store = self.read()?;
         let row = store
             .chunk_by_public_id(chunk_id)?
             .ok_or_else(|| "This passage id is no longer valid. Run search again.".to_string())?;
@@ -1267,7 +1287,7 @@ impl Engine {
         let retrieval_query = request.query.clone();
         let limit = scope.max_sources.max(1) * 2;
         let run = self.run_search(&request, limit)?;
-        let store = self.store()?;
+        let store = self.read()?;
         let refuse = run.confidence == Confidence::None;
         let mut sources: Vec<AnswerSource> = Vec::new();
         if !refuse {
@@ -1307,7 +1327,7 @@ impl Engine {
 
     /// Every chunk of one transcript in order, each as a passage with its own lines (summaries).
     pub fn all_chunks(&self, transcript_id: &str) -> Result<Vec<Passage>, String> {
-        let store = self.store()?;
+        let store = self.read()?;
         if store.transcript_row(transcript_id)?.is_none() {
             return Err(format!(
                 "Unknown transcript \"{}\".",
@@ -1334,7 +1354,7 @@ impl Engine {
     }
 
     pub fn fetch_chunk(&self, public_id: &str) -> Option<IndexedChunk> {
-        self.store().ok()?.fetch_chunk(public_id).ok().flatten()
+        self.read().ok()?.fetch_chunk(public_id).ok().flatten()
     }
 
     // ------------------------------------------------------------ catalog delegation (L3 uses these)
@@ -1404,7 +1424,7 @@ impl Engine {
 
     /// Every transcript with segments (backups). Heavy on large libraries.
     pub fn stored_transcripts(&self) -> Vec<msd_types::CanonicalTranscript> {
-        self.store()
+        self.read()
             .ok()
             .and_then(|store| store.list().ok())
             .unwrap_or_default()
@@ -1421,7 +1441,7 @@ impl Engine {
     /// Free space inside `corpus.sqlite` (bytes). After the schema v3 upgrade of an older
     /// library this is the old vector space; [`Engine::compact`] gives it back to the disk.
     pub fn free_bytes(&self) -> Result<u64, String> {
-        self.store()?.free_bytes()
+        self.read()?.free_bytes()
     }
 
     /// `VACUUM` the corpus (idle time only: it blocks search while it runs).
@@ -1491,6 +1511,7 @@ pub(crate) fn sanitize_name(raw: &str) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
     use msd_types::Embedder;
 
@@ -1690,7 +1711,7 @@ mod tests {
             store.pending_embedding_count("hash-v2").unwrap(),
             store.counts(None).unwrap().chunks
         );
-        let engine = Engine::assemble(store, None, None, options_with(Some(second))).unwrap();
+        let engine = Engine::assemble(store, None, None, None, options_with(Some(second))).unwrap();
         assert_eq!(engine.search_mode(), "keyword_only");
         engine.embed_pending().unwrap();
         assert_eq!(engine.search_mode(), "hybrid");
@@ -2325,6 +2346,87 @@ mod tests {
         let engine = Engine::open_with(&root, options_with(Some(embedder.clone()))).unwrap();
         assert_eq!(engine.query_cache_len(), (0, 0));
         assert_ne!(std::fs::read_to_string(&secret_file).unwrap(), secret);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An engine with its worker, as the app has, and one embedded transcript.
+    fn app_engine(root: &Path, model: &str) -> Engine {
+        let options = EngineOptions {
+            embed_worker: true,
+            ..options_with(Some(WordHashEmbedder::new(model)))
+        };
+        let mut engine = Engine::open_with(root, options).unwrap();
+        engine.import_bytes("interview.txt", INTERVIEW).unwrap();
+        wait_until("the passages were not embedded", || {
+            let stats = engine.stats();
+            stats.vectors > 0 && stats.vectors == stats.chunks
+        });
+        engine
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 25 Dec: on a hard disk that was reading a 1.3 GB model, one search waited 10.9 s for its
+    /// own query vector to be saved, and an import or an embedding batch could hold it up the
+    /// same way. Whatever is being written, reading the library does not wait for it.
+    #[test]
+    fn reading_the_library_never_waits_for_a_write() {
+        let root = temp_root("read-while-writing");
+        let engine = app_engine(&root, "m-read");
+        let id = engine.list_transcripts()[0].0.clone();
+        let shared = Arc::clone(&engine.shared);
+        let writing = shared.store.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let response = engine.search("kept the words");
+            let libraries = engine.list_libraries().map(|l| l.len());
+            let transcripts = engine.transcripts(None).map(|t| t.len());
+            let transcript = engine.transcript(&id).map(|t| t.is_some());
+            let lines = engine.read_transcript(&id).map(|l| l.len());
+            let chunks = engine.stats().chunks;
+            let _ = tx.send((response, libraries, transcripts, transcript, lines, chunks));
+            engine
+        });
+        let read = rx.recv_timeout(Duration::from_secs(20));
+        drop(writing);
+        let engine = reader.join().unwrap();
+        let (response, libraries, transcripts, transcript, lines, chunks) =
+            read.expect("a search waited for a write");
+        assert_eq!(response.search_mode, "hybrid");
+        assert!(!response.results.is_empty());
+        assert_eq!(
+            (libraries, transcripts, transcript),
+            (Ok(1), Ok(1), Ok(true))
+        );
+        assert!(lines.is_some_and(|n| n > 0) && chunks > 0);
+        drop((engine, shared));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The worker saves the query vectors a search found; a search the library forgot since
+    /// (an import or a delete drops them) is not saved after all.
+    #[test]
+    fn query_vectors_are_saved_after_the_search_and_not_once_forgotten() {
+        let root = temp_root("query-later");
+        let engine = app_engine(&root, "m-later");
+        let on_disk = || engine.store().unwrap().query_cache_len().unwrap();
+        engine.search("weather");
+        wait_until("the query vector was not saved", || on_disk() == 1);
+        {
+            // Nothing can be written while this is held, so this one is still waiting.
+            let _writing = engine.shared.store.lock().unwrap();
+            engine.search("kept the words");
+        }
+        engine.invalidate_query_cache();
+        engine.shared.save_query_vectors();
+        assert_eq!(on_disk(), 0);
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }

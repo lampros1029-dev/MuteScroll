@@ -110,7 +110,7 @@ impl Engine {
     ) -> Result<(Transcript, Vec<AnswerSource>), String> {
         let passages = self.all_chunks(transcript_id)?;
         let row = self
-            .store()?
+            .read()?
             .transcript_row(transcript_id)?
             .ok_or_else(|| "This transcript is no longer in your library.".to_string())?;
         let parts = passages
@@ -124,7 +124,7 @@ impl Engine {
     /// Transcripts on this PC (or in one library, by id), ordered by title.
     pub fn summary_candidates(&self, library_id: Option<&str>) -> Result<Vec<Transcript>, String> {
         Ok(self
-            .store()?
+            .read()?
             .list_rows(library_id)?
             .into_iter()
             .map(transcript_from_row)

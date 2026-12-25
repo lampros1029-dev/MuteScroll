@@ -122,7 +122,7 @@ pub fn cited_passages_text(sources: &[AnswerSource]) -> String {
     cited_passages(sources, &passage_lines)
 }
 
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn copy_answer(conversation_id: Option<String>) -> Result<String, String> {
     let Some(store) = catalog() else {
         return Ok(String::new());
@@ -131,7 +131,7 @@ pub fn copy_answer(conversation_id: Option<String>) -> Result<String, String> {
     answer_copy_text(&guard, conversation_id.as_deref())
 }
 
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn copy_cited_passages(
     conversation_id: Option<String>,
     query: Option<String>,
@@ -147,7 +147,7 @@ pub fn copy_cited_passages(
 }
 
 /// Phase 1 shape: the first cited passage of the latest answer, or the best passage for a query.
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn copy_cited(
     query: Option<String>,
     conversation_id: Option<String>,

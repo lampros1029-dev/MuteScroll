@@ -403,7 +403,7 @@ impl Engine {
     }
 
     pub fn transcript_count(&self) -> usize {
-        self.store()
+        self.read()
             .ok()
             .and_then(|store| store.transcript_count().ok())
             .unwrap_or(0)

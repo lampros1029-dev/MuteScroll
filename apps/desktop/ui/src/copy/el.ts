@@ -42,6 +42,7 @@ export const copyEl: { readonly [K in keyof typeof copy]: string } = {
   searchEmpty: "Δεν βρέθηκε τίποτα. Δοκίμασε λιγότερες ή άλλες λέξεις, ή ψάξε σε όλες τις βιβλιοθήκες.",
   searchEmptyHint: "Ίσως οι απομαγνητοφωνήσεις σου δεν καλύπτουν αυτό το θέμα.",
   searchIdle: "Η αναζήτηση βρίσκει τη στιγμή που ειπώθηκε μια λέξη.",
+  searchRunning: "Αναζήτηση στις απομαγνητοφωνήσεις σου…",
   searchLab: "Λεπτομέρειες αναζήτησης",
   searchMode: "Τρόπος",
   searchConfidence: "Βεβαιότητα",

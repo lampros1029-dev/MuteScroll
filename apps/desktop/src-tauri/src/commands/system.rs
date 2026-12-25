@@ -58,7 +58,7 @@ pub fn system_probe() -> Result<SystemProbe, String> {
 }
 
 /// `runtime_status`: what the embed and chat servers are doing.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn runtime_status() -> Result<RuntimeStatus, String> {
     Ok(msd_runtime::status())
 }
@@ -99,7 +99,7 @@ pub struct IntegrityNotice {
 /// Integrity notice kinds (group EN's `Recovery.notice_kind`); the UI has text for each.
 pub const INTEGRITY_KINDS: &[&str] = &["corpus_rebuilding", "catalog_restored", "catalog_fresh"];
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn app_notices() -> Result<AppNotices, String> {
     let integrity = crate::setup::integrity_notice();
     debug_assert!(integrity

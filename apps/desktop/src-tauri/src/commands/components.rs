@@ -21,7 +21,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::headless::{self, BusyGuard};
 use crate::setup::{
-    current_settings, data_root, models_dir_override, persist_settings, AppSettings, MAIN_WINDOW,
+    change_settings, current_settings, data_root, models_dir_override, AppSettings, MAIN_WINDOW,
 };
 
 pub const PROGRESS_EVENT: &str = "components://progress";
@@ -283,7 +283,7 @@ fn pick(id: Option<String>) -> String {
         .unwrap_or_else(|| STARTER_ID.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn components_list(app: AppHandle) -> Result<Vec<ComponentState>, String> {
     let manager = attach(&app);
     let mut rows = vec![search_row()];
@@ -293,7 +293,7 @@ pub fn components_list(app: AppHandle) -> Result<Vec<ComponentState>, String> {
 
 /// Start (or queue) one download. Without an id, every component that is not ready is queued
 /// (runtime first) and the answer-model row is returned.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn components_start(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
     let manager = attach(&app);
     manager.set_net(net_config());
@@ -307,7 +307,7 @@ pub fn components_start(app: AppHandle, id: Option<String>) -> Result<ComponentS
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn components_pause(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
     let id = pick(id);
     if id == "search" {
@@ -316,7 +316,7 @@ pub fn components_pause(app: AppHandle, id: Option<String>) -> Result<ComponentS
     attach(&app).pause(&id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn components_resume(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
     let id = pick(id);
     if id == "search" {
@@ -327,7 +327,7 @@ pub fn components_resume(app: AppHandle, id: Option<String>) -> Result<Component
     manager.resume(&id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn components_cancel(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
     let id = pick(id);
     if id == "search" {
@@ -338,7 +338,7 @@ pub fn components_cancel(app: AppHandle, id: Option<String>) -> Result<Component
 
 /// "Download now" on a metered connection: downloads may use it until the connection is
 /// unmetered again (or the app restarts). Starts every row that waited for that.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn components_allow_metered(app: AppHandle) -> Result<Vec<ComponentState>, String> {
     let manager = attach(&app);
     manager.set_net(net_config());
@@ -421,10 +421,12 @@ pub fn components_move(
     msd_runtime::shutdown();
     let moved = manager.move_to(&target);
     if moved.is_ok() {
-        let mut next = current_settings();
-        next.models_dir = Some(target.display().to_string());
-        persist_settings(&next)?;
-        crate::setup::reload_settings();
+        change_settings(|current| {
+            Ok(AppSettings {
+                models_dir: Some(target.display().to_string()),
+                ..current.clone()
+            })
+        })?;
     }
     restart_runtime();
     moved?;

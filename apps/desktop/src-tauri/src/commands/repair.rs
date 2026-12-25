@@ -22,9 +22,7 @@ use msd_components::RUNTIME_ID;
 use msd_types::paths;
 
 use crate::commands::components::{manager, restart_runtime};
-use crate::setup::{
-    current_settings, data_root, engine, persist_settings, reload_settings, AppSettings,
-};
+use crate::setup::{change_saved_settings, current_settings, data_root, engine, AppSettings};
 
 /// English or Greek, following the app's language setting.
 fn tr(en: &str, el: &str) -> String {
@@ -169,21 +167,21 @@ fn newest_backup() -> Option<PathBuf> {
         .map(|(_, p)| p)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn repair_reset_settings() -> Result<bool, String> {
-    let current = current_settings();
-    let next = AppSettings {
-        models_dir: current.models_dir,
-        backup_schedule: current.backup_schedule,
-        backup_folder: current.backup_folder,
-        backup_last_at: current.backup_last_at,
-        // Resetting settings does not bring the first-run walkthrough back.
-        onboarded: current.onboarded,
-        onboarding_step: current.onboarding_step,
-        ..AppSettings::default()
-    };
-    persist_settings(&next)?;
-    reload_settings();
+    let next = change_saved_settings(|current| {
+        let current = current.clone();
+        Ok(AppSettings {
+            models_dir: current.models_dir,
+            backup_schedule: current.backup_schedule,
+            backup_folder: current.backup_folder,
+            backup_last_at: current.backup_last_at,
+            // Resetting settings does not bring the first-run walkthrough back.
+            onboarded: current.onboarded,
+            onboarding_step: current.onboarding_step,
+            ..AppSettings::default()
+        })
+    })?;
     crate::commands::components::manager().set_net(crate::commands::components::net_config());
     if let Some(app) = crate::setup::app_handle() {
         crate::setup::apply_window_theme(app, &next.theme);
@@ -402,7 +400,7 @@ pub fn repair_move_data(
 }
 
 /// The last data-folder move's outcome, once (`null` when there was none).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn repair_move_result() -> Result<Option<crate::datamove::MoveResult>, String> {
     Ok(crate::datamove::take_result(&crate::setup::state_dir()))
 }

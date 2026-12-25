@@ -6,7 +6,7 @@
 //! model runs, and exits when its engine is dropped.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -238,9 +238,28 @@ impl PauseSet {
     }
 }
 
+/// A query's vector on its way to the `query_cache` table.
+#[derive(Debug, Clone)]
+pub struct QueryVector {
+    pub key: String,
+    pub model_id: String,
+    pub vector: Vec<f32>,
+}
+
+/// Query vectors kept in the `query_cache` table (least recently used ones go first).
+pub const QUERY_CACHE_SIZE: usize = 2_000;
+/// Query vectors that wait to be saved; beyond this the oldest is not saved (it is only a cache).
+const QUERY_VECTORS_WAITING: usize = 256;
+
 /// State shared by the engine and its worker thread.
 pub struct Shared {
+    /// The connection that writes. A write can hold it for seconds: with other work on a hard
+    /// disk (loading a 1.3 GB model) one flush took 10.9 s (25 Dec measurement).
     pub store: Mutex<SqliteStore>,
+    /// A second connection that only reads, so nothing being written holds a search up
+    /// (`None` for an in-memory library, which has a single connection).
+    reader: Option<Mutex<SqliteStore>>,
+    query_vectors: Mutex<Vec<QueryVector>>,
     /// Vectors of the model currently loaded (`None` until the first load).
     pub vectors: RwLock<Option<VectorIndex>>,
     pub status: Mutex<EmbedStatus>,
@@ -258,12 +277,18 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(store: SqliteStore, embedder: EmbedderSource) -> Result<Self, String> {
+    pub fn new(
+        store: SqliteStore,
+        reader: Option<SqliteStore>,
+        embedder: EmbedderSource,
+    ) -> Result<Self, String> {
         // Counted on first use, not here: a COUNT over a large library is thousands of random
         // reads on a cold HDD, and opening the library must stay fast (plan 3.15 cold start).
         let chunks = CHUNKS_UNKNOWN;
         Ok(Self {
             store: Mutex::new(store),
+            reader: reader.map(Mutex::new),
+            query_vectors: Mutex::new(Vec::new()),
             vectors: RwLock::new(None),
             status: Mutex::new(EmbedStatus::default()),
             signal: Signal::default(),
@@ -273,6 +298,53 @@ impl Shared {
             chunk_total: AtomicU64::new(chunks),
             embedder,
         })
+    }
+
+    /// The connection for reading: see [`Self::reader`]. It sees every finished write.
+    pub fn read(&self) -> Option<MutexGuard<'_, SqliteStore>> {
+        self.reader.as_ref().unwrap_or(&self.store).lock().ok()
+    }
+
+    /// Hand a query's vector to the worker, which saves it ([`Self::save_query_vectors`]).
+    pub fn save_query_vector_later(&self, vector: QueryVector) {
+        if let Ok(mut waiting) = self.query_vectors.lock() {
+            waiting.retain(|v| v.key != vector.key);
+            if waiting.len() >= QUERY_VECTORS_WAITING {
+                waiting.remove(0);
+            }
+            waiting.push(vector);
+        }
+    }
+
+    /// Save the query vectors that wait. They are taken only once this can write, so
+    /// [`Self::forget_query_vectors`] never misses one that is on its way.
+    pub fn save_query_vectors(&self) {
+        let some = self.query_vectors.lock().is_ok_and(|v| !v.is_empty());
+        if !some {
+            return;
+        }
+        let Ok(store) = self.store.lock() else {
+            return;
+        };
+        let waiting = self
+            .query_vectors
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        for v in waiting {
+            let _ = store.query_cache_put(&v.key, &v.model_id, &v.vector, QUERY_CACHE_SIZE);
+        }
+    }
+
+    /// Drop every cached query vector: those that wait and those on disk.
+    pub fn forget_query_vectors(&self) {
+        let Ok(store) = self.store.lock() else {
+            return;
+        };
+        if let Ok(mut waiting) = self.query_vectors.lock() {
+            waiting.clear();
+        }
+        let _ = store.query_cache_clear(None);
     }
 
     pub fn set_state(&self, state: EmbedState, error: Option<String>) {
@@ -370,7 +442,7 @@ impl Shared {
     pub fn reembed_progress(&self) -> Option<(u64, u64)> {
         let embedder = (self.embedder)()?;
         let model_id = embedder.model_id();
-        let store = self.store.lock().ok()?;
+        let store = self.read()?;
         match store.vector_plan(&model_id).ok()? {
             VectorPlan::Shadow { .. } => store.shadow_progress(&model_id).ok(),
             VectorPlan::Live => None,
@@ -391,7 +463,7 @@ impl Shared {
     }
 
     pub fn refresh_chunk_total(&self) {
-        if let Ok(store) = self.store.lock() {
+        if let Some(store) = self.read() {
             if let Ok(chunks) = store.chunk_count() {
                 self.chunk_total.store(chunks, Ordering::Relaxed);
             }
@@ -567,6 +639,7 @@ fn worker_loop(weak: Weak<Shared>) {
         if shared.stop.load(Ordering::Relaxed) {
             return;
         }
+        shared.save_query_vectors();
         if !shared.warmed.load(Ordering::Relaxed) && started.elapsed() < WARM_WAIT {
             wait(shared, Duration::from_millis(200));
             continue;

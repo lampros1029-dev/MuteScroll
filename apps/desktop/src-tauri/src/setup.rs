@@ -368,15 +368,64 @@ fn load_settings() -> AppSettings {
         .unwrap_or_default()
 }
 
+/// Changes to the settings go one after another, from the change to the save.
+static CHANGING_SETTINGS: Mutex<()> = Mutex::new(());
+
+/// Change the settings and save them; returns the settings before and after. The new ones count
+/// at once: a save can wait seconds for a busy hard disk, and the settings are not locked
+/// meanwhile, because nearly every command reads them. When they cannot be saved, the change
+/// counts until the app closes.
+pub fn change_settings(
+    change: impl FnOnce(&AppSettings) -> Result<AppSettings, String>,
+) -> Result<(AppSettings, AppSettings), String> {
+    let (before, after, saved) = change_settings_with(settings(), change, persist_settings, true)?;
+    if let Err(err) = saved {
+        tracing::warn!("settings kept for this session only: {err}");
+    }
+    Ok((before, after))
+}
+
+/// [`change_settings`] for a change that is worth nothing unsaved (a backup schedule): when it
+/// cannot be saved, the settings stay as they were and this fails.
+pub fn change_saved_settings(
+    change: impl FnOnce(&AppSettings) -> Result<AppSettings, String>,
+) -> Result<AppSettings, String> {
+    let (_, after, saved) = change_settings_with(settings(), change, persist_settings, false)?;
+    saved.map(|()| after)
+}
+
+type Changed = (AppSettings, AppSettings, Result<(), String>);
+
+fn change_settings_with(
+    settings: &Mutex<AppSettings>,
+    change: impl FnOnce(&AppSettings) -> Result<AppSettings, String>,
+    save: impl FnOnce(&AppSettings) -> Result<(), String>,
+    keep_unsaved: bool,
+) -> Result<Changed, String> {
+    let _one_at_a_time = CHANGING_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let busy = || "Settings are busy. Try again.".to_string();
+    let (before, after) = {
+        let mut guard = settings.lock().map_err(|_| busy())?;
+        let after = change(&guard)?;
+        (std::mem::replace(&mut *guard, after.clone()), after)
+    };
+    let saved = save(&after);
+    if saved.is_err() && !keep_unsaved {
+        *settings.lock().map_err(|_| busy())? = before.clone();
+    }
+    Ok((before, after, saved))
+}
+
 /// Re-read settings from the catalog (after a restore replaced it).
 pub fn reload_settings() {
+    let _one_at_a_time = CHANGING_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let fresh = load_settings();
     if let Ok(mut guard) = settings().lock() {
         *guard = fresh;
     }
 }
 
-pub fn persist_settings(next: &AppSettings) -> Result<(), String> {
+fn persist_settings(next: &AppSettings) -> Result<(), String> {
     let store = catalog().ok_or_else(|| "Settings could not be saved on this PC.".to_string())?;
     let guard = store
         .lock()
@@ -1202,6 +1251,45 @@ pub fn on_run_event(app: &AppHandle, event: RunEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 25 Dec: on a busy hard disk one settings save took 11.5 s, and nearly every command reads
+    /// the settings.
+    #[test]
+    fn settings_can_be_read_while_they_are_being_saved() {
+        let slot = Mutex::new(AppSettings::default());
+        let greek = |current: &AppSettings| {
+            Ok(AppSettings {
+                language: "el".into(),
+                ..current.clone()
+            })
+        };
+        let read = || slot.try_lock().map(|s| s.language.clone()).ok();
+        let (before, after, saved) = change_settings_with(
+            &slot,
+            greek,
+            |next| {
+                assert_eq!(read(), Some("el".into()), "locked, or not changed yet");
+                assert_eq!(next.language, "el");
+                Err("the disk is full".into())
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (before.language.as_str(), after.language.as_str()),
+            ("en", "el")
+        );
+        assert!(saved.is_err());
+        assert_eq!(read(), Some("el".into()), "kept for this session");
+
+        *slot.lock().unwrap() = AppSettings::default();
+        let (.., saved) =
+            change_settings_with(&slot, greek, |_| Err("the disk is full".into()), false).unwrap();
+        assert!(saved.is_err());
+        assert_eq!(read(), Some("en".into()), "back to what is saved");
+        assert!(change_settings_with(&slot, |_| Err("no".into()), |_| Ok(()), true).is_err());
+        assert_eq!(read(), Some("en".into()));
+    }
 
     #[test]
     fn a_damaged_database_header_is_seen_without_an_unclean_exit() {
