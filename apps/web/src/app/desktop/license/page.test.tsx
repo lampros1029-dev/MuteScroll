@@ -101,7 +101,7 @@ describe("/desktop/license text", () => {
     expect(paragraphs[0]).toBe("Required Notice: Copyright (c) 2026 Labros Aggelopoulos, trading as MuteScroll (https://mutescroll.xyz)");
     expect(screen.getByRole("heading", { level: 2, name: "PolyForm Noncommercial License 1.0.0" })).toBeTruthy();
     expect(screen.getByRole("heading", { level: 3, name: "No Liability" })).toBeTruthy();
-    expect(screen.getByText("8. Brand").className).toBe("desktop-legal-title");
+    expect(screen.getByText("Good to know").className).toBe("desktop-legal-title");
   });
 
   it("shows the Greek text with ?lang=el and marks the official English part", async () => {
@@ -109,7 +109,7 @@ describe("/desktop/license text", () => {
     await renderPage({ lang: "el" });
     expect(screen.getByRole("heading", { level: 1, name: LICENSE_COPY.el.title })).toBeTruthy();
     expect(renderedText(article())).toBe(sourceText(EULA_EL));
-    expect(screen.getByText("8. Σήμα").className).toBe("desktop-legal-title");
+    expect(screen.getByText("Καλό είναι να ξέρεις").className).toBe("desktop-legal-title");
     const official = screen.getByRole("heading", { level: 2, name: "PolyForm Noncommercial License 1.0.0" });
     expect(official.closest("[lang]")?.getAttribute("lang")).toBe("en");
     expect(screen.getByText(/^Η άδεια καλύπτει το λογισμικό/).closest("[lang]")?.getAttribute("lang")).toBe("el");

@@ -1,9 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { connection } from "next/server";
 
 import { LegalDocument } from "../../components/legal-document";
-import { desktopGate } from "../../lib/desktop-release";
 import {
   CONTACT_MAILTO,
   MIN_PAID_AGE,
@@ -14,7 +12,6 @@ import {
 } from "../../lib/legal";
 import { CONTACT_EMAIL, SITE_NAME } from "../../lib/site";
 import { ACCEPTED_LABEL } from "../../lib/upload";
-import { DesktopTerms } from "./desktop-terms";
 
 export const metadata: Metadata = {
   title: "Terms",
@@ -22,18 +19,11 @@ export const metadata: Metadata = {
   alternates: { canonical: "/terms" },
 };
 
-/** The desktop wording shows only at the public launch. `connection()` makes the flag a request-time value. */
-export default async function TermsPage() {
-  await connection();
-  const showDesktop = desktopGate().public;
+export default function TermsPage() {
   return (
     <LegalDocument
       title="Terms of use"
-      lede={
-        showDesktop
-          ? `These terms apply to the ${SITE_NAME} website, the transcription service, and the API (together, “the web service”). MuteScroll Desktop, the Windows app, is covered by its own licence and by section 13.`
-          : `These terms apply to the ${SITE_NAME} website, the transcription service, and the API.`
-      }
+      lede={`These terms apply to the ${SITE_NAME} website, the transcription service, and the API.`}
       updated="16 December 2026"
     >
       <section aria-labelledby="service">
@@ -47,19 +37,10 @@ export default async function TermsPage() {
           vendor. An upload is an audio or video file you provide, such as a voice note, an interview, or a meeting. It
           is transcribed from its audio, and that audio goes to Groq in the same way. The formats are: {ACCEPTED_LABEL}
         </p>
-        {showDesktop ? (
-          <p>
-            The web service returns timestamped text, confidence flags, and exports. It does not return video frames. It
-            does not summarize, translate, or check claims; your assistant does that with the text. MuteScroll Desktop is
-            different: it can answer questions about your transcripts and summarize them with a model that runs on your
-            PC (section 13).
-          </p>
-        ) : (
-          <p>
-            MuteScroll returns timestamped text, confidence flags, and exports. It does not return video frames. It does
-            not summarize, translate, or check claims. Your assistant does that with the text.
-          </p>
-        )}
+        <p>
+          MuteScroll returns timestamped text, confidence flags, and exports. It does not return video frames. It does
+          not summarize, translate, or check claims. Your assistant does that with the text.
+        </p>
         <p>MuteScroll does not affiliate with, endorse, or operate any video platform.</p>
       </section>
 
@@ -192,7 +173,6 @@ export default async function TermsPage() {
           of 12 months is limited to the amount paid for your MuteScroll plan during the 3 months before the claim. We
           are not liable for lost profits, or for a decision you take from a transcript.
         </p>
-        {showDesktop ? <p>For MuteScroll Desktop, which is free, section 13 and the licence apply.</p> : null}
       </section>
 
       <section aria-labelledby="law">
@@ -209,8 +189,6 @@ export default async function TermsPage() {
           the change affects a paid plan, we will email you.
         </p>
       </section>
-
-      {showDesktop ? <DesktopTerms /> : null}
     </LegalDocument>
   );
 }
