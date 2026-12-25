@@ -609,6 +609,73 @@ fn the_memory_guard_refuses_before_starting_anything() {
     assert_eq!(answer.unwrap_err(), err, "Ask gets the same clear message");
 }
 
+/// A chat server that needs about 1.9 GB and a ranking server that holds about 0.3 GB. The PC has
+/// `with` MB free while the ranking model is in memory (or loading), 8 GB once it is gone.
+fn chat_and_ranking(
+    name: &str,
+    model: &str,
+    with: u64,
+) -> (PathBuf, Arc<ManagedServer>, Arc<ManagedServer>) {
+    let dir = scratch(name);
+    let mut cfg = config(&dir, ServerRole::Rerank, model, Device::Cpu);
+    cfg.model_mb = 157;
+    let ranking = ManagedServer::new(cfg);
+    ranking.set_ram_probe(Some(Arc::new(|| Some(8000))));
+    let mut cfg = config(&dir, ServerRole::Chat, "chat.gguf", Device::Cpu);
+    cfg.model_mb = 1200;
+    let chat = ManagedServer::new(cfg);
+    let seen = Arc::clone(&ranking);
+    chat.set_ram_probe(Some(Arc::new(move || {
+        let held = seen.is_running() || seen.loading();
+        Some(if held { with } else { 8000 })
+    })));
+    let other = Arc::clone(&ranking);
+    chat.set_make_room(Some(Arc::new(move |short_mb| other.give_way(short_mb))));
+    (dir, chat, ranking)
+}
+
+#[test]
+fn answers_take_the_memory_of_the_ranking_model_when_it_is_short() {
+    let (_dir, chat, ranking) = chat_and_ranking("make-room", "rr.gguf", 1700);
+    ranking.ensure_running().unwrap();
+    chat.ensure_running().unwrap();
+    assert_eq!(chat.last_guard(), Some(Guard::Ok));
+    assert!(!ranking.is_running());
+    // A search while the answer model loads does not bring it straight back.
+    let err = ranking.ensure_running().unwrap_err();
+    assert!(err.contains("Not enough free memory"), "{err}");
+    chat.stop();
+}
+
+#[test]
+fn answers_also_stop_a_ranking_model_that_is_still_loading() {
+    // The fake answers /health with 503 ("loading the model") for 4 s.
+    let (_dir, chat, ranking) = chat_and_ranking("make-room-loading", "lateready.gguf", 1700);
+    assert!(ranking.ensure_running_until(&|| true).unwrap().is_none());
+    assert!(ranking.loading() && !ranking.is_running());
+    chat.ensure_running().unwrap();
+    assert!(!ranking.loading() && !ranking.is_running());
+    chat.stop();
+}
+
+#[test]
+fn the_ranking_model_stays_when_stopping_it_would_not_be_enough() {
+    let (dir, chat, ranking) = chat_and_ranking("no-room", "rr.gguf", 900);
+    ranking.ensure_running().unwrap();
+    let err = chat.ensure_running().unwrap_err();
+    assert!(err.contains("Not enough free memory"), "{err}");
+    let log = std::fs::read_to_string(dir.join("logs").join("runtime.log")).unwrap();
+    assert!(
+        log.contains("chat not loaded: needs 1900 MB of free memory, 900 MB free"),
+        "{log}"
+    );
+    assert!(
+        ranking.is_running(),
+        "1 GB is missing and it holds a third of that"
+    );
+    ranking.stop();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Wave 3: Stop during a model load, host protection, CPU prompt batches, GPU incidents, the
 // start check.

@@ -13,8 +13,9 @@
 //! - Before any server starts, the start check (plan 7.7, [`crate::startcheck`]) reads the
 //!   import tables and runs `llama-server --version`.
 //! - The reranker, when the manifest has one, runs on the CPU at below-normal priority. T2/T3 load
-//!   it after the embed server and keep it; T1 loads it on the first search and unloads it when
-//!   idle; T0 never uses it. Short memory keeps it off, and search never waits for it to load.
+//!   it last, after the embed server and the answer model's first measurement, and keep it; T1
+//!   loads it on the first search and unloads it when idle; T0 never uses it. Short memory keeps
+//!   it off, and search never waits for it to load.
 //! - A host thread keeps background servers polite (plan 4.3, [`crate::host`]).
 //! - Search never waits for any of this: empty slots mean BM25-only search.
 
@@ -41,7 +42,7 @@ use crate::host;
 use crate::launch::{Device, ServerRole};
 use crate::rerank::LlamaReranker;
 use crate::startcheck::{self, StartCheck};
-use crate::supervisor::{ManagedServer, ServerConfig, ServerStatus};
+use crate::supervisor::{MakeRoom, ManagedServer, ServerConfig, ServerStatus};
 
 struct Runtime {
     data_root: PathBuf,
@@ -463,7 +464,7 @@ impl StartGate {
 }
 
 /// One line in `logs\runtime.log` (start checks; capped at 1 MB, then a fresh file).
-fn log_line(logs: &Path, line: &str) {
+pub(crate) fn log_line(logs: &Path, line: &str) {
     use std::io::Write;
     if std::fs::create_dir_all(logs).is_err() {
         return;
@@ -696,39 +697,6 @@ fn run(rt: Arc<Runtime>) {
             }
         }
 
-        // The reranker, when there is one: published at once, loaded in the background.
-        let have_rerank = rt.rerank.lock().map(|r| r.is_some()).unwrap_or(true);
-        let rerank_c = manifest
-            .by_role(Role::Rerank)
-            .filter(|c| !rerank_blocked && choice.tier != Tier::T0 && quick_ready(c, &layout));
-        if let (Some(exe), Some(c), false, false) = (&exe, rerank_c, have_rerank, stopped(&rt)) {
-            let server = ManagedServer::new(ServerConfig {
-                role: ServerRole::Rerank,
-                exe: exe.clone(),
-                model: layout.file_path(c),
-                logs_dir: logs.clone(),
-                ctx: 2048,
-                threads: hw.rerank_threads(),
-                preferred: Device::Cpu,
-                gpu_name: None,
-                pooling: None,
-                model_mb: c.size / (1024 * 1024),
-                health_timeout: Duration::from_secs(120),
-                background: true,
-            });
-            models().set_reranker(Some(Arc::new(LlamaReranker::new(
-                Arc::clone(&server),
-                rerank_model_id(c),
-            ))));
-            if let Ok(mut slot) = rt.rerank.lock() {
-                *slot = Some(Arc::clone(&server));
-            }
-            if choice.tier.eager_rerank() {
-                // On its own thread; a failure shows up as "fast mode" and is tried again later.
-                let _ = server.ensure_running_until(&|| true);
-            }
-        }
-
         // Chat: published once its files are verified; loads lazily except on T3.
         let have_chat = rt.chat.lock().map(|c| c.is_some()).unwrap_or(true);
         let safe_mode = env_on(SAFE_MODE_ENV);
@@ -758,6 +726,16 @@ fn run(rt: Arc<Runtime>) {
                     health_timeout: Duration::from_secs(300),
                     background: false,
                 });
+                // Answers come before the order of the results: when memory is short, the
+                // reranker gives its part back, and loads again at a later search if both fit.
+                let holder = Arc::downgrade(&rt);
+                let make_room: MakeRoom = Arc::new(move |short_mb| {
+                    let rerank = holder
+                        .upgrade()
+                        .and_then(|rt| rt.rerank.lock().ok().and_then(|r| r.clone()));
+                    rerank.is_some_and(|r| r.give_way(short_mb))
+                });
+                server.set_make_room(Some(Arc::clone(&make_room)));
                 let chat = Arc::new(LlamaChat::new(
                     Arc::clone(&server),
                     chat_model_id(c),
@@ -785,6 +763,7 @@ fn run(rt: Arc<Runtime>) {
                         &chat_model_id(c),
                         &runtime_build(exe),
                         &logs,
+                        Some(make_room),
                     );
                     // When neither device could be measured (the memory guard, a busy PC), the
                     // planned device stays and the benchmark runs again at the next start.
@@ -804,6 +783,41 @@ fn run(rt: Arc<Runtime>) {
                         chat_retry_at = Instant::now() + Duration::from_secs(60);
                     }
                 }
+            }
+        }
+
+        // The reranker, when there is one: published at once, loaded in the background. It comes
+        // last: at a first start the answer model is read from disk above to measure this PC, so
+        // the reranker's file is not read at the same time.
+        let have_rerank = rt.rerank.lock().map(|r| r.is_some()).unwrap_or(true);
+        let rerank_c = manifest
+            .by_role(Role::Rerank)
+            .filter(|c| !rerank_blocked && choice.tier != Tier::T0 && quick_ready(c, &layout));
+        if let (Some(exe), Some(c), false, false) = (&exe, rerank_c, have_rerank, stopped(&rt)) {
+            let server = ManagedServer::new(ServerConfig {
+                role: ServerRole::Rerank,
+                exe: exe.clone(),
+                model: layout.file_path(c),
+                logs_dir: logs.clone(),
+                ctx: 2048,
+                threads: hw.rerank_threads(),
+                preferred: Device::Cpu,
+                gpu_name: None,
+                pooling: None,
+                model_mb: c.size / (1024 * 1024),
+                health_timeout: Duration::from_secs(120),
+                background: true,
+            });
+            models().set_reranker(Some(Arc::new(LlamaReranker::new(
+                Arc::clone(&server),
+                rerank_model_id(c),
+            ))));
+            if let Ok(mut slot) = rt.rerank.lock() {
+                *slot = Some(Arc::clone(&server));
+            }
+            if choice.tier.eager_rerank() {
+                // On its own thread; a failure shows up as "fast mode" and is tried again later.
+                let _ = server.ensure_running_until(&|| true);
             }
         }
 
@@ -1008,6 +1022,7 @@ pub fn run_benchmark(
     model_id: &str,
     runtime: &str,
     logs: &Path,
+    make_room: Option<MakeRoom>,
 ) -> BenchFile {
     let measure = |device: &Device, name: Option<String>| -> Option<(BenchResult, String)> {
         let server = ManagedServer::new(ServerConfig {
@@ -1026,6 +1041,7 @@ pub fn run_benchmark(
             health_timeout: Duration::from_secs(300),
             background: false,
         });
+        server.set_make_room(make_room.clone());
         let chat = LlamaChat::new(Arc::clone(&server), model_id, choice.tier.chat_ctx());
         if let Ok(mut o) = chat.overrides.lock() {
             *o = Some(serde_json::json!({"temperature": 0.0, "top_k": 1, "seed": 7}));

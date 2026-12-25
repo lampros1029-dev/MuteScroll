@@ -1163,6 +1163,22 @@ function freshJobs(): MockJob[] {
       folder: `${COMPONENTS_ROOT}\\models`,
       url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
     },
+    {
+      id: "rerank",
+      status: "queued",
+      progress: 0,
+      received: 0,
+      total: 164_358_208,
+      name: "Better ranking",
+      purpose: "Puts the closest passages first.",
+      role: "rerank",
+      version: "multilingual-reranker-small v1.2 Q8_0 @ a0e2e10",
+      model_name: "multilingual-reranker-small",
+      license: "Apache-2.0",
+      source_host: "huggingface.co",
+      folder: `${COMPONENTS_ROOT}\\models`,
+      url: "https://huggingface.co/Q-P1NG/multilingual-reranker-small-GGUF/resolve/a0e2e10622415f99f31393a13e22c9fb53a2f08e/multilingual-reranker-small-v1.2-Q8_0.gguf",
+    },
   ];
 }
 
@@ -1616,6 +1632,13 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
       }
       return jobRow(job) as T;
     }
+    case "components_pause_all":
+      for (const job of jobs) {
+        if (job.status === "downloading" || job.status === "waiting") {
+          job.status = "paused";
+        }
+      }
+      return snapshotJobs() as T;
     case "components_verify": {
       const job = findJob(asComponentId(args));
       job.status = "ready";
@@ -1795,7 +1818,12 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
     }
     case "repair_remove_models":
       // Like the core: role kinds, named by the UI in its own language (UX3-06).
-      return { ok: true, detail: "embed,chat", roles: ["embed", "chat"], bytes: 1_700_000_000 } as T;
+      return {
+        ok: true,
+        detail: "embed,chat,rerank",
+        roles: ["embed", "chat", "rerank"],
+        bytes: 1_755_049_504,
+      } as T;
     case "repair_move_data":
       return { ok: true, kind: "restarting", detail: argString(args, "dir") ?? "D:\\MuteScroll data" } as T;
     case "repair_move_result":

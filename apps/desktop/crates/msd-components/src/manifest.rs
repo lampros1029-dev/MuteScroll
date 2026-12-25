@@ -9,6 +9,8 @@ pub const RUNTIME_ID: &str = "runtime";
 pub const EMBED_ID: &str = "embed";
 /// The starter answer model. The UI calls this row "answers".
 pub const STARTER_ID: &str = "answers";
+/// The ranking model: search and answers work without it.
+pub const RERANK_ID: &str = "rerank";
 
 /// The pinned manifest shipped inside the app.
 pub const COMPILED_MANIFEST: &str = include_str!("../../../resources/components.toml");
@@ -200,8 +202,8 @@ fn join_relative(root: &Path, rel: &str) -> PathBuf {
         .fold(root.to_path_buf(), |acc, part| acc.join(part))
 }
 
-pub fn known_ids() -> [&'static str; 3] {
-    [RUNTIME_ID, EMBED_ID, STARTER_ID]
+pub fn known_ids() -> [&'static str; 4] {
+    [RUNTIME_ID, EMBED_ID, STARTER_ID, RERANK_ID]
 }
 
 #[cfg(test)]
@@ -209,9 +211,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compiled_manifest_pins_the_three_approved_files() {
+    fn compiled_manifest_pins_the_four_approved_files() {
         let m = Manifest::compiled();
-        assert_eq!(m.components.len(), 3);
+        assert_eq!(m.components.len(), 4);
         let runtime = m.get(RUNTIME_ID).unwrap();
         assert_eq!(runtime.kind, Kind::Zip);
         assert!(runtime.file.contains("vulkan-x64"));
@@ -227,6 +229,11 @@ mod tests {
         assert_eq!(chat.id, STARTER_ID);
         assert!(chat.file.ends_with("Q4_K_M.gguf"));
         assert!(chat.size > 1_200_000_000 && chat.size < 1_400_000_000);
+        // The ranking model downloads last: nothing waits for it.
+        let rerank = m.by_role(Role::Rerank).unwrap();
+        assert_eq!(rerank.id, RERANK_ID);
+        assert_eq!(rerank.size, 164_358_208);
+        assert_eq!(m.components.last().map(|c| c.role), Some(Role::Rerank));
         for c in &m.components {
             assert!(c.urls.iter().all(|u| u.starts_with("https://")));
             if c.role != Role::Runtime {
@@ -235,7 +242,7 @@ mod tests {
                 assert!(!c.urls[0].contains("/resolve/main/"));
             }
         }
-        assert_eq!(known_ids(), [RUNTIME_ID, EMBED_ID, STARTER_ID]);
+        assert_eq!(known_ids(), [RUNTIME_ID, EMBED_ID, STARTER_ID, RERANK_ID]);
     }
 
     #[test]

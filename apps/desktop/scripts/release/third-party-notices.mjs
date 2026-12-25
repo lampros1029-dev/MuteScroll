@@ -199,6 +199,7 @@ export function renderNotices({ version, generated, components, crates, npm, sta
     lines.push(`${c.model_name ?? c.name ?? c.id} ${c.version ?? ""}`.trim());
     lines.push(`  Role: ${c.role}. File: ${c.file}. Licence: ${c.license ?? "unknown"}.`);
     if (c.license_url) lines.push(`  Licence and model card: ${c.license_url}`);
+    if (c.notice) lines.push(`  ${c.notice}`);
     for (const u of c.urls ?? []) lines.push(`  Source: ${u}`);
     // licence files shipped inside the runtime folder (llama.cpp, LLVM OpenMP for libomp.dll)
     if (c.role === "runtime") {

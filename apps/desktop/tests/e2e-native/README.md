@@ -30,7 +30,8 @@ gitignored): `report-<mode>.json`, screenshots in `shots\`, app logs in `logs\`.
 Checks, in order: the window opens on `tauri.localhost` with the IPC; onboarding is completed and
 English picked (a new profile follows the PC's display language); three exports of the msd-ingest
 fixtures are imported (JSON, Markdown, SRT); Search finds a passage with its timestamp, a nonsense
-query shows the no-match hint, a Greek query finds the Greek transcript; Ask streams and finishes
+query shows the no-match hint, a Greek query finds the Greek transcript; the ranking model orders a
+search (real and fake); Ask streams and finishes
 (real: answered with a source; fake: answered; none: the download and search offers); the Greek UI;
 offline mode's banner and "Turn off offline mode"; an assistant through the real bridge
 (initialize, the pinned tools hash, the approval question answered in the app's dialog, search,

@@ -659,7 +659,7 @@ async function phaseRepair() {
     check("repair: Remove models deletes the models in this data folder", removed.ok && removed.value?.ok && linked.length > 0 && left.length === 0, `${JSON.stringify(removed.value || removed.error).slice(0, 200)}; ${linked.length} -> ${left.length}`);
     check("repair: the dev models are untouched", devState() === before, "");
     // UX3-06: roles, not the manifest's English names, cross the IPC.
-    check("repair: Remove models names the removed roles", JSON.stringify(removed.value?.roles ?? []) === JSON.stringify(["embed", "chat"]), JSON.stringify(removed.value?.roles));
+    check("repair: Remove models names the removed roles", JSON.stringify(removed.value?.roles ?? []) === JSON.stringify(["embed", "chat", "rerank"]), JSON.stringify(removed.value?.roles));
     await nav(page, "Help");
     await page.getByRole("button", { name: /Fix a problem|Repair/ }).first().click().catch(() => undefined);
     await sleep(1200);

@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { answersStatus, downloadMeter, summarize, toComponentRows } from "./components-model";
+import {
+  answersStatus,
+  downloadMeter,
+  isResumable,
+  setupStarted,
+  summarize,
+  toComponentRows,
+} from "./components-model";
 import { componentsFolder, movedFolder } from "./components-store";
+import { setupPlans } from "./hardware";
 import { readerRequested, screenAfterOnboarding } from "./navigation";
 import { shellCatalogs } from "./strings";
 import { foldWord, suggestedSearches, wordsOf } from "./suggest";
@@ -111,6 +119,42 @@ describe("status footer", () => {
     expect(answersStatus(waiting, summarize(waiting), en)?.label).toBe(en.statusWaiting);
     const later = rows({ chat: "queued" });
     expect(answersStatus(later, summarize(later), en)?.label).toBe(en.statusAnswersLater);
+  });
+
+  it("does not call for attention when only the ranking model failed: search and answers work", () => {
+    const rerank = (status: string, received = 0) =>
+      toComponentRows([{ id: "rerank", role: "rerank", status, total: 157 * MB, received }]);
+    const failed = [...rows({}), ...rerank("failed")];
+    expect(answersStatus(failed, summarize(failed), en)?.label).toBe(en.statusAnswersReady);
+    expect(downloadMeter(failed, summarize(failed), en)).toBeNull();
+    // Still shown while it downloads, and another failed file still counts.
+    const moving = [...rows({}), ...rerank("downloading", 50 * MB)];
+    expect(answersStatus(moving, summarize(moving), en)?.label).toBe(en.statusAnswersReady);
+    expect(downloadMeter(moving, summarize(moving), en)).toMatch(/^Setting up · \d+%$/);
+    const both = [...rows({ embed: "failed" }), ...rerank("failed")];
+    expect(answersStatus(both, summarize(both), en)?.label).toBe(en.statusFailed);
+  });
+
+  it("does not count or wait for a ranking model that is switched off", () => {
+    const off = toComponentRows([
+      { id: "rerank", role: "rerank", status: "failed", error_kind: "blocked", total: 157 * MB, received: 0 },
+    ]);
+    // Search only, answers never asked for: nothing is being set up.
+    const searchOnly = [...rows({ chat: "queued" }), ...off];
+    expect(setupStarted(searchOnly)).toBe(false);
+    expect(downloadMeter(searchOnly, summarize(searchOnly), en)).toBeNull();
+    expect(summarize(searchOnly).total).toBe(summarize(rows({ chat: "queued" })).total);
+    // Nothing the person can do starts it, so no button offers to.
+    expect(searchOnly.filter(isResumable)).toEqual([]);
+    const plans = setupPlans(searchOnly);
+    expect(plans.recommended.ids).not.toContain("rerank");
+    expect(plans.recommended.bytes).toBe(plans.smaller.bytes);
+    // A paused file and one that failed for another reason can go on.
+    const [paused, failed] = toComponentRows([
+      { id: "a", role: "chat", status: "paused", total: 1, received: 0 },
+      { id: "b", role: "rerank", status: "failed", error_kind: "network", total: 1, received: 0 },
+    ]);
+    expect([paused, failed].every(isResumable)).toBe(true);
   });
 
   it("shows the mini-meter only while a setup runs", () => {

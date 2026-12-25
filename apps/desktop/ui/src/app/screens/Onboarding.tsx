@@ -25,7 +25,7 @@ import type { SearchResponse, Transcript } from "../../ipc/bindings";
 import { inTauri, invokeCommand } from "../../ipc/client";
 import { MeteredPrompt } from "./Components";
 import { useLibrary } from "../library";
-import { setupStarted } from "../shell/components-model";
+import { downloadMeter } from "../shell/components-model";
 import { useComponents } from "../shell/components-store";
 import { formatBytes } from "../shell/format";
 import {
@@ -325,7 +325,6 @@ export function Onboarding({ onDone }: OnboardingProps) {
   const effectiveChoice: SetupChoice = choice ?? (probe ? defaultChoice(probe) : "recommended");
   const plans = useMemo(() => setupPlans(rows), [rows]);
   const card = probe ? hardwareCard(probe, rows, effectiveChoice, s, language) : null;
-  const started = setupStarted(rows);
 
   function chooseLanguage(value: string) {
     if (value === "en" || value === "el") {
@@ -633,7 +632,7 @@ export function Onboarding({ onDone }: OnboardingProps) {
           </VStack>
         </PaperSheet>
 
-        {started && summary.total > 0 && !summary.allReady ? (
+        {summary.total > 0 && downloadMeter(rows, summary, s) !== null ? (
           <ProgressBar
             label={fill(s.obDownloading, {
               received: sizeOf(summary.received),

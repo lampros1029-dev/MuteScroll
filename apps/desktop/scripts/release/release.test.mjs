@@ -177,7 +177,10 @@ test("notices text lists components and de-duplicates licence texts", () => {
   const text = renderNotices({
     version: "1.2.3",
     generated: "2026-12-23",
-    components: [{ id: "embed", role: "embed", file: "e.gguf", license: "Apache-2.0", urls: ["https://h/e"] }],
+    components: [
+      { id: "embed", role: "embed", file: "e.gguf", license: "Apache-2.0", urls: ["https://h/e"] },
+      { id: "rerank", role: "rerank", file: "r.gguf", license: "Apache-2.0", notice: "Copyright 2026 Someone.", urls: [] },
+    ],
     crates: [
       { name: "a", version: "1", license: "MIT", texts: [{ file: "LICENSE", text: "same text" }] },
       { name: "b", version: "2", license: "MIT", texts: [{ file: "LICENSE", text: "same text" }] },
@@ -188,6 +191,7 @@ test("notices text lists components and de-duplicates licence texts", () => {
   });
   assert.match(text, /Version 1\.2\.3/);
   assert.match(text, /e\.gguf\. Licence: Apache-2\.0/);
+  assert.match(text, /r\.gguf\. Licence: Apache-2\.0\.\r?\n  Copyright 2026 Someone\./);
   assert.equal(text.split("---- Text 1 ----").length, 2);
   assert.ok(!text.includes("---- Text 2 ----"));
   assert.match(text, /Used by: a 1 \(LICENSE\); b 2 \(LICENSE\)/);

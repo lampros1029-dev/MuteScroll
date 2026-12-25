@@ -1326,3 +1326,245 @@ fn a_connection_that_turns_metered_mid_download_pauses_it_and_resumes_with_a_ran
     assert_eq!(fs::read(path).unwrap(), model);
     fs::remove_dir_all(&dir).ok();
 }
+
+// ---------------------------------------------------------------------------------------------
+// The ranking model is extra: it never holds up a file that search or answers need.
+// ---------------------------------------------------------------------------------------------
+
+fn models_manifest(models: &[(&str, &str, &str, &[u8])]) -> Manifest {
+    let mut text = String::from("schema = 1\n");
+    for (id, role, url, body) in models {
+        text.push_str(&format!(
+            "[[component]]\nid = \"{id}\"\nrole = \"{role}\"\nname = \"{id}\"\nversion = \"t1\"\nfile = \"{id}.gguf\"\nkind = \"model\"\nsize = {}\nsha256 = \"{}\"\nlicense = \"Apache-2.0\"\nurls = [\"{url}\"]\n\n",
+            body.len(),
+            sha256_hex(body),
+        ));
+    }
+    Manifest::parse_with(&text, true).unwrap()
+}
+
+/// `answers` and `rerank`, both slow (about 2 s each), in the order of the app's own manifest.
+fn answers_and_ranking(srv: &FaultServer, name: &str) -> (Arc<Manager>, PathBuf, Vec<u8>) {
+    let (answers, rerank) = (data(1_000_000, 51), data(900_000, 52));
+    let slow = |body: &[u8], etag: &str| FileSpec {
+        data: body.to_vec(),
+        etag: etag.into(),
+        delay_ms: 30,
+        ..FileSpec::default()
+    };
+    let aurl = srv.add("/answers.gguf", slow(&answers, "\"a\""));
+    let rurl = srv.add("/rerank.gguf", slow(&rerank, "\"r\""));
+    let dir = scratch(name);
+    let manager = Manager::new(
+        models_manifest(&[
+            ("answers", "chat", &aurl, &answers),
+            ("rerank", "rerank", &rurl, &rerank),
+        ]),
+        dir.join("components"),
+        cfg(),
+    );
+    (manager, dir, rerank)
+}
+
+fn requests(srv: &FaultServer, path: &str) -> usize {
+    srv.log().iter().filter(|l| l.path == path).count()
+}
+
+#[test]
+fn a_needed_file_overtakes_the_ranking_model() {
+    let srv = FaultServer::start();
+    let (manager, dir, rerank) = answers_and_ranking(&srv, "gives-way");
+    let row = |id: &str| manager.get(id).unwrap();
+    manager.start("rerank").unwrap();
+    wait_for(|| row("rerank").received.unwrap_or(0) > 100_000);
+    // The person now wants answers: the ranking model waits, and keeps what it has.
+    manager.start("answers").unwrap();
+    wait_for(|| row("answers").status == "ready");
+    assert!(
+        row("rerank").received.unwrap() < rerank.len() as u64,
+        "answers did not wait for the ranking model"
+    );
+    assert!(row("rerank").status != "paused", "nobody paused it");
+    // It goes on by itself where it stopped.
+    wait_for(|| row("rerank").status == "ready");
+    assert!(srv
+        .log()
+        .iter()
+        .any(|l| l.path == "/rerank.gguf" && l.range.is_some()));
+    assert_eq!(
+        fs::read(manager.ready_path("rerank").unwrap()).unwrap(),
+        rerank
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_cancelled_ranking_model_does_not_come_back_after_the_needed_file() {
+    let srv = FaultServer::start();
+    let (manager, dir, _) = answers_and_ranking(&srv, "cancel-way");
+    let part = manager
+        .layout()
+        .part_path(manager.manifest().get("rerank").unwrap());
+    // Cancelled just before the needed file is asked for, and just after.
+    for cancel_first in [true, false] {
+        manager.start("rerank").unwrap();
+        wait_for(|| manager.get("rerank").unwrap().received.unwrap_or(0) > 100_000);
+        if cancel_first {
+            manager.cancel("rerank").unwrap();
+            manager.start("answers").unwrap();
+        } else {
+            manager.start("answers").unwrap();
+            manager.cancel("rerank").unwrap();
+        }
+        assert!(manager.wait_idle(Duration::from_secs(20)));
+        assert_eq!(manager.get("answers").unwrap().status, "ready");
+        let rerank = manager.get("rerank").unwrap();
+        assert_eq!(rerank.status, "queued", "cancel_first {cancel_first}");
+        assert_eq!(rerank.received, Some(0));
+        assert!(!part.exists(), "cancel_first {cancel_first}");
+        manager.remove("answers").unwrap();
+    }
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_ranking_model_that_made_way_for_two_files_is_queued_once() {
+    let srv = FaultServer::start();
+    let small = data(40_000, 61);
+    let rerank = data(600_000, 62);
+    let spec = |body: &[u8], delay_ms: u64| FileSpec {
+        data: body.to_vec(),
+        etag: "\"w\"".into(),
+        delay_ms,
+        ..FileSpec::default()
+    };
+    let eurl = srv.add("/w-embed.gguf", spec(&small, 0));
+    let aurl = srv.add("/w-answers.gguf", spec(&small, 0));
+    // The wrong bytes: the download fails at the fingerprint check.
+    let rurl = srv.add(
+        "/w-rerank.gguf",
+        FileSpec {
+            corrupt: true,
+            ..spec(&rerank, 60)
+        },
+    );
+    let dir = scratch("way-twice");
+    let manager = Manager::new(
+        models_manifest(&[
+            ("embed", "embed", &eurl, &small),
+            ("answers", "chat", &aurl, &small),
+            ("rerank", "rerank", &rurl, &rerank),
+        ]),
+        dir.join("components"),
+        cfg(),
+    );
+    manager.start("rerank").unwrap();
+    wait_for(|| manager.get("rerank").unwrap().received.unwrap_or(0) > 100_000);
+    manager.start("embed").unwrap();
+    manager.start("answers").unwrap();
+    assert!(manager.wait_idle(Duration::from_secs(30)));
+    assert_eq!(manager.get("rerank").unwrap().status, "failed");
+    let from_the_start = srv
+        .log()
+        .iter()
+        .filter(|l| l.path == "/w-rerank.gguf" && l.range.is_none())
+        .count();
+    assert_eq!(from_the_start, 1, "not downloaded a second time by itself");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn pause_all_stops_what_waits_in_the_queue_too() {
+    let srv = FaultServer::start();
+    let (manager, dir, _) = answers_and_ranking(&srv, "pause-all");
+    let row = |id: &str| manager.get(id).unwrap();
+    manager.start_all();
+    wait_for(|| row("answers").received.unwrap_or(0) > 100_000);
+    manager.pause_all();
+    assert!(manager.wait_idle(Duration::from_secs(10)));
+    assert_eq!(row("answers").status, "paused");
+    assert_eq!(row("rerank").status, "paused");
+    assert_eq!(
+        requests(&srv, "/rerank.gguf"),
+        0,
+        "nothing else started downloading"
+    );
+    assert!(!manager.is_busy());
+    // Resumed in any order, the needed file comes first.
+    manager.resume("rerank").unwrap();
+    manager.resume("answers").unwrap();
+    wait_for(|| row("answers").status == "ready");
+    assert!(row("rerank").status != "ready");
+    wait_for(|| row("rerank").status == "ready");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_file_that_was_never_asked_for_is_not_work() {
+    let srv = FaultServer::start();
+    let (manager, dir, _) = answers_and_ranking(&srv, "not-busy");
+    let busy = Arc::new(Mutex::new(Vec::new()));
+    let (sink, weak) = (Arc::clone(&busy), Arc::downgrade(&manager));
+    manager.set_listener(Some(Arc::new(
+        move |e: &msd_types::api::ComponentProgress| {
+            if let Some(m) = weak.upgrade() {
+                sink.lock()
+                    .unwrap()
+                    .push((e.id.clone(), e.status.clone(), m.is_busy()));
+            }
+        },
+    )));
+    let last = || busy.lock().unwrap().last().cloned().unwrap();
+    // Its row says "queued" like one in the queue, but nothing is going on.
+    assert_eq!(manager.get("rerank").unwrap().status, "queued");
+    assert!(!manager.is_busy() && !manager.is_pending("rerank"));
+    // "Pause all" and offline mode leave it alone.
+    manager.pause_all();
+    assert_eq!(manager.get("rerank").unwrap().status, "queued");
+
+    manager.start_all();
+    assert!(manager.is_busy() && manager.is_pending("rerank"));
+    wait_for(|| manager.get("rerank").unwrap().status == "ready");
+    assert!(manager.wait_idle(Duration::from_secs(10)));
+    assert_eq!(last(), ("rerank".into(), "ready".into(), false));
+    // Removing it is not a download either.
+    manager.remove("rerank").unwrap();
+    assert_eq!(last(), ("rerank".into(), "queued".into(), false));
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(windows)]
+#[test]
+fn remove_waits_for_a_file_that_is_still_open_and_says_so_when_it_stays_open() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let srv = FaultServer::start();
+    let (manager, dir, _) = answers_and_ranking(&srv, "remove-open");
+    manager.start("rerank").unwrap();
+    wait_for(|| manager.get("rerank").unwrap().status == "ready");
+    let path = manager.ready_path("rerank").unwrap();
+    // A model server that still has the file open: others may read it, not delete it.
+    let open = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap()
+    };
+    let held = open();
+    assert!(manager.remove("rerank").is_err());
+    assert_eq!(
+        manager.get("rerank").unwrap().status,
+        "ready",
+        "the file is still there, and the app says so"
+    );
+    drop(held);
+    let held = open();
+    let closing = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(700));
+        drop(held);
+    });
+    assert_eq!(manager.remove("rerank").unwrap().status, "queued");
+    closing.join().unwrap();
+    assert!(!path.exists());
+    fs::remove_dir_all(&dir).ok();
+}

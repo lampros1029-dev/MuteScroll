@@ -33,6 +33,10 @@ const WAIT_FOR_INTERNET: Duration = Duration::from_secs(30);
 /// How often a row held by a metered connection checks the connection again.
 const METERED_RECHECK: Duration = Duration::from_secs(30);
 
+/// How long `remove` waits for a model server to let go of its file (a load that was told to
+/// stop ends within about 2 s).
+const REMOVE_WAIT: Duration = Duration::from_secs(4);
+
 struct Row {
     job: DownloadJob,
     control: Arc<Control>,
@@ -139,12 +143,9 @@ impl Manager {
     pub fn start_metered_rows(self: &Arc<Self>) {
         let waiting: Vec<String> = {
             let inner = self.lock();
-            inner
-                .rows
-                .iter()
-                .filter(|(_, row)| row.waits_for_metered())
-                .map(|(id, _)| id.clone())
-                .collect()
+            let held = |id: &str| inner.rows.get(id).is_some_and(Row::waits_for_metered);
+            let ids = self.manifest.components.iter().map(|c| &c.id);
+            ids.filter(|id| held(id)).cloned().collect()
         };
         for id in waiting {
             let _ = self.start(&id);
@@ -340,12 +341,87 @@ impl Manager {
                     if !inner.queue.iter().any(|q| q == id) {
                         inner.queue.push_back(id.to_string());
                     }
+                    self.make_way_for(id, inner);
                 }
             }
         }
         self.emit(id);
         self.ensure_worker();
         self.get(id)
+    }
+
+    /// Search and answers work without this file, so it never holds up one they need.
+    fn is_extra(&self, id: &str) -> bool {
+        self.manifest
+            .get(id)
+            .is_some_and(|c| c.role == Role::Rerank)
+    }
+
+    /// `id` was queued while an extra file downloads: that one goes back in the queue with its
+    /// part kept, and goes on after `id`.
+    fn make_way_for(&self, id: &str, inner: &mut Inner) {
+        let Some(active) = inner.active.clone() else {
+            return;
+        };
+        if active == id || self.is_extra(id) || !self.is_extra(&active) {
+            return;
+        }
+        if let Some(row) = inner.rows.get_mut(&active) {
+            let going_on = !row.control.is_paused() && !row.control.is_cancelled();
+            let queued = inner.queue.contains(&active);
+            if row.job.state == DownloadState::Downloading && going_on && !queued {
+                row.control.pause();
+                row.control = Control::new();
+                inner.queue.push_back(active);
+            }
+        }
+    }
+
+    /// The next file in the manifest's order (the runtime first, extra files last), whatever the
+    /// order they were asked for or resumed in.
+    fn take_next(&self, inner: &mut Inner) -> Option<String> {
+        let place = |id: &str| {
+            let all = &self.manifest.components;
+            all.iter().position(|c| c.id == id).unwrap_or(all.len())
+        };
+        let next = (0..inner.queue.len()).min_by_key(|i| place(&inner.queue[*i]))?;
+        inner.queue.remove(next)
+    }
+
+    /// The file is downloading or in the queue. A row whose file was never asked for also says
+    /// `queued`; it is not pending.
+    pub fn is_pending(&self, id: &str) -> bool {
+        let inner = self.lock();
+        inner.active.as_deref() == Some(id) || inner.queue.iter().any(|q| q == id)
+    }
+
+    /// Something is downloading or in the queue.
+    pub fn is_busy(&self) -> bool {
+        let inner = self.lock();
+        inner.active.is_some() || !inner.queue.is_empty()
+    }
+
+    /// Pause what downloads, what is in the queue and what waits for a connection. The queue
+    /// empties first, so nothing starts in the place of what was paused.
+    pub fn pause_all(&self) -> Vec<ComponentState> {
+        let (queued, others) = {
+            let mut inner = self.lock();
+            let queued: Vec<String> = inner.queue.drain(..).collect();
+            let waiting = |row: &Row| row.job.state == DownloadState::WaitingForInternet;
+            let mut others: Vec<String> = inner.active.iter().cloned().collect();
+            others.extend(
+                inner
+                    .rows
+                    .iter()
+                    .filter(|(id, row)| waiting(row) && !queued.contains(id))
+                    .map(|(id, _)| id.clone()),
+            );
+            (queued, others)
+        };
+        for id in queued.iter().chain(&others) {
+            let _ = self.pause(id);
+        }
+        self.list()
     }
 
     /// Queue every component that is not ready, runtime first.
@@ -502,7 +578,18 @@ impl Manager {
                 return Err("Cancel the download first.".into());
             }
             inner.queue.retain(|q| q != id);
-            let layout = self.layout();
+        }
+        let layout = self.layout();
+        // A model server that was just told to stop can hold its file open for a moment longer.
+        if !remove_model_file(&layout.file_path(&c), REMOVE_WAIT) {
+            return Err("The file is still in use, so it was not removed. Try again.".into());
+        }
+        {
+            let mut inner = self.lock();
+            if inner.active.as_deref() == Some(id) {
+                return Err("Cancel the download first.".into());
+            }
+            inner.queue.retain(|q| q != id);
             remove_files(&layout, &c);
             let row = inner.rows.get_mut(id).ok_or_else(not_on_pc)?;
             // The installer's runtime copy stays (it is part of the app), so that row can
@@ -785,13 +872,16 @@ impl Manager {
         loop {
             let next = {
                 let mut inner = self.lock();
-                match inner.queue.pop_front() {
+                match self.take_next(&mut inner) {
                     Some(id) => {
                         inner.active = Some(id.clone());
-                        if let Some(row) = inner.rows.get_mut(&id) {
+                        // This run's switch, taken here: a pause or a restart of the row from
+                        // now on reaches this run.
+                        let control = inner.rows.get_mut(&id).map(|row| {
                             row.job.state = DownloadState::Downloading;
-                        }
-                        Some(id)
+                            Arc::clone(&row.control)
+                        });
+                        Some((id, control.unwrap_or_default()))
                     }
                     None => {
                         inner.active = None;
@@ -800,7 +890,7 @@ impl Manager {
                     }
                 }
             };
-            let Some(id) = next else { return };
+            let Some((id, control)) = next else { return };
             if remote::is_blocked(&id) {
                 // Blocked while it waited in the queue: it is not downloaded.
                 self.finish(&id, Err(DownloadError::Paused));
@@ -825,7 +915,7 @@ impl Manager {
                 };
             }
             let http = &client.as_ref().expect("client was just built").0;
-            let result = self.run_one(http, &cfg, &id);
+            let result = self.run_one(http, &cfg, &id, &control);
             self.finish(&id, result);
         }
     }
@@ -835,20 +925,13 @@ impl Manager {
         http: &reqwest::blocking::Client,
         cfg: &NetConfig,
         id: &str,
+        control: &Control,
     ) -> Result<(), DownloadError> {
         let c = self
             .manifest
             .get(id)
             .ok_or(DownloadError::Io("unknown component".into()))?;
         let layout = self.layout();
-        let control = {
-            let inner = self.lock();
-            inner
-                .rows
-                .get(id)
-                .map(|r| Arc::clone(&r.control))
-                .ok_or(DownloadError::Io("unknown component".into()))?
-        };
         let target = target_for(c, &layout);
         // Windows does not sleep mid-download on AC power; on battery it may (plan 4.3).
         let mut awake = power::AwakeGuard::begin();
@@ -880,7 +963,7 @@ impl Manager {
             }
             self.emit(id);
         };
-        let fetched = download::fetch(http, cfg, &target, &control, &mut on_progress);
+        let fetched = download::fetch(http, cfg, &target, control, &mut on_progress);
         match fetched {
             Err(DownloadError::Paused) if went_metered => return Err(DownloadError::Metered),
             other => other?,
@@ -903,9 +986,16 @@ impl Manager {
     fn finish(self: &Arc<Self>, id: &str, result: Result<(), DownloadError>) {
         let mut retry_later = false;
         let mut metered = false;
+        let mut cancelled = false;
         {
             let mut inner = self.lock();
             inner.active = None;
+            if result.is_ok() {
+                // Done before it noticed that it should make way: nothing left to fetch.
+                inner.queue.retain(|q| q != id);
+            }
+            // Stopped only to start again later (it made way, or was resumed at once).
+            let queued_again = inner.queue.iter().any(|q| q == id);
             if let Some(row) = inner.rows.get_mut(id) {
                 row.speed_bps = None;
                 row.eta_secs = None;
@@ -914,6 +1004,18 @@ impl Manager {
                         row.job.state = DownloadState::Ready;
                         row.job.received = row.job.total;
                         row.job.error = None;
+                    }
+                    Err(DownloadError::Paused) if queued_again => {
+                        row.job.state = DownloadState::Queued
+                    }
+                    Err(_) if row.control.is_cancelled() => {
+                        // Also when this run ended before it saw it: it was making way, or its
+                        // last try had just failed.
+                        row.job.cancel();
+                        cancelled = true;
+                    }
+                    Err(ref e) if e.is_network() && row.control.is_paused() => {
+                        row.job.state = DownloadState::Paused
                     }
                     Err(DownloadError::Paused) => row.job.state = DownloadState::Paused,
                     Err(DownloadError::Cancelled) => row.job.cancel(),
@@ -934,6 +1036,11 @@ impl Manager {
                     Err(e) => row.job.fail(e.user_message()),
                 }
             }
+        }
+        if let Some(c) = self.manifest.get(id).filter(|_| cancelled) {
+            let target = target_for(c, &self.layout());
+            let _ = fs::remove_file(&target.part);
+            let _ = fs::remove_file(target.meta_path());
         }
         self.emit(id);
         if metered {
@@ -1059,6 +1166,23 @@ fn read_sidecar(file: &Path) -> Option<String> {
 
 fn write_sidecar(layout: &Layout, c: &Component) {
     let _ = fs::write(sidecar_path(&layout.file_path(c)), &c.sha256);
+}
+
+/// Delete a model file, trying again for `wait` while another process has it open. `false` when
+/// it is still there.
+fn remove_model_file(path: &Path, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && path.exists() => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => return true,
+        }
+    }
 }
 
 fn remove_files(layout: &Layout, c: &Component) {

@@ -26,6 +26,8 @@ import {
   meteredBytes,
   meteredRows,
   nothingMoving,
+  isResumable,
+  readyWithoutRanking,
   rowActions,
   rowDetails,
   rowName,
@@ -38,7 +40,7 @@ import {
 } from "../shell/components-model";
 import { useComponents, type ComponentCommand } from "../shell/components-store";
 import { formatAbout, formatBytes } from "../shell/format";
-import { componentsDrive, setupPlans, toHardwareProbe, type HardwareProbe } from "../shell/hardware";
+import { bytesBeforeAnswers, componentsDrive, toHardwareProbe, type HardwareProbe } from "../shell/hardware";
 import { StagePanel } from "../shell/stage";
 import { fill, useShellStrings, type ShellStrings } from "../shell/strings";
 import { useUiLanguage, type UiLanguage } from "../theme";
@@ -89,10 +91,12 @@ export function headerLine(
   if (summary.allReady) {
     return s.compReady;
   }
+  if (readyWithoutRanking(rows)) {
+    return s.obAllReady;
+  }
   const started = setupStarted(rows);
   if (!started) {
-    const plans = setupPlans(rows);
-    return fill(s.obChatAfter, { size: formatBytes(plans.smaller.bytes, language) });
+    return fill(s.obChatAfter, { size: formatBytes(bytesBeforeAnswers(rows), language) });
   }
   const amounts = {
     received: formatBytes(summary.received, language),
@@ -161,7 +165,7 @@ export function Components() {
   const free = probe?.freeDiskBytes ?? null;
   const notReady = rows.filter((row) => row.status !== "ready");
   const canPause = rows.some((row) => row.status === "downloading" || row.status === "waiting");
-  const canResume = rows.some((row) => row.status === "paused" || row.status === "failed");
+  const canResume = rows.some(isResumable);
   const canStart = !canPause && notReady.some((row) => row.status === "queued");
 
   async function verify(row: ComponentRow) {

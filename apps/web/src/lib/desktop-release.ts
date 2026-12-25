@@ -51,7 +51,7 @@ export interface DesktopRelease {
 }
 
 export interface DesktopComponent {
-  readonly id: "runtime" | "embed" | "answers";
+  readonly id: "runtime" | "embed" | "answers" | "rerank";
   readonly name: string;
   /** What it does, in plain words. */
   readonly purpose: string;
@@ -70,12 +70,14 @@ export interface DesktopComponent {
   readonly file: string;
   /** Where the licence (and, for a model, the model card) can be read. */
   readonly licenseUrl: string;
+  /** Copyright lines the licence asks to keep with it (`notice` in components.toml). */
+  readonly notice?: string;
   /** Pinned download addresses, in the order the app tries them. */
   readonly urls: readonly string[];
 }
 
 /**
- * The three files the app downloads on first run. Mirrors `apps/desktop/resources/components.toml`;
+ * The four files the app downloads on first run. Mirrors `apps/desktop/resources/components.toml`;
  * `desktop-release.test.ts` fails if the two drift apart.
  */
 export const DESKTOP_COMPONENTS: readonly DesktopComponent[] = [
@@ -126,6 +128,25 @@ export const DESKTOP_COMPONENTS: readonly DesktopComponent[] = [
     licenseUrl: "https://huggingface.co/Qwen/Qwen3.5-2B/blob/main/LICENSE",
     urls: [
       "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
+    ],
+  },
+  {
+    id: "rerank",
+    name: "Better ranking",
+    purpose: "Puts the closest passages first.",
+    madeFrom: "multilingual-reranker-small",
+    sizeBytes: 164_358_208,
+    sha256: "fdc769dc038e490edba23cb6313c96d7272e93e7be5945487fb7f136af27478d",
+    license: "Apache-2.0",
+    source: "huggingface.co",
+    neededFor: "The order of search results",
+    version: "multilingual-reranker-small v1.2 Q8_0 @ a0e2e10",
+    file: "multilingual-reranker-small-v1.2-Q8_0.gguf",
+    licenseUrl: "https://huggingface.co/Horizon-Labs/multilingual-reranker-small",
+    notice:
+      "Copyright 2026 Horizon Labs. Fine-tuned from mmBERT-small, copyright (c) the mmBERT authors (Johns Hopkins University CLSP), MIT licence. Converted to GGUF by Q-P1NG.",
+    urls: [
+      "https://huggingface.co/Q-P1NG/multilingual-reranker-small-GGUF/resolve/a0e2e10622415f99f31393a13e22c9fb53a2f08e/multilingual-reranker-small-v1.2-Q8_0.gguf",
     ],
   },
 ];

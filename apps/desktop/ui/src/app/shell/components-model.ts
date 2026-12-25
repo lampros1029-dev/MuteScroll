@@ -278,11 +278,15 @@ export type PanelSummary = {
   active: ComponentRow | null;
   busy: boolean;
   allReady: boolean;
+  /** A file search or answers need failed. The ranking model is not one: both work without it. */
   anyFailed: boolean;
   anyPaused: boolean;
   anyWaiting: boolean;
   /** Rows held until the person says yes on a metered connection. */
   anyMetered: boolean;
+  /** The same as `busy` and `anyMetered`, for the files answers need (not the ranking model). */
+  answersBusy: boolean;
+  answersMetered: boolean;
   chatReady: boolean;
   embedReady: boolean;
   chatPercent: number | null;
@@ -293,25 +297,50 @@ export function isBusy(status: ComponentStatus): boolean {
   return status === "downloading" || status === "verifying" || status === "waiting";
 }
 
+/** The signed manifest switched the ranking model off: it will not come, and nothing waits for it. */
+export function isRankingOff(row: ComponentRow): boolean {
+  return row.role === "rerank" && row.status === "failed" && row.errorKind === "blocked";
+}
+
+/** "Resume all" can do something for this row (a blocked file waits for an app update). */
+export function isResumable(row: ComponentRow): boolean {
+  return row.status === "paused" || (row.status === "failed" && row.errorKind !== "blocked");
+}
+
 /**
  * A setup is under way when something moves, waits, is paused or failed, or
- * holds part of a file. Rows that are only ready or untouched mean it is not.
+ * holds part of a file. Rows that are only ready or untouched mean it is not,
+ * and neither does a ranking model that failed: nothing waits for it.
  */
 export function setupStarted(rows: ComponentRow[]): boolean {
   return rows.some(
     (row) =>
       isBusy(row.status) ||
       row.status === "paused" ||
-      row.status === "failed" ||
+      (row.status === "failed" && row.role !== "rerank") ||
       (row.status === "queued" && row.received > 0),
+  );
+}
+
+/** Search and answers are ready; only the ranking model, which they work without, is not here. */
+export function readyWithoutRanking(rows: ComponentRow[]): boolean {
+  const missing = rows.filter((row) => row.status !== "ready");
+  return (
+    missing.length > 0 &&
+    missing.length < rows.length &&
+    missing.every(
+      (row) =>
+        row.role === "rerank" && (row.status === "failed" || (row.status === "queued" && row.received === 0)),
+    )
   );
 }
 
 /** Header numbers for the download panel and the status footer. */
 export function summarize(rows: ComponentRow[]): PanelSummary {
-  const total = rows.reduce((sum, row) => sum + row.total, 0);
-  const received = rows.reduce((sum, row) => sum + Math.min(row.received, row.total || row.received), 0);
-  const remaining = rows
+  const counted = rows.filter((row) => !isRankingOff(row));
+  const total = counted.reduce((sum, row) => sum + row.total, 0);
+  const received = counted.reduce((sum, row) => sum + Math.min(row.received, row.total || row.received), 0);
+  const remaining = counted
     .filter((row) => row.status !== "ready")
     .reduce((sum, row) => sum + Math.max(0, row.total - row.received), 0);
   const active = rows.find((row) => row.status === "downloading") ?? null;
@@ -325,6 +354,8 @@ export function summarize(rows: ComponentRow[]): PanelSummary {
   const embed = rows.filter((row) => row.role === "embed");
   const runtime = rows.filter((row) => row.role === "runtime");
   const runtimeReady = runtime.length === 0 || runtime.some((row) => row.status === "ready");
+  const forAnswers = rows.filter((row) => row.role !== "rerank");
+  const metered = (row: ComponentRow) => row.status === "waiting" && row.errorKind === "metered";
   return {
     total,
     received,
@@ -334,10 +365,12 @@ export function summarize(rows: ComponentRow[]): PanelSummary {
     active,
     busy: rows.some((row) => isBusy(row.status)),
     allReady: rows.length > 0 && rows.every((row) => row.status === "ready"),
-    anyFailed: rows.some((row) => row.status === "failed"),
+    anyFailed: rows.some((row) => row.status === "failed" && row.role !== "rerank"),
     anyPaused: rows.some((row) => row.status === "paused"),
     anyWaiting: rows.some((row) => row.status === "waiting"),
-    anyMetered: rows.some((row) => row.status === "waiting" && row.errorKind === "metered"),
+    anyMetered: rows.some(metered),
+    answersBusy: forAnswers.some((row) => isBusy(row.status)),
+    answersMetered: forAnswers.some(metered),
     chatReady: runtimeReady && chat.some((row) => row.status === "ready"),
     embedReady: runtimeReady && embed.some((row) => row.status === "ready"),
     chatPercent: chatRow ? chatRow.progress : null,
@@ -552,7 +585,7 @@ export function answersStatus(
 
 /** The download mini-meter ("Setting up · 43%"), shown while a setup is under way. */
 export function downloadMeter(rows: ComponentRow[], summary: PanelSummary, s: ShellStrings): string | null {
-  if (!setupStarted(rows) || summary.allReady) {
+  if (!setupStarted(rows) || summary.allReady || readyWithoutRanking(rows)) {
     return null;
   }
   // Everything is fetched and only the fingerprint checks remain: say so instead of "100%".

@@ -2,7 +2,7 @@
  * Hardware card for the Welcome screen. Mirrors `SystemProbe` in
  * `crates/msd-types/src/api.rs` (lane L2) and reads it defensively.
  */
-import type { ComponentRow } from "./components-model";
+import { isRankingOff, type ComponentRow } from "./components-model";
 import { driveOf, formatBytes } from "./format";
 import { fill, type ShellStrings } from "./strings";
 import type { UiLanguage } from "../theme";
@@ -116,19 +116,31 @@ function plan(choice: SetupChoice, rows: ComponentRow[]): SetupPlan {
   };
 }
 
+/** What answers need: the runtime, meaning search and the first (starter) answer model. */
+function answerRows(rows: ComponentRow[]): ComponentRow[] {
+  const starter = rows.find((row) => row.role === "chat");
+  return rows.filter((row) => row.role === "runtime" || row.role === "embed" || row === starter);
+}
+
+/** Bytes still to download before answers work: the ranking model comes after them. */
+export function bytesBeforeAnswers(rows: ComponentRow[]): number {
+  return answerRows(rows).reduce((sum, row) => sum + remaining(row), 0);
+}
+
 /**
- * Recommended = every component in the manifest; Smaller = runtime, meaning
- * search and the first (starter) answer model; Search only = runtime and
- * meaning search (T0 still downloads the embedding model, 4.3).
+ * Recommended = every component in the manifest (a ranking model that is switched off is in no
+ * plan); Smaller = what answers need and the small
+ * ranking model; Search only = runtime and meaning search (T0 still downloads the embedding
+ * model, 4.3).
  */
-export function setupPlans(rows: ComponentRow[]): Record<SetupChoice, SetupPlan> {
+export function setupPlans(all: ComponentRow[]): Record<SetupChoice, SetupPlan> {
+  const rows = all.filter((row) => !isRankingOff(row));
   const runtime = rows.filter((row) => row.role === "runtime");
   const embed = rows.filter((row) => row.role === "embed");
-  const chat = rows.filter((row) => row.role === "chat");
-  const starter = chat.slice(0, 1);
+  const rerank = rows.filter((row) => row.role === "rerank");
   return {
     recommended: plan("recommended", rows),
-    smaller: plan("smaller", [...runtime, ...embed, ...starter]),
+    smaller: plan("smaller", [...answerRows(rows), ...rerank]),
     search: plan("search", [...runtime, ...embed]),
   };
 }
@@ -169,14 +181,14 @@ export function hardwareCard(
   const chosen = plans[choice];
   const drive = componentsDrive(rows) ?? "C:";
   const size = (bytes: number) => formatBytes(bytes, language);
-  const allReady = rows.length > 0 && rows.every((row) => row.status === "ready");
+  const answersReady = rows.length > 0 && answerRows(rows).every((row) => row.status === "ready");
   let readinessLine: string;
-  if (allReady) {
+  if (answersReady) {
     readinessLine = s.obAllReady;
   } else if (choice === "search") {
     readinessLine = fill(s.obSearchAfter, { size: size(plans.search.bytes) });
   } else {
-    readinessLine = fill(s.obChatAfter, { size: size(plans.smaller.bytes) });
+    readinessLine = fill(s.obChatAfter, { size: size(bytesBeforeAnswers(rows)) });
   }
   const free = probe.freeDiskBytes;
   return {

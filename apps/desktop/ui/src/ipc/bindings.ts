@@ -404,6 +404,7 @@ export const COMMANDS = [
   "components_list",
   "components_start",
   "components_pause",
+  "components_pause_all",
   "components_resume",
   "components_cancel",
   "components_verify",

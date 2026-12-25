@@ -137,6 +137,20 @@ try {
   const greekHits = await s.invoke("search_query", { query: "οικονομία" });
   check("Greek search finds the Greek transcript", greekHits.ok && (greekHits.value?.results || []).some((r) => /οικονομ/i.test(`${r.title} ${r.text}`)), `${(greekHits.value?.results || []).length} results`);
 
+  // The ranking model loads in the background; search never waits for it. Once it is there, a
+  // search says it ordered the results and gives each a score.
+  if (mode !== "none") {
+    let ranked = null;
+    const rankStarted = Date.now();
+    for (let i = 0; i < (mode === "real" ? 180 : 60); i += 1) {
+      ranked = (await s.invoke("search_query", { query: "pricing fee", rerank: true })).value;
+      if (ranked?.rerank_mode === "on") break;
+      await page.waitForTimeout(1000);
+    }
+    const scores = (ranked?.results || []).map((r) => r.rerank_score);
+    check("the ranking model orders a search", ranked?.rerank_mode === "on" && scores.some((n) => typeof n === "number"), `${ranked?.rerank_mode} after ${((Date.now() - rankStarted) / 1000).toFixed(0)} s, scores ${scores.map((n) => (typeof n === "number" ? n.toFixed(2) : "-")).join(" ")}`);
+  }
+
   // Ask.
   await nav(page, "Ask");
   if (mode === "none") {

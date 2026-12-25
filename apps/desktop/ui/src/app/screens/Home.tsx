@@ -44,16 +44,19 @@ export function chatbotReadiness(summary: PanelSummary, hasRows: boolean, s: She
   if (summary.chatReady) {
     return { status: "success", title: s.homeChatbotReady };
   }
+  if (summary.chatStatus === "failed") {
+    return { status: "warning", title: s.homeChatbotFailed };
+  }
   if (summary.chatStatus === "paused") {
     return { status: "warning", title: s.homeChatbotPaused };
   }
-  if (summary.anyMetered) {
+  if (summary.answersMetered) {
     return { status: "warning", title: s.homeChatbotMetered };
   }
   if (summary.chatStatus === "verifying") {
     return { status: "info", title: s.homeChatbotVerifying };
   }
-  if (summary.chatStatus === "downloading" || summary.busy) {
+  if (summary.chatStatus === "downloading" || summary.answersBusy) {
     return {
       status: "info",
       title: fill(s.homeChatbotGettingReady, { pct: summary.chatPercent ?? summary.percent }),

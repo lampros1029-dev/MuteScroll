@@ -225,7 +225,7 @@ impl RemoteManifest {
     }
 
     /// Components (by id) the app must not use, only for components the compiled manifest has,
-    /// matched by version or by file hash.
+    /// matched by version or by file hash. `flags.reranker: false` blocks the ranking model.
     pub fn blocked_component_ids(&self, compiled: &msd_components::Manifest) -> Vec<String> {
         let mut out = Vec::new();
         for block in &self.blocked_components {
@@ -240,6 +240,13 @@ impl RemoteManifest {
             let whole = block.version.is_none() && block.sha256.is_none();
             if (by_version || by_hash || whole) && !out.contains(&known.id) {
                 out.push(known.id.clone());
+            }
+        }
+        if self.flags.reranker == Some(false) {
+            if let Some(c) = compiled.by_role(msd_components::Role::Rerank) {
+                if !out.contains(&c.id) {
+                    out.push(c.id.clone());
+                }
             }
         }
         out
@@ -437,11 +444,11 @@ mod tests {
         assert!(!m.version_blocked("not a version"));
         let compiled = msd_components::Flags::default();
         let flags = m.apply_flags(&compiled);
+        assert!(flags.reranker);
         assert!(
-            !flags.reranker,
-            "a remote true never turns on what the build has off"
+            !flags.oauth_import,
+            "a remote true never turns on what the build has off (no account sign-in in v1)"
         );
-        assert!(!flags.oauth_import, "account sign-in stays off in v1");
         assert!(!flags.gpu_backend);
         assert!(!flags.auto_update);
         assert_eq!(flags.local_http, compiled.local_http);
@@ -484,6 +491,26 @@ mod tests {
             by_hash.blocked_component_ids(&compiled),
             vec![known.id.clone()]
         );
+    }
+
+    #[test]
+    fn the_reranker_switch_blocks_the_ranking_model() {
+        let compiled = msd_components::Manifest::compiled();
+        let with = |flags: &str| -> RemoteManifest {
+            serde_json::from_str(&format!(
+                r#"{{"schema":1,"issued_at":"2026-12-24T09:00:00Z","expires":"2027-03-24T09:00:00Z","flags":{flags}}}"#
+            ))
+            .unwrap()
+        };
+        let off = with(r#"{"reranker":false}"#);
+        assert!(!off.apply_flags(&Default::default()).reranker);
+        assert_eq!(
+            off.blocked_component_ids(&compiled),
+            vec![msd_components::RERANK_ID.to_string()]
+        );
+        for flags in [r#"{"reranker":true}"#, "{}"] {
+            assert!(with(flags).blocked_component_ids(&compiled).is_empty());
+        }
     }
 
     #[test]

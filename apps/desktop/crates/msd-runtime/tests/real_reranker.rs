@@ -1,4 +1,4 @@
-//! Ignored integration test with a real reranker file (run it yourself; no reranker ships yet):
+//! Ignored integration test with the real reranker file from `components.toml` (run it yourself):
 //!
 //!   $env:MSD_COMPONENTS = "D:\msd-dev-data\components"
 //!   $env:MSD_RERANKER = "D:\models\multilingual-reranker-small-v1.2-Q8_0.gguf"

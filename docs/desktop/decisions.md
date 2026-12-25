@@ -128,6 +128,7 @@ UI amendment: starter-friendly UI. The main path has no difficult coding and no 
 ### D11. Names on user surfaces
 - **Answer:** Recommended. Operator said starter-friendly recommended.
 - **Recorded:** Approve (a) Codex and VS Code in guides; (c) GitHub and Hugging Face as download hosts; (d) model names (Qwen3.5, Gemma 4, EmbeddingGemma-2, bge) in the AI label, Components, Settings and notices. (b) Windsurf, Antigravity CLI, LM Studio, Zed, Cline, Continue, Jan appear in the app's "More assistants" only, not on the website. Never the Grok mark. Starter UI stays the main path (D7 amendment).
+- **25 December 2026:** The operator said yes to adding the small reranker ("Yes add"). `multilingual-reranker-small` joins the model names in (d). It is a fourth download of 164 MB (Apache-2.0; the model it is made from is MIT), last in the queue; search and answers work without it. See `eval-results-2026-12-25.md`.
 - **Blocks:** P7 copy, P8 pages, copy twin test.
 
 ### D12. Online (browser-only) assistants

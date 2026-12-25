@@ -76,6 +76,27 @@ describe("Home and Components lines", () => {
     const timed = moving.map((row) => (row.role === "embed" ? { ...row, etaSecs: 16 } : row));
     expect(headerLine(timed, summarize(timed), en, "en")).toMatch(/^Setting up · .+ · about \d+ min left$/);
   });
+
+  it("does not promise answers while only the ranking model downloads", () => {
+    const rerank = (status: string, error_kind?: string) =>
+      toComponentRows([{ id: "rerank", role: "rerank", status, error_kind, total: 157 * MB, received: 9 * MB }]);
+    const title = (rows: typeof ROWS) => chatbotReadiness(summarize(rows), true, en)?.title;
+    // Answers were never asked for.
+    expect(title([...ROWS, ...rerank("downloading")])).toBe(en.homeChatbotNeedsDownload);
+    expect(title([...ROWS, ...rerank("waiting", "metered")])).toBe(en.homeChatbotNeedsDownload);
+    // The answer model failed and the queue went on to the ranking model.
+    const failed = ROWS.map((row) => (row.role === "chat" ? { ...row, status: "failed" as const } : row));
+    expect(title([...failed, ...rerank("downloading")])).toBe(en.homeChatbotFailed);
+  });
+
+  it("says search and answers are ready when only the ranking model is not on this PC", () => {
+    const [rerank] = toComponentRows([{ id: "rerank", role: "rerank", status: "queued", total: 157 * MB, received: 0 }]);
+    expect(headerLine([...ROWS, rerank], summarize([...ROWS, rerank]), en, "en")).toBe(
+      "Search works now; chat after a 1.6 GB download.",
+    );
+    const rows = [...ROWS.map((row) => ({ ...row, status: "ready" as const, received: row.total })), rerank];
+    expect(headerLine(rows, summarize(rows), en, "en")).toBe(en.obAllReady);
+  });
 });
 
 describe("Advanced model choice", () => {

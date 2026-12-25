@@ -54,13 +54,20 @@ before). Paraphrases stay the weak spot.
   answerable ones.
 - **Closest passages.** A search without a confident match now shows up to three closest passages
   under that heading instead of an empty page. Assistants still get an empty result with the note.
-- **Reranker (optional, not shipped).** A small cross-encoder reads the top 20 passages, 600
+- **Reranker.** A small cross-encoder reads the top 20 passages, 600
   characters each, and gets 70% of the say in the order. On four processor threads that takes 1.7 s
   and 315 MB of memory. It never holds up the rest of the app: it reads outside the library's lock,
   and a search uses only what it has already read. No search waits for it to load. Once it is loaded,
   Ask and assistants wait for the reading (8 s at most, then it rests), and the search screen shows
-  quick results first and improves them when typing stops. No reranker is in `components.toml`:
-  adding one is the operator's decision.
+  quick results first and improves them when typing stops. The operator approved it on 25 December:
+  it is the fourth and last download (164 MB). If it is missing, fails or is switched off by the
+  signed manifest (`flags.reranker`), search keeps the order it had without it. PCs of the search-only
+  tier do not load it, and it gives way when memory is short.
+- **First start with nothing in the file cache (mechanical disk, about 3 GB of free memory).** With
+  and without the reranker, the median search takes 0.17 to 0.19 s and 95% take under 0.29 s. In the
+  first minute, while the answer model is read from disk for the first time, single searches took
+  longer: the slowest one per run was 1.5 to 8.6 s with the reranker (6 runs) and 0.5 to 15 s
+  without it (4 runs). The reranker is not the cause; the cause is not settled.
 - **Transcripts pasted as one paragraph.** Answers, `get_passage` and summaries got the whole talk
   as one source (12,658 tokens in the test). They now get the sentences around the hit. Assistants
   got the first 4,000 characters whatever passage they asked for, and could not read on; `fetch` now

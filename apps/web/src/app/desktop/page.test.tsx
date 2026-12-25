@@ -109,9 +109,9 @@ describe("/desktop content", () => {
     const table = screen.getByRole("heading", { name: "What gets downloaded" }).closest("section");
     if (table === null) throw new Error("no section");
     const rows = within(table).getAllByRole("row");
-    expect(rows).toHaveLength(5);
+    expect(rows).toHaveLength(6);
     const text = table.textContent ?? "";
-    for (const expected of ["31 MB", "310 MB", "1.3 GB", "1.6 GB", "github.com", "huggingface.co", "MIT", "Apache-2.0"]) {
+    for (const expected of ["31 MB", "310 MB", "1.3 GB", "164 MB", "1.8 GB", "github.com", "huggingface.co", "MIT", "Apache-2.0"]) {
       expect(text).toContain(expected);
     }
   });

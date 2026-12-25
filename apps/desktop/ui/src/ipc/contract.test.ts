@@ -358,7 +358,7 @@ describe("IPC contract with the Rust commands", () => {
     resetMock();
     const structs = rustStructs();
     const rows = await mockInvoke<Array<Record<string, unknown>>>("components_list");
-    expect(rows.map((row) => row.id)).toEqual(["search", "runtime", "embed", "answers"]);
+    expect(rows.map((row) => row.id)).toEqual(["search", "runtime", "embed", "answers", "rerank"]);
     for (const row of rows) {
       expect(missingFields(structs.get("ComponentState"), row), `components_list ${String(row.id)}`).toEqual([]);
     }

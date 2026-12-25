@@ -239,11 +239,22 @@ struct State {
 /// Free RAM in MB, `None` when unknown. Tests replace the real probe.
 pub type RamProbe = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
+/// Frees memory for a load that is this many MB short; `false` when that is not possible.
+pub type MakeRoom = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
+/// A server that gave its memory to another one does not load again for this long, so that the
+/// other one has finished loading and the free memory says the truth.
+const GAVE_WAY: Duration = Duration::from_secs(60);
+
 pub struct ManagedServer {
     pub cfg: ServerConfig,
     state: Mutex<State>,
     start_lock: Mutex<()>,
     ram_probe: Mutex<Option<RamProbe>>,
+    /// Asked once before a load is refused for lack of memory.
+    make_room: Mutex<Option<MakeRoom>>,
+    /// When this server last gave its memory to another one ([`ManagedServer::give_way`]).
+    gave_way: Mutex<Option<Instant>>,
     /// AC or battery (tests replace the real probe).
     power_probe: Mutex<Option<host::PowerProbe>>,
     /// The load a stopped question left running, so the next question waits for it.
@@ -283,6 +294,8 @@ impl ManagedServer {
             }),
             start_lock: Mutex::new(()),
             ram_probe: Mutex::new(None),
+            make_room: Mutex::new(None),
+            gave_way: Mutex::new(None),
             power_probe: Mutex::new(None),
             loading: Mutex::new(None),
             stop_epoch: AtomicU64::new(0),
@@ -637,6 +650,33 @@ impl ManagedServer {
         }
     }
 
+    /// Stop this server because another model is `short_mb` short of memory. `false`, and nothing
+    /// stops, when it holds none or less than that. A load in progress counts, and has ended when
+    /// this returns.
+    pub fn give_way(&self, short_mb: u64) -> bool {
+        // The file and about as much for its work: 315 MB measured for the 157 MB reranker.
+        let holds_mb = self.cfg.model_mb * 2;
+        if short_mb > holds_mb || !(self.is_running() || self.loading()) {
+            return false;
+        }
+        if let Ok(mut at) = self.gave_way.lock() {
+            *at = Some(Instant::now());
+        }
+        self.stop();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.loading() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
+    /// What to stop when this model does not fit in memory (answers come before the reranker).
+    pub fn set_make_room(&self, make_room: Option<MakeRoom>) {
+        if let Ok(mut slot) = self.make_room.lock() {
+            *slot = make_room;
+        }
+    }
+
     fn available_ram_mb(&self) -> Option<u64> {
         let probe = self.ram_probe.lock().ok().and_then(|p| p.clone());
         match probe {
@@ -657,7 +697,36 @@ impl ManagedServer {
 
     /// Memory guard: may move a GPU load to the CPU, or refuse.
     fn guard(&self, device: &Device) -> Result<Device, String> {
-        let verdict = self.guard_verdict(device);
+        let gave_way = self.gave_way.lock().ok().and_then(|at| *at);
+        if gave_way.is_some_and(|at| at.elapsed() < GAVE_WAY) {
+            return Err(low_memory_message());
+        }
+        let mut verdict = self.guard_verdict(device);
+        if let Err(Guard::RamLow {
+            available_mb,
+            needed_mb,
+        }) = &verdict
+        {
+            let short_mb = needed_mb.saturating_sub(*available_mb);
+            let make_room = self.make_room.lock().ok().and_then(|m| m.clone());
+            if make_room.is_some_and(|free| free(short_mb)) {
+                verdict = self.guard_verdict(device);
+            }
+        }
+        if let Err(Guard::RamLow {
+            available_mb,
+            needed_mb,
+        }) = &verdict
+        {
+            // The reranker is refused without a word in the window; the local log has the reason.
+            crate::models::log_line(
+                &self.cfg.logs_dir,
+                &format!(
+                    "{} not loaded: needs {needed_mb} MB of free memory, {available_mb} MB free",
+                    self.cfg.role.key()
+                ),
+            );
+        }
         let mut st = self.lock();
         st.last_guard = Some(match &verdict {
             Ok(_) => Guard::Ok,

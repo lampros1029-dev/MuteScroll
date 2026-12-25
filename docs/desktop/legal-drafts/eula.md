@@ -24,7 +24,7 @@ The app keeps transcripts you import (TXT, Markdown, SRT, VTT, JSON and DOCX exp
 
 ### 2. Components made by others
 
-On first run, the app downloads an answer engine (llama.cpp) and models (EmbeddingGemma-2 and Qwen3.5-2B, and other models you choose under Advanced) from GitHub and Hugging Face. Each is licensed by its authors under its own licence (MIT or Apache-2.0), listed in the app under Help → Notices and at `/desktop/notices`. Those licences, not this one, govern those components. The app checks each file against the SHA-256 it was built with before using it.
+On first run, the app downloads an answer engine (llama.cpp) and models (EmbeddingGemma-2, Qwen3.5-2B and multilingual-reranker-small, and other models you choose under Advanced) from GitHub and Hugging Face. Each is licensed by its authors under its own licence (MIT or Apache-2.0), listed in the app under Help → Notices and at `/desktop/notices`. Those licences, not this one, govern those components. The app checks each file against the SHA-256 it was built with before using it.
 
 ### 3. AI answers and summaries
 

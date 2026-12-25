@@ -64,6 +64,21 @@ const L2_ROWS = [
   },
 ];
 
+const RERANK_ROW = {
+  id: "rerank",
+  status: "queued",
+  progress: 0,
+  received: 0,
+  total: 157 * MB,
+  name: "Better ranking",
+  purpose: "Puts the closest passages first.",
+  role: "rerank",
+  model_name: "multilingual-reranker-small",
+  license: "Apache-2.0",
+  source_host: "huggingface.co",
+  folder: "D:\\msd-dev-data\\components\\models",
+};
+
 const PROBE = {
   memory_gb: 16,
   search_ready: true,
@@ -239,6 +254,21 @@ describe("hardware card", () => {
     expect(full.notEnoughSpace).toContain("Not enough space on D:");
     const slow = hardwareCard({ ...probe, tier: "t0" }, rows, "search", shellCatalogs.en, "en");
     expect(slow.deviceLine).toBe(shellCatalogs.en.obSlowPc);
+  });
+
+  it("counts the ranking model in the setup, and never as something chat waits for", () => {
+    const rows = toComponentRows([...L2_ROWS, RERANK_ROW]);
+    const plans = setupPlans(rows);
+    expect(plans.recommended.ids).toContain("rerank");
+    expect(plans.smaller.bytes).toBe(plans.recommended.bytes);
+    expect(plans.search.ids).not.toContain("rerank");
+    const card = hardwareCard(toHardwareProbe(PROBE), rows, "recommended", shellCatalogs.en, "en");
+    expect(card.setupLine).toBe("Recommended setup: 1.8 GB, saved on drive D.");
+    expect(card.readinessLine).toBe("Search works now; chat after a 1.6 GB download.");
+    const chatIn = rows.map((row) => (row.role === "rerank" ? row : { ...row, status: "ready" as const }));
+    expect(hardwareCard(toHardwareProbe(PROBE), chatIn, "recommended", shellCatalogs.en, "en").readinessLine).toBe(
+      shellCatalogs.en.obAllReady,
+    );
   });
 
   it("splits the setups by role", () => {

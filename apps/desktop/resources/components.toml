@@ -78,3 +78,25 @@ urls = [
 ]
 # Qwen3.5-2B runs in non-thinking mode by default; the runtime still sends
 # chat_template_kwargs {"enable_thinking": false} and --reasoning-budget 0.
+
+# Last on purpose: search and answers work without it, so it never holds them up.
+[[component]]
+id = "rerank"
+role = "rerank"
+name = "Better ranking"
+purpose = "Puts the closest passages first."
+version = "multilingual-reranker-small v1.2 Q8_0 @ a0e2e10"
+model_name = "multilingual-reranker-small"
+file = "multilingual-reranker-small-v1.2-Q8_0.gguf"
+kind = "model"
+size = 164358208
+sha256 = "fdc769dc038e490edba23cb6313c96d7272e93e7be5945487fb7f136af27478d"
+license = "Apache-2.0"
+license_url = "https://huggingface.co/Horizon-Labs/multilingual-reranker-small"
+notice = "Copyright 2026 Horizon Labs. Fine-tuned from mmBERT-small, copyright (c) the mmBERT authors (Johns Hopkins University CLSP), MIT licence. Converted to GGUF by Q-P1NG."
+source = "huggingface.co"
+urls = [
+  "https://huggingface.co/Q-P1NG/multilingual-reranker-small-GGUF/resolve/a0e2e10622415f99f31393a13e22c9fb53a2f08e/multilingual-reranker-small-v1.2-Q8_0.gguf",
+]
+# The model card checks this conversion against the original (scores within 0.06); measured on our
+# own questions in docs/desktop/eval-results-2026-12-25.md. Runs on the processor, about 315 MB.
