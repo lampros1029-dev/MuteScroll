@@ -10,6 +10,7 @@ import {
   type UserRecord,
   type UserStore,
 } from "./types.js";
+import type { PlanUpdate } from "../billing/event-log.js";
 
 /** Single-process account stores. Used when DATABASE_URL is unset; state is lost on restart. */
 export class MemoryUserStore implements UserStore, MemoryPackCredits {
@@ -66,6 +67,17 @@ export class MemoryUserStore implements UserStore, MemoryPackCredits {
   async findById(id: string): Promise<UserRecord | undefined> {
     const user = this.byId.get(id);
     return user === undefined ? undefined : { ...user };
+  }
+
+  /** For `MemoryBillingEventLog`, which changes these rows and its own in one step. Not part of `UserStore`. */
+  updatePlan(id: string, update: Pick<PlanUpdate, "plan" | "interval">): void {
+    const user = this.byId.get(id);
+    if (user === undefined) return;
+    this.byId.set(id, {
+      ...user,
+      plan: update.plan ?? user.plan,
+      billingInterval: update.interval === undefined ? user.billingInterval : update.interval,
+    });
   }
 
   async setPlan(id: string, plan: UserRecord["plan"]): Promise<boolean> {

@@ -154,7 +154,7 @@ export class PgUserStore implements UserStore {
 }
 
 /** Taken before anything else, so grants and other writers of the same user row queue up instead of deadlocking. */
-async function lockUser(client: PoolClient, userId: string): Promise<void> {
+export async function lockUser(client: PoolClient, userId: string): Promise<void> {
   await client.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [userId]);
 }
 

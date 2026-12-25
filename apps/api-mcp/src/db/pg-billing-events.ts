@@ -1,6 +1,10 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 
-import type { BillingEventLog } from "../billing/event-log.js";
+import { insertPurchase } from "../attribution/pg-attribution.js";
+import type { Purchase } from "../attribution/types.js";
+import type { BillingEventLog, PlanUpdate } from "../billing/event-log.js";
+import { lockUser } from "./pg-accounts.js";
+import { withTransaction } from "./pool.js";
 
 /** Postgres log of Paddle event ids and scheduled downgrades. Survives a restart. */
 export class PgBillingEventLog implements BillingEventLog {
@@ -11,28 +15,36 @@ export class PgBillingEventLog implements BillingEventLog {
     return result.rows.length > 0;
   }
 
-  async claim(eventId: string, now: number): Promise<boolean> {
-    const result = await this.pool.query(
-      "INSERT INTO billing_events (event_id, received_at) VALUES ($1, $2) ON CONFLICT (event_id) DO NOTHING",
-      [eventId, new Date(now)],
-    );
-    return (result.rowCount ?? 0) > 0;
+  async claim(eventId: string, now: number, purchase: Purchase | null = null): Promise<boolean> {
+    if (purchase === null) return insertEvent(this.pool, eventId, now);
+    return withTransaction(this.pool, async (client) => {
+      if (!(await insertEvent(client, eventId, now))) return false;
+      await insertPurchase(client, purchase, now);
+      return true;
+    });
   }
 
-  async forget(eventId: string): Promise<void> {
-    await this.pool.query("DELETE FROM billing_events WHERE event_id = $1", [eventId]);
-  }
-
-  async scheduleFree(userId: string, effectiveAt: number): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO billing_downgrades (user_id, effective_at) VALUES ($1, $2)
-       ON CONFLICT (user_id) DO UPDATE SET effective_at = EXCLUDED.effective_at`,
-      [userId, new Date(effectiveAt)],
-    );
+  async applyPlan(eventId: string, userId: string, update: PlanUpdate, now: number): Promise<boolean> {
+    return withTransaction(this.pool, async (client) => {
+      await lockUser(client, userId);
+      if (!(await insertEvent(client, eventId, now))) return false;
+      if (update.plan !== undefined) await client.query("UPDATE users SET plan = $2 WHERE id = $1", [userId, update.plan]);
+      if (update.interval !== undefined) await client.query("UPDATE users SET billing_interval = $2 WHERE id = $1", [userId, update.interval]);
+      if (update.freeAt === null) {
+        await deleteSchedule(client, userId);
+      } else {
+        await client.query(
+          `INSERT INTO billing_downgrades (user_id, effective_at) VALUES ($1, $2)
+           ON CONFLICT (user_id) DO UPDATE SET effective_at = EXCLUDED.effective_at`,
+          [userId, new Date(update.freeAt)],
+        );
+      }
+      return true;
+    });
   }
 
   async clearSchedule(userId: string): Promise<void> {
-    await this.pool.query("DELETE FROM billing_downgrades WHERE user_id = $1", [userId]);
+    await deleteSchedule(this.pool, userId);
   }
 
   async dueFree(now: number): Promise<readonly string[]> {
@@ -42,4 +54,17 @@ export class PgBillingEventLog implements BillingEventLog {
     );
     return result.rows.map((row) => row.user_id);
   }
+}
+
+/** False when the event id is already recorded. */
+async function insertEvent(db: Pool | PoolClient, eventId: string, now: number): Promise<boolean> {
+  const result = await db.query("INSERT INTO billing_events (event_id, received_at) VALUES ($1, $2) ON CONFLICT (event_id) DO NOTHING", [
+    eventId,
+    new Date(now),
+  ]);
+  return (result.rowCount ?? 0) > 0;
+}
+
+async function deleteSchedule(db: Pool | PoolClient, userId: string): Promise<void> {
+  await db.query("DELETE FROM billing_downgrades WHERE user_id = $1", [userId]);
 }

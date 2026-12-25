@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { applySubscriptionChange, type ApplyResult } from "../../src/billing/apply-subscription.js";
 import type { PaddleSubject, SubscriptionChange } from "../../src/billing/provider.js";
-import type { Stores } from "../../src/stores.js";
+import { CUT_KINDS, CutError, interrupted, type BillingStores } from "../helpers/interrupted-stores.js";
 import { openPostgresFixture, POSTGRES_AVAILABLE, STORE_MODES } from "../helpers/postgres.js";
 
 const TTL = { activeMs: 60_000, succeededMs: 60_000, accountSucceededMs: 120_000, failedMs: 60_000 };
@@ -13,46 +13,6 @@ const SUBJECT: PaddleSubject = { subscriptionId: "sub_seat", customerId: null, t
 const PACK: SubscriptionChange = { kind: "grant_pack", userId: USER, credits: 500, grantKey: "txn_pack", subject: SUBJECT };
 const ADD_SEAT: SubscriptionChange = { kind: "add_seat", userId: USER, grantKey: "sub_seat", subject: SUBJECT };
 const REMOVE_SEAT: SubscriptionChange = { kind: "remove_seat", userId: USER, grantKey: "sub_seat", subject: SUBJECT };
-
-type BillingStores = Pick<Stores, "users" | "billingEvents" | "billingLinks">;
-
-interface Cut {
-  /** Which store call fails, counted from 0 across all stores. */
-  readonly at: number;
-  /** `before`: the call never reached the store. `after`: it took effect, and only the answer was lost. */
-  readonly when: "before" | "after";
-  /** `once`: only that call fails. `onwards`: every later call fails too, as when the process is killed. */
-  readonly lasts: "once" | "onwards";
-}
-
-const CUT_KINDS: readonly Omit<Cut, "at">[] = [
-  { when: "before", lasts: "once" },
-  { when: "after", lasts: "once" },
-  { when: "before", lasts: "onwards" },
-  { when: "after", lasts: "onwards" },
-];
-
-class CutError extends Error {}
-
-/** The same stores, with the calls named by `cut` failing. */
-function interrupted(stores: BillingStores, cut: Cut): BillingStores {
-  let calls = 0;
-  const wrap = <T extends object>(store: T): T =>
-    new Proxy(store, {
-      get(target, property) {
-        const member: unknown = Reflect.get(target, property, target);
-        if (typeof member !== "function") return member;
-        return async (...args: unknown[]): Promise<unknown> => {
-          const call = calls++;
-          if (call > cut.at && cut.lasts === "onwards") throw new CutError("connection lost");
-          if (call !== cut.at) return Reflect.apply(member, target, args);
-          if (cut.when === "after") await Reflect.apply(member, target, args);
-          throw new CutError("connection lost");
-        };
-      },
-    });
-  return { users: wrap(stores.users), billingEvents: wrap(stores.billingEvents), billingLinks: wrap(stores.billingLinks) };
-}
 
 function deliver(stores: BillingStores, eventId: string, change: SubscriptionChange): Promise<ApplyResult> {
   return applySubscriptionChange(stores.users, stores.billingEvents, stores.billingLinks, eventId, change, NOW);

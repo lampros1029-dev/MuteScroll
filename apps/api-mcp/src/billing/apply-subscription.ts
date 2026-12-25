@@ -1,6 +1,7 @@
 import type { UserStore } from "../accounts/types.js";
+import type { Purchase } from "../attribution/types.js";
 import { authorizeBillingSubject, type BillingLinkStore } from "./billing-links.js";
-import type { BillingEventLog } from "./event-log.js";
+import type { BillingEventLog, PlanUpdate } from "./event-log.js";
 import type { SubscriptionChange } from "./provider.js";
 
 export type ApplyResult = "applied" | "duplicate" | "ignored";
@@ -9,8 +10,15 @@ type GrantChange = Extract<SubscriptionChange, { kind: "grant_pack" | "add_seat"
 type PlanChange = Exclude<SubscriptionChange, GrantChange>;
 
 /**
- * Applies one verified notification. A repeated event id does not change the plan again.
- * A signature-valid event whose user does not match the checkout link is ignored and does not call setPlan.
+ * Applies one verified notification. A repeated event id changes nothing.
+ * A signature-valid event whose user does not match the checkout link is ignored and changes nothing.
+ *
+ * The event id is never recorded before the change is safe, so if the process dies or the database goes away
+ * at any point, Paddle's retry finishes the work:
+ * - A plan change has no id of its own. It is written in one transaction with the event id, so an event that took
+ *   effect cannot run again and undo a newer one.
+ * - Packs and seats are recorded by their own Paddle id, so applying one twice changes nothing. The event id is
+ *   recorded last, together with `purchase`, the statistics row for the payment.
  */
 export async function applySubscriptionChange(
   users: UserStore,
@@ -19,19 +27,17 @@ export async function applySubscriptionChange(
   eventId: string,
   change: SubscriptionChange,
   now: number,
+  purchase: Purchase | null = null,
 ): Promise<ApplyResult> {
-  if (isGrant(change)) return applyGrant(users, events, links, eventId, change, now);
-  const claimed = await events.claim(eventId, now);
-  if (!claimed) return "duplicate";
-  try {
-    const owner = await authorizeBillingSubject(links, change.subject, change.userId);
-    if (owner !== change.userId) return "ignored";
-    await applyChange(users, events, change, now);
-  } catch (error) {
-    await events.forget(eventId).catch(() => undefined);
-    throw error;
+  if (await events.has(eventId)) return "duplicate";
+  const owner = await authorizeBillingSubject(links, change.subject, change.userId);
+  if (owner !== change.userId) {
+    await events.claim(eventId, now);
+    return "ignored";
   }
-  return "applied";
+  if (!isGrant(change)) return (await events.applyPlan(eventId, change.userId, planUpdate(change, now), now)) ? "applied" : "duplicate";
+  await writeGrant(users, change, now);
+  return (await events.claim(eventId, now, purchase)) ? "applied" : "duplicate";
 }
 
 /** Users whose cancel-at-period-end time has arrived become free. */
@@ -46,27 +52,6 @@ export async function applyDueDowngrades(users: UserStore, events: BillingEventL
 
 function isGrant(change: SubscriptionChange): change is GrantChange {
   return change.kind === "grant_pack" || change.kind === "add_seat" || change.kind === "remove_seat";
-}
-
-/**
- * Packs and seats are recorded by their own Paddle id, so applying one twice changes nothing. The event id is
- * therefore recorded last. If the process dies or the database goes away at any point, either the event is
- * not recorded and Paddle's retry finishes the grant, or everything was already done.
- */
-async function applyGrant(
-  users: UserStore,
-  events: BillingEventLog,
-  links: BillingLinkStore,
-  eventId: string,
-  change: GrantChange,
-  now: number,
-): Promise<ApplyResult> {
-  if (await events.has(eventId)) return "duplicate";
-  const authorized = (await authorizeBillingSubject(links, change.subject, change.userId)) === change.userId;
-  if (authorized) await writeGrant(users, change, now);
-  const first = await events.claim(eventId, now);
-  if (!authorized) return "ignored";
-  return first ? "applied" : "duplicate";
 }
 
 async function writeGrant(users: UserStore, change: GrantChange, now: number): Promise<void> {
@@ -87,48 +72,21 @@ async function writeGrant(users: UserStore, change: GrantChange, now: number): P
   }
 }
 
-async function applyChange(users: UserStore, events: BillingEventLog, change: PlanChange, now: number): Promise<void> {
+function planUpdate(change: PlanChange, now: number): PlanUpdate {
   switch (change.kind) {
     case "assign":
-      await users.setPlan(change.userId, change.plan);
-      if (change.interval !== null) await users.setBillingInterval(change.userId, change.interval);
-      if (change.freeAt !== null && change.freeAt > now) await events.scheduleFree(change.userId, change.freeAt);
-      else await events.clearSchedule(change.userId);
-      return;
+      return {
+        plan: change.plan,
+        ...(change.interval === null ? {} : { interval: change.interval }),
+        freeAt: change.freeAt !== null && change.freeAt > now ? change.freeAt : null,
+      };
     case "cancel":
-      await applyCancel(users, events, change, now);
-      return;
+      // At period end the plan stays as it is until then.
+      if (change.when === "period_end" && change.effectiveAt !== null && change.effectiveAt > now) return { freeAt: change.effectiveAt };
+      return { plan: "free", interval: null, freeAt: null };
     default: {
       const neverChange: never = change;
       throw neverChange;
-    }
-  }
-}
-
-async function applyCancel(
-  users: UserStore,
-  events: BillingEventLog,
-  change: Extract<SubscriptionChange, { kind: "cancel" }>,
-  now: number,
-): Promise<void> {
-  switch (change.when) {
-    case "immediate":
-      await events.clearSchedule(change.userId);
-      await users.setPlan(change.userId, "free");
-      await users.setBillingInterval(change.userId, null);
-      return;
-    case "period_end":
-      if (change.effectiveAt !== null && change.effectiveAt > now) {
-        await events.scheduleFree(change.userId, change.effectiveAt);
-        return;
-      }
-      await events.clearSchedule(change.userId);
-      await users.setPlan(change.userId, "free");
-      await users.setBillingInterval(change.userId, null);
-      return;
-    default: {
-      const neverWhen: never = change.when;
-      throw neverWhen;
     }
   }
 }

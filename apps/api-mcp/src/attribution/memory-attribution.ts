@@ -3,6 +3,7 @@ import type {
   ConversionAggregation,
   ConversionEvent,
   ConversionEventStore,
+  Purchase,
   UserAttributionRecord,
   UserAttributionStore,
 } from "./types.js";
@@ -56,22 +57,9 @@ export class MemoryConversionEventStore implements ConversionEventStore {
     });
   }
 
-  async recordPurchase(
-    userId: string,
-    attribution: Omit<AttributionData, "capturedAt">,
-    amountCents: number | null,
-    currency: string | null,
-    createdAt: number,
-  ): Promise<void> {
-    this.events.push({
-      id: String(this.nextId++),
-      userId,
-      eventType: "purchase",
-      attribution,
-      amountCents,
-      currency,
-      createdAt,
-    });
+  /** For `MemoryBillingEventLog`, which records the Paddle event id in the same step. */
+  addPurchase(purchase: Purchase, createdAt: number): void {
+    this.events.push({ id: String(this.nextId++), eventType: "purchase", ...purchase, createdAt });
   }
 
   async aggregateByAttribution(startDate: number, endDate: number): Promise<ConversionAggregation[]> {

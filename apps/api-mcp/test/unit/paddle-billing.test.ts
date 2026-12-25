@@ -131,7 +131,7 @@ describe("Paddle notification mapping", () => {
 describe("applying subscription changes", () => {
   it("is idempotent on event id and frees the user when a scheduled cancel comes due", async () => {
     const users = new MemoryUserStore();
-    const events = new MemoryBillingEventLog();
+    const events = new MemoryBillingEventLog(users);
     const links = new MemoryBillingLinkStore();
     const now = Date.UTC(2026, 9, 12, 12);
     await users.create({ id: "usr_1", email: "a@example.test", passwordHash: "x", plan: "free", createdAt: now });
@@ -243,7 +243,7 @@ describe("billing provider selection", () => {
     expect(await links.userFor(body.custom_data.checkout_nonce)).toBe("usr_1");
 
     const users = new MemoryUserStore();
-    const events = new MemoryBillingEventLog();
+    const events = new MemoryBillingEventLog(users);
     const now = Date.UTC(2026, 9, 12, 12);
     await users.create({ id: "usr_1", email: "a@example.test", passwordHash: "x", plan: "free", createdAt: now });
     await users.create({ id: "usr_victim", email: "v@example.test", passwordHash: "x", plan: "free", createdAt: now });
@@ -482,7 +482,7 @@ describe("POST /v1/paddle/webhook", () => {
 it("grants pack credits and one extra seat without replacing the plan", async () => {
     const prices = { ...PRICES, pack_500: "pri_pack500", seat: "pri_seat" };
     const users = new MemoryUserStore();
-    const events = new MemoryBillingEventLog();
+    const events = new MemoryBillingEventLog(users);
     const links = new MemoryBillingLinkStore();
     const now = Date.UTC(2026, 9, 12, 12);
     await users.create({ id: "usr_1", email: "a@example.test", passwordHash: "x", plan: "creator", createdAt: now });
