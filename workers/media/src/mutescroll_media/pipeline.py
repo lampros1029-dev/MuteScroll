@@ -21,7 +21,16 @@ from typing import TypeVar
 
 from .agreement import find_disagreements
 from .asr import AsrError, TranscriptionProvider
-from .audio import MediaError, NoSpeechError, audio_end, extract_audio, media_kind, probe_duration, split_audio
+from .audio import (
+    MediaError,
+    NoSpeechError,
+    audio_end,
+    detect_silences,
+    extract_audio,
+    media_kind,
+    probe_duration,
+    split_audio,
+)
 from .cache import TranscriptCache
 from .models import AsrOutput, Method, Segment, TranscriptResult, UncertainSpan, VideoMetadata, Word
 from .partial import TAIL_SECONDS, TOLERANCE_SECONDS, clip, is_over, reuse, runs_past, true_length
@@ -31,6 +40,7 @@ from .postprocess import (
     find_uncertain_spans,
     render_transcript,
 )
+from .resume import resume_from, same_recording
 from .sources import CaptionResult, MediaSource, RetrievalError, SourceInfo
 from .ssrf import assert_url_safe, resolve_redirects
 
@@ -72,16 +82,19 @@ def transcribe_url(
     cache: TranscriptCache | None = None,
     sleep: Callable[[float], None] = time.sleep,
     deadline: float | None = None,
+    previous: TranscriptResult | None = None,
 ) -> TranscriptResult:
-    """`deadline`: when to give up on the download, by `time.monotonic()`."""
+    """`deadline`: when to give up on the download, by `time.monotonic()`. `previous`: a partial transcript of this
+    link to go on from."""
     url = _prepare_url(url)
     if cache is not None:
         stored = cache.get(url, language)
         hit = reuse(stored, max_seconds) if stored is not None else None
         if hit is not None:
             return hit
+        previous = previous or stored
     result = _transcribe_uncached(
-        url, source, asr, second_listen, language, max_seconds, allow_auto_captions, workdir, sleep, deadline
+        url, source, asr, second_listen, language, max_seconds, allow_auto_captions, workdir, sleep, deadline, previous
     )
     if cache is not None:
         cache.put(url, language, result)
@@ -99,6 +112,7 @@ def _transcribe_uncached(
     workdir: Path | None,
     sleep: Callable[[float], None] = time.sleep,
     deadline: float | None = None,
+    previous: TranscriptResult | None = None,
 ) -> TranscriptResult:
     requested = None if language == "auto" else language
     info = _once_more(lambda: source.fetch_info(url), sleep)
@@ -123,7 +137,9 @@ def _transcribe_uncached(
                     method: Method = "captions_vendor" if auto.vendor else "captions_auto"
                     return _from_captions(info.metadata, auto, method, max_seconds)
             raise
-        return _transcribe_media(audio, tmp, info.metadata, asr, second_listen, requested, max_seconds)
+        if previous is not None and not same_recording(previous, info.metadata.duration_seconds):
+            previous = None
+        return _transcribe_media(audio, tmp, info.metadata, asr, second_listen, requested, max_seconds, previous)
 
 
 def transcribe_file(
@@ -135,13 +151,15 @@ def transcribe_file(
     max_seconds: float = DEFAULT_MAX_SECONDS,
     title: str | None = None,
     workdir: Path | None = None,
+    previous: TranscriptResult | None = None,
 ) -> TranscriptResult:
+    """`previous`: a partial transcript to go on from. The caller vouches that it is of the same recording."""
     if not path.is_file():
         raise RetrievalError("file_not_found", f"File not found: {path.name}")
     requested = None if language == "auto" else language
     metadata = VideoMetadata(platform="upload", title=title or path.name)
     with _workspace(workdir) as tmp:
-        return _transcribe_media(path, tmp, metadata, asr, second_listen, requested, max_seconds)
+        return _transcribe_media(path, tmp, metadata, asr, second_listen, requested, max_seconds, previous)
 
 
 def _prepare_url(url: str) -> str:
@@ -198,6 +216,7 @@ def _transcribe_media(
     second_listen: TranscriptionProvider | None,
     language: str | None,
     max_seconds: float,
+    previous: TranscriptResult | None = None,
 ) -> TranscriptResult:
     if asr is None:
         raise AsrError("no ASR provider configured (set GROQ_API_KEY)")
@@ -207,10 +226,15 @@ def _transcribe_media(
     sound = _sound_end(media, duration, max_seconds)
     partial = is_over(metadata.duration_seconds, max_seconds) or is_over(sound, max_seconds)
 
-    segments: list[Segment] = []
-    doubts: list[UncertainSpan] = []
-    detected = language
-    for chunk in split_audio(audio, workdir, duration, tail_seconds=max(0.0, duration - max_seconds)):
+    # What an earlier run heard is not sent again.
+    silences = None if previous is None else detect_silences(audio)
+    resume = None if previous is None or silences is None else resume_from(previous, silences, duration)
+    segments: list[Segment] = [] if resume is None else resume.segments
+    doubts: list[UncertainSpan] = [] if resume is None else resume.doubts
+    detected = language or (None if resume is None else resume.language)
+    start = 0.0 if resume is None else resume.at
+    tail = min(max(0.0, duration - max_seconds), duration - start)
+    for chunk in split_audio(audio, workdir, duration, tail_seconds=tail, start_seconds=start, silences=silences):
         output, second = _listen_twice(asr, second_listen, chunk.path, detected)
         if detected is None and output.segments:
             detected = output.language  # keep later chunks consistent with the first speech chunk

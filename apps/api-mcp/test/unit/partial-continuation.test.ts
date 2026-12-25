@@ -134,6 +134,16 @@ describe("continuing a partial", () => {
     expect(await f.service.canContinue(done, f.caller)).toBe(false);
   });
 
+  it("gives the worker the partial to go on from, and a new link nothing", async () => {
+    const f = build(recordingOf(8043));
+    const caller = await f.account("free", 5);
+    const first = await f.run(caller);
+    await f.run({ ...caller, plan: "creator" });
+    expect(f.worker.requests).toHaveLength(2);
+    expect(f.worker.requests[0]?.previous).toBeUndefined();
+    expect(f.worker.requests[1]?.previous).toEqual(first.result);
+  });
+
   it("counts the credits already charged on the job towards the new limit", async () => {
     const f = await upgraded(recordingOf(8043), 2);
     expect(await f.run(f.caller)).toMatchObject({ creditsCharged: 3, result: { transcribed_seconds: 1800, limited_by: "credits" } });

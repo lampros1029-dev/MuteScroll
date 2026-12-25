@@ -219,7 +219,7 @@ def snap_to_silence(
     total_end = windows[-1][0] + windows[-1][1]
     cuts = [start for start, _ in windows[1:]]
     snapped: list[float] = []
-    previous = 0.0
+    first = previous = windows[0][0]
     for cut in cuts:
         best = cut
         best_distance = max_shift
@@ -230,17 +230,30 @@ def snap_to_silence(
                 best, best_distance = middle, distance
         snapped.append(best)
         previous = best
-    edges = [0.0, *snapped, total_end]
+    edges = [first, *snapped, total_end]
     return [(edges[i], edges[i + 1] - edges[i]) for i in range(len(edges) - 1)]
 
 
 def split_audio(
-    source: Path, workdir: Path, duration: float, chunk_seconds: float = CHUNK_SECONDS, *, tail_seconds: float = 0.0
+    source: Path,
+    workdir: Path,
+    duration: float,
+    chunk_seconds: float = CHUNK_SECONDS,
+    *,
+    tail_seconds: float = 0.0,
+    start_seconds: float = 0.0,
+    silences: list[tuple[float, float]] | None = None,
 ) -> list[Chunk]:
-    windows = plan_chunks(duration, chunk_seconds, tail_seconds=tail_seconds)
-    if len(windows) == 1:
+    """With `start_seconds`, only the audio after that point is cut into chunks. Offsets count from the start.
+    `silences`: those of `source`, when they are known already."""
+    windows = [
+        (start + start_seconds, length)
+        for start, length in plan_chunks(duration - start_seconds, chunk_seconds, tail_seconds=tail_seconds)
+    ]
+    if len(windows) == 1 and start_seconds == 0:
         return [Chunk(source, 0.0)]
-    windows = snap_to_silence(windows, detect_silences(source))
+    if len(windows) > 1:
+        windows = snap_to_silence(windows, detect_silences(source) if silences is None else silences)
     chunks: list[Chunk] = []
     for index, (start, length) in enumerate(windows):
         target = workdir / f"chunk_{index:03d}.ogg"

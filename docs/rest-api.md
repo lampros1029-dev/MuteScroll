@@ -191,7 +191,7 @@ When a recording is longer than one run may go (see [Credits and plans](#credits
 
 To continue, send the same `POST /v1/transcriptions` again, with the same `url` and with `partial.language` as `language`. Another language is another transcription, and is charged in full:
 
-- When the caller's limit now goes further (a longer plan, or more credits) and at least 1 credit is left, the same `job_id` runs again from the start and is `processing` meanwhile. The credits already charged for it count towards the new limit, and only the difference is charged. `credits_charged` is the total.
+- When the caller's limit now goes further (a longer plan, or more credits) and at least 1 credit is left, the same `job_id` runs again and is `processing` meanwhile. It goes on from the last pause in the earlier transcript when it can (see [Known limits](#known-limits-m3)). The credits already charged for it count towards the new limit, and only the difference is charged. `credits_charged` is the total.
 - Otherwise the stored partial transcript is returned. Nothing runs, nothing is charged, and the answer is never `quota_exceeded`.
 - If the new run fails or covers less than before, the job goes back to the partial transcript it had, and nothing is charged. A job has one run at a time: identical requests while it runs or waits join it.
 
@@ -341,5 +341,5 @@ These were decided while implementing M3. Each is also called out in `README.md`
 - Rate limits, anonymous quota and upload links are per process, even with Postgres. They reset on restart.
 - Jobs run in the process that accepted them. A restart loses in-flight work, which then expires, so clients must treat a job that stops moving as failed after its active window.
 - A run holds 1 credit and is limited to what is left when it starts. Runs of one account that overlap can each count the same credits, so together they can transcribe more than was left. The charge never passes the balance. `credits_charged` is what was really paid, and continuing such a job later charges the rest.
-- Continuing a partial transcript transcribes the recording again from the start, so the wording of the earlier part can change slightly.
+- Continuing a partial transcript transcribes only what comes after its last pause between two lines, and keeps the lines before it as they were. The recording is transcribed again from the start, so that the wording of the earlier part can change slightly, when the sound has no such pause (for example music under the speech), when the length of the recording is unknown or has changed, and when the earlier transcript came from captions.
 - If the process stops while a partial transcript is being continued, the job stays `processing` until the active-job window (2 h) has passed. The next request for it, or maintenance, then puts the earlier transcript back.

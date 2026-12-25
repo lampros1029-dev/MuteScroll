@@ -26,6 +26,8 @@ export interface JobSource {
   readonly limitedBy?: PartialLimit;
   /** Set when the run continues a partial transcript: only the difference is charged. */
   readonly previous?: PreviousTranscript;
+  /** The target may be another recording than `previous` came from, so all of it is transcribed again. */
+  readonly fromStart?: boolean;
   /** Ends this run's credit hold exactly once: the credits it costs, or 0 when the job failed (PRD 20.5). Returns the credits really charged. */
   readonly settle: (creditsCharged: number) => Promise<number>;
   /** Runs once when the job leaves the runner, whatever the outcome (deletes upload temp dirs). */
@@ -210,6 +212,7 @@ export class JobRunner {
         target: source.target,
         language: source.language,
         maxSeconds: source.maxSeconds,
+        ...(source.previous === undefined || source.fromStart === true ? {} : { previous: source.previous.result }),
       });
       const transcript = withRunLimit(source.adjustResult === undefined ? raw : source.adjustResult(raw), source);
       return { ok: true, transcript, credits: this.options.creditsFor(transcript, source.maxSeconds) };
