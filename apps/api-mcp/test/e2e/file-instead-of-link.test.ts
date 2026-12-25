@@ -107,6 +107,13 @@ describe.each(STORE_MODES)("transcribe_video given a file on $name stores", (mod
     expect(remaining).toBe(before - 1);
   });
 
+  it("gives the upload link when the host sends only a placeholder for the attachment", async () => {
+    const server = await start();
+    const { output } = await withClient(server, (tool) => tool("transcribe_video", { url: "chat_upload" }));
+    expect(output).toMatchObject({ status: "failed", job_id: expect.stringMatching(/^job_/), error: { code: "upload_required" } });
+    expect(output.error?.upload_url).toContain(`${server.baseUrl}/upload/`);
+  });
+
   it("applies the rate limit before it creates a job", async () => {
     const server = await start({ ANON_REQUESTS_PER_MINUTE: "2" });
     await withClient(server, async (tool) => {
