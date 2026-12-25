@@ -6,6 +6,8 @@ import json
 import re
 import shutil
 import subprocess
+import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -64,6 +66,43 @@ def probe_duration(path: Path) -> float:
         raise MediaError("could not read media duration (not a valid audio/video file?)") from exc
 
 
+def _lines(args: list[str], timeout: float) -> Iterator[str]:
+    """Output lines as they come, for a listing whose size the file decides: it may not fit in memory."""
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
+        assert process.stdout is not None
+        timer = threading.Timer(timeout, process.kill)
+        timer.start()
+        try:
+            yield from process.stdout
+            if not timer.is_alive():
+                raise MediaError(f"{Path(args[0]).stem} timed out after {timeout}s")
+        finally:
+            timer.cancel()
+            process.kill()
+
+
+def audio_end(path: Path, *, timeout: float = FFMPEG_TIMEOUT_SECONDS) -> float | None:
+    """Where the last audio packet ends, counted from the start of the file. Reads the whole file.
+
+    None for MPEG-TS: its clock may jump, and ffmpeg closes those jumps when it decodes.
+    """
+    args = [
+        _require("ffprobe"), "-v", "error", "-select_streams", "a", "-of", "csv",
+        "-show_entries", "packet=pts_time,duration_time:format=format_name,start_time", str(path),
+    ]  # fmt: skip
+    start, end = 0.0, None
+    for line in _lines(args, timeout):
+        kind, *values = line.strip().split(",")
+        times = [float(value) for value in values if re.fullmatch(r"-?\d+(\.\d+)?", value)][:2]
+        if kind == "format":
+            if "mpegts" in values:
+                return None
+            start = times[0] if times else 0.0
+        elif kind == "packet" and times:
+            end = max(sum(times), end or 0.0)
+    return None if end is None else end - start
+
+
 def has_audio_stream(path: Path) -> bool:
     result = _run(
         [_require("ffprobe"), "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
@@ -95,14 +134,18 @@ def media_kind(path: Path) -> MediaKind | None:
     return "audio" if all(pictures) else "video"
 
 
-def extract_audio(source: Path, destination: Path) -> Path:
-    """Convert any local media file to small mono opus (ogg). Rejects network protocols."""
+def extract_audio(source: Path, destination: Path, *, max_seconds: float | None = None) -> Path:
+    """Convert any local media file to small mono opus (ogg). Rejects network protocols.
+
+    With `max_seconds`, only that much is read from the start of the source.
+    """
     if not has_audio_stream(source):
         raise NoSpeechError("This file has no audio track.", code="no_audio_track")
+    window = [] if max_seconds is None else ["-t", f"{max_seconds:.3f}"]
     result = _run(
         [
             _require("ffmpeg"), "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-            "-protocol_whitelist", "file",
+            "-protocol_whitelist", "file", *window,
             "-i", str(source), *AUDIO_ARGS, str(destination),
         ]  # fmt: skip
     )
@@ -111,8 +154,17 @@ def extract_audio(source: Path, destination: Path) -> Path:
     return destination
 
 
-def plan_chunks(duration: float, chunk_seconds: float = CHUNK_SECONDS) -> list[tuple[float, float]]:
-    """(start, length) windows covering [0, duration]. A single window if it fits in one chunk."""
+def plan_chunks(
+    duration: float, chunk_seconds: float = CHUNK_SECONDS, *, tail_seconds: float = 0.0
+) -> list[tuple[float, float]]:
+    """(start, length) windows covering [0, duration]. A single window if it fits in one chunk.
+
+    The last `tail_seconds` never cost a window of their own: they are added to the last one.
+    """
+    if tail_seconds > 0:
+        windows = plan_chunks(duration - tail_seconds, chunk_seconds)
+        start, length = windows[-1]
+        return [*windows[:-1], (start, length + tail_seconds)]
     if duration <= chunk_seconds * 1.25:  # avoid a tiny trailing chunk
         return [(0.0, duration)]
     windows: list[tuple[float, float]] = []
@@ -182,8 +234,10 @@ def snap_to_silence(
     return [(edges[i], edges[i + 1] - edges[i]) for i in range(len(edges) - 1)]
 
 
-def split_audio(source: Path, workdir: Path, duration: float, chunk_seconds: float = CHUNK_SECONDS) -> list[Chunk]:
-    windows = plan_chunks(duration, chunk_seconds)
+def split_audio(
+    source: Path, workdir: Path, duration: float, chunk_seconds: float = CHUNK_SECONDS, *, tail_seconds: float = 0.0
+) -> list[Chunk]:
+    windows = plan_chunks(duration, chunk_seconds, tail_seconds=tail_seconds)
     if len(windows) == 1:
         return [Chunk(source, 0.0)]
     windows = snap_to_silence(windows, detect_silences(source))

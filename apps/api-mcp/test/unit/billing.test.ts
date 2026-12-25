@@ -121,6 +121,40 @@ describe("Billing", () => {
     expect(await billing.remaining(ACCOUNT)).toBe(16);
   });
 
+  it("says how many credits a run may use, its own hold included and other open holds left out", async () => {
+    const { billing } = setup();
+    expect(await billing.available(ACCOUNT)).toBe(20);
+    const first = await billing.hold(ACCOUNT, "job_1");
+    const second = await billing.hold(ACCOUNT, "job_2");
+    if (!first.ok || !second.ok) throw new Error("expected holds");
+    expect(first.hold.availableCredits).toBe(20);
+    expect(second.hold.availableCredits).toBe(19);
+    await first.hold.settle(20);
+    expect(await billing.available(ACCOUNT)).toBe(0);
+
+    const unlimited: Caller = { kind: "account", userId: "usr_free", plan: "pro", operator: false, unlimited: true };
+    expect(await billing.available(unlimited)).toBeNull();
+    const free = await billing.hold(unlimited, "job_3");
+    expect(free.ok && free.hold.availableCredits).toBeNull();
+
+    const anonymous: Caller = { kind: "anonymous", clientKey: "203.0.113.9" };
+    const guest = await billing.hold(anonymous, "job_4");
+    expect(guest.ok && guest.hold.availableCredits).toBe(5);
+    expect(await billing.available(anonymous)).toBe(4);
+  });
+
+  it("counts pack credits in what a run may use", async () => {
+    const ledger = new MemoryCreditLedger(packOf(7));
+    const billing = new Billing({
+      quota: new CreditQuota({ allowance: 5, windowMs: DAY, now: () => OCT_15 }),
+      ledger,
+      now: () => OCT_15,
+    });
+    await ledger.reserve({ userId: ACCOUNT.userId, jobId: "x", runKey: "x", period: periodKey(OCT_15), credits: 18, allowance: 20, now: OCT_15 });
+    const outcome = await billing.hold(ACCOUNT, "job_1");
+    expect(outcome.ok && outcome.hold.availableCredits).toBe(9);
+  });
+
   it("returns the whole hold for a failed run", async () => {
     const { billing } = setup();
     const outcome = await billing.hold(ACCOUNT, "job_1");

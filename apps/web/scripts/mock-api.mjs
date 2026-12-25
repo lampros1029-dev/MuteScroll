@@ -15,7 +15,17 @@
  *   login           502 private_or_login_required with upload_url
  *   timeout         500 internal (the transcription ran out of time)
  *   rate            429 rate_limited
- * Without ?mock the link completes at once. Uploads take 4 s; a filename containing "fail" fails.
+ *   partial-length    the first 10:00 of 2:14:03, stopped by the plan's length; nothing to continue
+ *   partial-credits   the first 20:00, stopped by the credits; nothing to continue
+ *   partial-unknown   the first 10:00 of a recording whose length is not known
+ *   partial-continue  the first 20:00, and the account has credits again: sending the link again runs the
+ *                     same job for 6 s and returns all of it
+ *   partial-stuck     like partial-continue, but the second run adds nothing (as when it fails)
+ * The partial modes have two speakers, pauses and a long Greek title. Without ?mock the link completes at once.
+ * Uploads take 4 s; a filename containing "fail" fails, one containing "long" is partial.
+ *
+ * Exports take the same options as the API (timestamps, layout, details, speakers). DOCX answers 403
+ * plan_required, to show how a refused export looks.
  *
  * The account page and /team/join need a signed-in account. Set MOCK_ACCOUNT, or a `mock_account`
  * cookie in the browser (the cookie wins), to one of:
@@ -52,6 +62,8 @@ const PLANS_URL = "https://mutescroll.xyz/plans";
 const RETRIEVAL_FAILED = "Reason: MuteScroll could not fetch a video from this link. The hosting site returned no readable video or audio: the link may not open a single video, the site may not be one MuteScroll can read, or the fetch failed. Nothing was charged. Check that the link opens the video itself, or use the one-time upload path.";
 
 const jobs = new Map();
+/** Partial jobs that can be continued, by link. */
+const continuable = new Map();
 
 const ACCOUNT_KINDS = new Set(["owner", "over", "member", "inactive", "free", "signedout"]);
 const DAY_MS = 86_400_000;
@@ -378,6 +390,45 @@ const PUBLIC_FIXTURE = {
   refs: [],
 };
 
+const LONG_SECONDS = 8043;
+const LONG_LINES = [
+  "Καλησπέρα σε όλους και καλώς ήρθατε.",
+  "Σήμερα μιλάμε για το πρώτο βήμα, που κοστίζει 10 ευρώ.",
+  "Πόσο χρόνο χρειάζεται;",
+  "Περίπου 45 λεπτά την ημέρα.",
+  "Και μετά, λέει, «το αφήνεις»",
+  "και συνεχίζεις την επόμενη εβδομάδα.",
+];
+
+/** The first `seconds` of the long talk: 8-second lines, two speakers in turns, a pause now and then. */
+function longTalk(seconds, { limitedBy = null, total = LONG_SECONDS, canContinue = false, upload = false } = {}) {
+  const segments = [];
+  for (let index = 0; index * 8 < seconds; index += 1) {
+    const start = index * 8;
+    const end = start + (index % 9 === 8 ? 5 : 7.6);
+    segments.push({ start, end, speaker: Math.floor(index / 24) % 2 === 0 ? "Speaker 1" : "Speaker 2", text: LONG_LINES[index % LONG_LINES.length] });
+  }
+  const transcription = buildTranscription({
+    metadata: {
+      platform: upload ? "upload" : "public",
+      content_type: "video",
+      title: "Συνέντευξη για την επιχειρηματικότητα, τη διαχείριση χρημάτων και όλα όσα πρέπει να ξέρεις πριν ξεκινήσεις (mock)",
+      author: upload ? null : "Mock Channel",
+      duration_seconds: total,
+    },
+    method: "asr",
+    segments,
+    uncertain: [{ start: 9, end: 11, text: "10 ευρώ", reason: "low_confidence" }],
+    refs: [],
+  });
+  return {
+    ...transcription,
+    language: "el",
+    credits_charged: Math.ceil(seconds / 600),
+    partial: limitedBy === null ? null : { transcribed_seconds: seconds, total_seconds: total, limited_by: limitedBy, can_continue: canContinue, language: "auto" },
+  };
+}
+
 function buildTranscription({ metadata, method, segments, uncertain, refs }) {
   const duration = metadata.duration_seconds ?? (segments.at(-1)?.end ?? 0);
   const numbers = new Map();
@@ -400,6 +451,7 @@ function buildTranscription({ metadata, method, segments, uncertain, refs }) {
     uncertain_spans: uncertain,
     on_screen_references: refs,
     credits_charged: Math.max(1, Math.ceil(duration / 600)),
+    partial: null,
   };
 }
 
@@ -511,6 +563,8 @@ async function handleTranscriptions(req, res) {
   }
   const transcription = buildTranscription({ ...PUBLIC_FIXTURE, metadata: { ...PUBLIC_FIXTURE.metadata } });
 
+  if (mode.startsWith("partial-")) return handlePartial(res, mode, url);
+
   if (mode === "async-fail") {
     const jobId = newJob(failedOutcome("retrieval_failed", RETRIEVAL_FAILED, uploadLink()), 3000);
     return sendJson(res, 202, { status: "processing", job_id: jobId });
@@ -532,6 +586,43 @@ async function handleTranscriptions(req, res) {
   return sendJson(res, 200, { status: "completed", job_id: jobId, transcription });
 }
 
+function handlePartial(res, mode, url) {
+  const done = (transcription) => {
+    const jobId = newJob(completedOutcome({ ...transcription, metadata: { ...transcription.metadata, source_url: url.href } }), 0);
+    sendJson(res, 200, { status: "completed", job_id: jobId, transcription: jobs.get(jobId).outcome.transcription });
+    return jobId;
+  };
+  switch (mode) {
+    case "partial-length":
+      return done(longTalk(600, { limitedBy: "length" }));
+    case "partial-credits":
+      return done(longTalk(1200, { limitedBy: "credits" }));
+    case "partial-unknown":
+      return done(longTalk(600, { limitedBy: "length", total: null }));
+    case "partial-continue":
+    case "partial-stuck": {
+      const job = jobs.get(continuable.get(url.href));
+      if (job === undefined) {
+        continuable.set(url.href, done(longTalk(1200, { limitedBy: "credits", canContinue: true })));
+        return undefined;
+      }
+      if (Date.now() >= job.readyAt && job.outcome.transcription.partial === null) {
+        return sendJson(res, 200, { status: "completed", job_id: job.id, transcription: job.outcome.transcription });
+      }
+      if (Date.now() >= job.readyAt) {
+        job.readyAt = Date.now() + 6000;
+        if (mode === "partial-continue") {
+          const whole = longTalk(LONG_SECONDS);
+          job.outcome = completedOutcome({ ...whole, metadata: { ...whole.metadata, source_url: url.href } });
+        }
+      }
+      return sendJson(res, 202, { status: "processing", job_id: job.id });
+    }
+    default:
+      return sendError(res, 400, "invalid_url", "The mock API has no such partial mode.");
+  }
+}
+
 function jobStatus(res, jobId) {
   const job = jobs.get(jobId);
   if (job === undefined) {
@@ -546,7 +637,71 @@ function jobStatus(res, jobId) {
   return sendJson(res, 200, { status: "completed", job_id: job.id, transcription: job.outcome.transcription });
 }
 
-function exportJob(res, jobId, format) {
+/** The export options of the API, or null after answering 400 for an unknown value. */
+function exportOptions(res, query) {
+  const allowed = { timestamps: ["on", "off"], layout: ["lines", "paragraphs"], details: ["on", "off"], speakers: ["on", "off"] };
+  for (const [name, values] of Object.entries(allowed)) {
+    const value = query.get(name);
+    if (value !== null && !values.includes(value)) {
+      sendError(res, 400, "invalid_request", `${name} must be one of ${values.join(", ")}.`);
+      return null;
+    }
+  }
+  return {
+    timestamps: query.get("timestamps") !== "off",
+    layout: query.get("layout") ?? "lines",
+    details: query.get("details"),
+    speakers: query.get("speakers") !== "off",
+  };
+}
+
+/** The API's paragraph rule, in short (apps/api-mcp/src/export/paragraphs.ts). */
+function joinParagraphs(segments) {
+  const paragraphs = [];
+  let previousEnd = 0;
+  for (const segment of segments) {
+    const last = paragraphs.at(-1);
+    const isNew =
+      last === undefined ||
+      last.speaker !== segment.speaker ||
+      Math.round((segment.start - previousEnd) * 1000) >= 2000 ||
+      last.text.length >= 1200 ||
+      (last.text.length >= 500 && /[.!?…;\u037e\u00b7\u0387]["'”’»)\]]*$/.test(last.text));
+    if (isNew) paragraphs.push({ start: segment.start, speaker: segment.speaker, text: segment.text });
+    else last.text += ` ${segment.text}`;
+    previousEnd = segment.end;
+  }
+  return paragraphs;
+}
+
+function exportLines(t, options, duration) {
+  const blocks = options.layout === "paragraphs" ? joinParagraphs(t.segments) : t.segments;
+  return blocks.map((block) => {
+    const time = options.timestamps ? `${stamp(block.start, duration)} ` : "";
+    return `${time}${options.speakers && block.speaker !== null ? `${block.speaker}: ` : ""}${block.text}`;
+  });
+}
+
+function exportFacts(t) {
+  const { duration_seconds: duration, platform } = t.metadata;
+  const facts = [platform === "upload" ? "uploaded file" : "public video", `language ${t.language}`, `method ${t.method}`];
+  if (duration !== null) facts.push(`duration ${readableDuration(duration)}`);
+  if (t.partial !== null) {
+    const { transcribed_seconds: covered, total_seconds: total } = t.partial;
+    facts.push(`first ${readableDuration(covered)}${total === null ? "" : ` of ${readableDuration(total)}`}`);
+  }
+  return facts.join(" · ");
+}
+
+/** JSON exports carry `partial` without `can_continue` and `language`, and no source link. */
+function exportObject(t) {
+  const { source_url: _link, ...metadata } = t.metadata;
+  if (t.partial === null) return { ...t, metadata };
+  const { can_continue: _flag, language: _asked, ...partial } = t.partial;
+  return { ...t, metadata, partial };
+}
+
+function exportJob(res, jobId, format, query) {
   const job = jobs.get(jobId);
   if (job === undefined) return sendError(res, 404, "not_found", "No transcription was found for that job.");
   if (Date.now() < job.readyAt || job.outcome.type !== "completed") {
@@ -554,31 +709,37 @@ function exportJob(res, jobId, format) {
   }
   const t = job.outcome.transcription;
   const base = (t.metadata.title || "transcript").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "transcript";
-  const duration = t.metadata.duration_seconds ?? 0;
+  const duration = t.metadata.duration_seconds ?? t.segments.at(-1)?.end ?? 0;
+  const options = exportOptions(res, query);
+  if (options === null) return undefined;
+  const cueText = (segment) => (options.speakers && segment.speaker !== null ? `${segment.speaker}: ${segment.text}` : segment.text);
 
   switch (format) {
-    case "txt":
-      return sendFile(res, `${t.transcript_text}\n`, "text/plain; charset=utf-8", `${base}.txt`);
+    case "txt": {
+      const head = options.details === "on" ? `${t.metadata.title}\n${exportFacts(t)}\n\n` : "";
+      const lines = exportLines(t, options, duration).join(options.layout === "paragraphs" ? "\n\n" : "\n");
+      return sendFile(res, `${head}${lines}\n`, "text/plain; charset=utf-8", `${base}.txt`);
+    }
     case "md": {
-      const facts = [`Platform: ${t.metadata.platform}`, `Duration: ${readableDuration(duration)}`, `Language: en`];
-      const lines = t.segments.map((segment) => `${stamp(segment.start, duration)} ${segment.text}`);
-      const markdown = [`# ${t.metadata.title}`, "", facts.join(" · "), "", ...lines, ""].join("\n");
-      return sendFile(res, markdown, "text/markdown; charset=utf-8", `${base}.md`);
+      const head = options.details === "off" ? "" : `# ${t.metadata.title}\n\n${exportFacts(t)}\n\n`;
+      return sendFile(res, `${head}${exportLines(t, options, duration).join("\n\n")}\n`, "text/markdown; charset=utf-8", `${base}.md`);
     }
     case "srt": {
       const cues = t.segments.map(
-        (segment, index) => `${index + 1}\n${srtTime(segment.start, ",")} --> ${srtTime(segment.end, ",")}\n${segment.text}\n`,
+        (segment, index) => `${index + 1}\n${srtTime(segment.start, ",")} --> ${srtTime(segment.end, ",")}\n${cueText(segment)}\n`,
       );
       return sendFile(res, `${cues.join("\n")}`, "application/x-subrip; charset=utf-8", `${base}.srt`);
     }
     case "vtt": {
       const cues = t.segments.map(
-        (segment) => `${srtTime(segment.start, ".")} --> ${srtTime(segment.end, ".")}\n${segment.text}\n`,
+        (segment) => `${srtTime(segment.start, ".")} --> ${srtTime(segment.end, ".")}\n${cueText(segment)}\n`,
       );
       return sendFile(res, `WEBVTT\n\n${cues.join("\n")}`, "text/vtt; charset=utf-8", `${base}.vtt`);
     }
     case "json":
-      return sendFile(res, JSON.stringify(t, null, 2), "application/json; charset=utf-8", `${base}.json`);
+      return sendFile(res, JSON.stringify(exportObject(t), null, 2), "application/json; charset=utf-8", `${base}.json`);
+    case "docx":
+      return sendError(res, 403, "plan_required", "The Free plan can export plain text only.");
     default:
       return sendError(res, 400, "bad_request", "Format must be one of txt, md, srt, vtt or json.");
   }
@@ -616,7 +777,8 @@ async function handleUpload(req, res) {
     const jobId = newJob(failedOutcome("asr_error", "Reason: the video was fetched, but the speech-recognition step failed. This is a temporary fault on MuteScroll's side, not a problem with the link. You weren't charged for this. Try again in a few minutes."), 4000);
     return sendJson(res, 202, { status: "processing", job_id: jobId });
   }
-  const jobId = newJob(completedOutcome(uploadFixture(fileName)), 4000);
+  const isLong = fileName.toLowerCase().includes("long");
+  const jobId = newJob(completedOutcome(isLong ? longTalk(600, { limitedBy: "length", upload: true }) : uploadFixture(fileName)), 4000);
   return sendJson(res, 202, { status: "processing", job_id: jobId });
 }
 
@@ -699,7 +861,7 @@ const server = createServer(async (req, res) => {
     }
     const exportMatch = /^\/v1\/transcriptions\/([^/]+)\/export$/.exec(path);
     if (exportMatch && method === "GET") {
-      exportJob(res, exportMatch[1], url.searchParams.get("format") ?? "");
+      exportJob(res, exportMatch[1], url.searchParams.get("format") ?? "", url.searchParams);
       return log(method, path + url.search, res.statusCode, started);
     }
     const jobMatch = /^\/v1\/transcriptions\/([^/]+)$/.exec(path);

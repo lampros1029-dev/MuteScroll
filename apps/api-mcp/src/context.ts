@@ -11,6 +11,7 @@ import { JobRunner } from "./jobs/job-runner.js";
 import type { JobStore } from "./jobs/job-store.js";
 import { TranscriptionService } from "./jobs/transcription-service.js";
 import { CreditQuota } from "./quota/credit-quota.js";
+import { billableSeconds } from "./quota/run-limit.js";
 import { SlidingWindowLimiter } from "./quota/sliding-window.js";
 import { createGoogleAuthClient, type GoogleAuthClient } from "./accounts/google-oauth.js";
 import { createMailer, type Mailer } from "./mail/gmail.js";
@@ -89,7 +90,7 @@ export function createContext(config: Config, overrides: ContextOverrides = {}):
     store: stores.jobs,
     worker,
     concurrency: config.jobConcurrency,
-    creditsFor: (transcript) => creditsForDuration(Math.max(0, transcript.source.duration_seconds ?? 0)),
+    creditsFor: (transcript, maxSeconds) => creditsForDuration(billableSeconds(transcript, maxSeconds)),
     recordOutcome: (job, outcome) => recordJobOutcome(stores, job, outcome, now()),
     ...(config.relay.token === undefined ? {} : { handoff: (job, source, code, reason): boolean => relay.offer(job, source, code, reason) }),
   });
@@ -139,7 +140,7 @@ export function transcribeLimiterFor(ctx: AppContext, caller: Caller): SlidingWi
 
 /** Periodic cleanup of expired jobs, sessions, tokens, quota ledgers and rate-limit buckets. */
 export async function runMaintenance(ctx: AppContext): Promise<void> {
-  await ctx.store.pruneExpired();
+  await ctx.service.pruneExpired();
   await ctx.stores.sessions.removeExpired(ctx.now());
   await ctx.stores.oauth.pruneExpired(ctx.now());
   await ctx.stores.mcpSessions.pruneExpired(ctx.now());

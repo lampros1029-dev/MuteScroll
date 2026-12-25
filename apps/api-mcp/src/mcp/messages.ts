@@ -1,5 +1,6 @@
 import type { UrlErrorCode } from "@mutescroll/shared";
 
+import type { PartialCoverage, PartialLimit } from "../export/model.js";
 import { ACCEPTED_FORMATS } from "../upload/media-types.js";
 import type { WorkerErrorCode } from "../worker/types.js";
 
@@ -104,6 +105,37 @@ function messageFor(code: ToolErrorCode, options: CopyOptions): string {
       throw new Error(`Unhandled tool error code: ${String(unreachable)}`);
     }
   }
+}
+
+/**
+ * The line a partial transcript ends with in a tool's text result, so the assistant does not present it as the
+ * whole recording. Structured content never carries it.
+ */
+export function partialNote(partial: PartialCoverage, plansUrl: string): string {
+  const total = partial.total_seconds === null ? "the recording" : clock(partial.total_seconds);
+  return `Note: this transcript is partial. It covers the first ${clock(partial.transcribed_seconds)} of ${total}, not the whole recording. ${partialReason(partial.limited_by)} Tell the person so. Plan details: ${plansUrl}`;
+}
+
+function partialReason(limitedBy: PartialLimit): string {
+  switch (limitedBy) {
+    case "length":
+      return "That is the length limit for one transcription here.";
+    case "credits":
+      return "That is as far as the credits left for transcription go.";
+    default: {
+      const unreachable: never = limitedBy;
+      throw new Error(`Unhandled partial limit: ${String(unreachable)}`);
+    }
+  }
+}
+
+/** "10:00", "2:14:03". */
+function clock(seconds: number): string {
+  const whole = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(whole / 3600);
+  const minutes = Math.floor((whole % 3600) / 60);
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(whole % 60)}` : `${minutes}:${pad(whole % 60)}`;
 }
 
 function limitPhrase(limitSeconds: number | undefined): string {

@@ -22,9 +22,7 @@ function first(value: string | string[] | undefined): string | undefined {
 export default async function TryPage({ searchParams }: TryPageProps) {
   const params = await searchParams;
   const rawUrl = first(params["url"]);
-  const rawJob = first(params["job"]);
   const initialUrl = rawUrl === undefined ? undefined : (normalizeLink(rawUrl) ?? rawUrl);
-  const initialJobId = rawJob === undefined ? undefined : rawJob.trim();
 
   return (
     <div className="container page try-page">
@@ -36,7 +34,7 @@ export default async function TryPage({ searchParams }: TryPageProps) {
           timestamped transcript, with uncertain words flagged, that you can copy or export.
         </p>
       </header>
-      <TryClient initialUrl={initialUrl} initialJobId={initialJobId} />
+      <TryClient initialUrl={initialUrl} />
     </div>
   );
 }

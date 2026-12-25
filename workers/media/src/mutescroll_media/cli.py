@@ -6,14 +6,15 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from .asr import AsrError, GroqProvider, second_listener
 from .audio import MediaError, NoSpeechError
 from .cache import TranscriptCache
 from .config import load_dotenv
-from .pipeline import DEFAULT_MAX_SECONDS, transcribe_file, transcribe_url
-from .sources import RetrievalError, YtDlpSource
+from .pipeline import DEFAULT_MAX_SECONDS, remove_stale_workspaces, transcribe_file, transcribe_url
+from .sources import DOWNLOAD_SECONDS, RetrievalError, YtDlpSource
 
 
 def _cache_dir() -> Path:
@@ -34,11 +35,15 @@ def _fail(args: argparse.Namespace, code: str, exit_code: int, reason: str = "")
 
 
 def main(argv: list[str] | None = None) -> int:
+    deadline = time.monotonic() + DOWNLOAD_SECONDS
     parser = argparse.ArgumentParser(prog="mutescroll-transcribe", description=__doc__)
     parser.add_argument("target", help="public video or audio URL, or path to a local media file")
     parser.add_argument("--language", default="auto", help="ISO 639-1 code or 'auto' (default)")
     parser.add_argument("--json", action="store_true", help="print the full structured result")
-    parser.add_argument("--max-seconds", type=float, default=DEFAULT_MAX_SECONDS)
+    parser.add_argument(
+        "--max-seconds", type=float, default=DEFAULT_MAX_SECONDS,
+        help="transcribe at most the first N seconds; a longer recording gives a partial transcript",
+    )  # fmt: skip
     parser.add_argument("--no-auto-captions", action="store_true", help="never fall back to auto-generated captions")
     parser.add_argument("--verbose", action="store_true", help="show raw upstream error details on failure")
     parser.add_argument("--no-cache", action="store_true", help="skip the 24 h transcript cache (URLs only)")
@@ -50,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
     load_dotenv()
+    remove_stale_workspaces()
     api_key = os.environ.get("GROQ_API_KEY", "")
     asr = GroqProvider(api_key) if api_key else None
     second_listen = second_listener(api_key) if api_key and os.environ.get("SECOND_LISTEN", "on") != "off" else None
@@ -73,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_seconds=args.max_seconds,
                 allow_auto_captions=not args.no_auto_captions,
                 cache=None if args.no_cache else TranscriptCache(_cache_dir()),
+                deadline=deadline,
             )
     except RetrievalError as exc:
         # `reason` is a fixed token (which classification branch fired), never upstream text or the link.
@@ -100,6 +107,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         meta = result.metadata
         print(f"# {meta.title or '(untitled)'} | {meta.platform} | lang={result.language} | method={result.method}")
+        if result.transcribed_seconds is not None:
+            print(f"(partial: the first {result.transcribed_seconds:.0f} s of the recording)")
         print(result.transcript_text)
         if result.uncertain_spans:
             print("\nUncertain spans:")

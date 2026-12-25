@@ -84,7 +84,7 @@ The same server also serves the REST API v1 under `/v1`. The full contract, with
 - **OAuth:** ChatGPT, Claude, and Cursor can connect on every plan. `GET /v1/oauth/grants` lists those connections. `POST /oauth/revoke` removes one. The account page does both.
 - **Checkout and deletion:** a signed-in session starts checkout with `POST /v1/checkout` and opens the customer portal with `POST /v1/billing/portal`. `DELETE /v1/me` deletes the account, its transcripts, its keys, and its OAuth grants.
 - **Promo codes:** a signed-in session redeems a code with `POST /v1/promo`. Each half is off until its variables are set on the API service: `PROMO_FOUNDING_CODE` with `PROMO_FOUNDING_DISCOUNT_ID` for a discount, and `PROMO_UNLIMITED_CODE` (a secret, never in this repo) with `PROMO_UNLIMITED_MAX_ACCOUNTS`. `PROMO_ATTEMPTS_PER_15_MINUTES` limits guessing.
-- **Credits:** free accounts get 20 credits a month (UTC). A transcription costs 1 credit per started 10 minutes. Failed jobs are free.
+- **Credits:** free accounts get 20 credits a month (UTC). A transcription costs 1 credit per started 10 minutes. Failed jobs are free. A recording longer than the plan or the remaining credits cover is transcribed from the start up to that point, marked as partial, and only that part is charged.
 
 Email verification and password reset are implemented. Those routes answer 503 `email_not_configured` when the mailer variables are missing. Once mail can be sent, the forgot-password reply is the same whether or not the address exists. This file does not claim that mail is configured in production. Sign-ups and log-ins are rate-limited per IP.
 

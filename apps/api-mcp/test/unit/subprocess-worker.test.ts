@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import { MediaWorkerError } from "../../src/worker/errors.js";
 import { buildWorkerEnv, SubprocessMediaWorker } from "../../src/worker/subprocess-worker.js";
+import { transcriptFixture } from "../helpers/fixtures.js";
 
 async function codeOf(promise: Promise<unknown>): Promise<string> {
   try {
@@ -51,6 +52,26 @@ describe.skipIf(!integration)("SubprocessMediaWorker against the real Python wor
       });
       const code = await codeOf(worker.transcribe({ target: { kind: "file", path }, language: "auto", maxSeconds: 60 }));
       expect(["media_error", "asr_error", "no_audio_track"]).toContain(code);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 150_000);
+
+  it("accepts the output of a very long recording", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mutescroll-itest-"));
+    try {
+      // Stands in for the worker: 3 hours of three-byte letters, about 2 MiB.
+      await mkdir(join(dir, "mutescroll_media"));
+      await writeFile(join(dir, "mutescroll_media", "__init__.py"), "");
+      const transcript = { ...transcriptFixture(10_800), transcript_text: "あ".repeat(700_000) };
+      await writeFile(join(dir, "mutescroll_media", "cli.py"), `print(${JSON.stringify(JSON.stringify(transcript))})`);
+      const worker = new SubprocessMediaWorker({
+        python: process.env["MEDIA_WORKER_PYTHON"] ?? "python",
+        cwd: dir,
+        timeoutMs: 120_000,
+        env: buildWorkerEnv(process.env),
+      });
+      expect((await worker.transcribe(request)).transcript_text).toHaveLength(700_000);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

@@ -5,9 +5,9 @@ import { transcribeLimiterFor, type AppContext } from "../../context.js";
 import { normalizeLanguage } from "../../jobs/language.js";
 import type { JobClient } from "../../jobs/types.js";
 import { logEvent } from "../../log.js";
-import { jobOutput } from "../job-output.js";
-import { failureOutput } from "../output.js";
-import type { ToolOutput } from "../schemas.js";
+import { jobReply } from "../job-output.js";
+import type { ToolErrorCode } from "../messages.js";
+import { failureOutput, type FailureDetails, type ToolReply } from "../output.js";
 import { isFileReference } from "./file-reference.js";
 
 export { normalizeLanguage };
@@ -26,29 +26,29 @@ const POLL_INTERVAL_MS = 250;
  * A file where the link goes (a chat attachment, a path, a file name) gets a job that waits for the
  * one-time upload. An http(s) link that is refused does not.
  */
-export async function runTranscribeVideo(ctx: AppContext, caller: Caller, args: TranscribeArgs, client: JobClient): Promise<ToolOutput> {
+export async function runTranscribeVideo(ctx: AppContext, caller: Caller, args: TranscribeArgs, client: JobClient): Promise<ToolReply> {
   const plansUrl = ctx.config.plansUrl;
 
   const parsed = parseVideoUrl(args.url);
-  if (!parsed.ok && !isFileReference(args.url)) return failureOutput(parsed.code, { plansUrl });
+  if (!parsed.ok && !isFileReference(args.url)) return failed(parsed.code, { plansUrl });
 
   const language = normalizeLanguage(args.language);
-  if (language === null) return failureOutput("invalid_language", { plansUrl });
+  if (language === null) return failed("invalid_language", { plansUrl });
 
   const limit = transcribeLimiterFor(ctx, caller).hit(rateKeyFor(caller));
   if (!limit.allowed) {
-    return failureOutput("rate_limited", { plansUrl, retryAfterSeconds: Math.ceil(limit.retryAfterMs / 1000) });
+    return failed("rate_limited", { plansUrl, retryAfterSeconds: Math.ceil(limit.retryAfterMs / 1000) });
   }
 
   if (!parsed.ok) return awaitUpload(ctx, caller, language, client);
 
   const outcome = await ctx.service.request({ canonicalUrl: parsed.canonicalUrl, platform: parsed.platform, language, caller, client });
   if (outcome.kind === "quota_exceeded") {
-    return failureOutput("quota_exceeded", { plansUrl, resetsAt: new Date(outcome.resetAt) });
+    return failed("quota_exceeded", { plansUrl, resetsAt: new Date(outcome.resetAt) });
   }
 
   const latest = await ctx.service.waitForSettled(outcome.job.id, ctx.config.toolWaitMs, POLL_INTERVAL_MS);
-  return jobOutput(ctx, latest ?? outcome.job, await ctx.billing.remaining(caller), caller);
+  return jobReply(ctx, latest ?? outcome.job, await ctx.billing.remaining(caller), caller);
 }
 
 /**
@@ -56,11 +56,15 @@ export async function runTranscribeVideo(ctx: AppContext, caller: Caller, args: 
  * An anonymous upload is paid by the address that sends the file, which can differ from the address of
  * this call (a hosted chat), so its credits are checked at the upload only.
  */
-async function awaitUpload(ctx: AppContext, caller: Caller, language: string, client: JobClient): Promise<ToolOutput> {
+async function awaitUpload(ctx: AppContext, caller: Caller, language: string, client: JobClient): Promise<ToolReply> {
   if (caller.kind === "account" && (await ctx.billing.remaining(caller)) < 1) {
-    return failureOutput("quota_exceeded", { plansUrl: ctx.config.plansUrl, resetsAt: new Date(ctx.billing.resetAt(caller)) });
+    return failed("quota_exceeded", { plansUrl: ctx.config.plansUrl, resetsAt: new Date(ctx.billing.resetAt(caller)) });
   }
   const job = await ctx.service.createAwaitingUpload(caller, language, client);
   logEvent("job.upload_required", { job_id: job.id });
-  return jobOutput(ctx, job, undefined, caller);
+  return jobReply(ctx, job, undefined, caller);
+}
+
+function failed(code: ToolErrorCode, details: FailureDetails): ToolReply {
+  return { output: failureOutput(code, details) };
 }

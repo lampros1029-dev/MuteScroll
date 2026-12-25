@@ -2,10 +2,14 @@
 
 URL -> safety checks -> info -> captions (manual) -> audio -> ASR -> post-process.
 Local files take the same ASR path, so output is identical (PRD section 14).
+A recording longer than `max_seconds` gives the transcript of its beginning (see partial.py).
 """
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
 import sys
 import tempfile
 import time
@@ -17,9 +21,10 @@ from typing import TypeVar
 
 from .agreement import find_disagreements
 from .asr import AsrError, TranscriptionProvider
-from .audio import NoSpeechError, extract_audio, media_kind, probe_duration, split_audio
+from .audio import MediaError, NoSpeechError, audio_end, extract_audio, media_kind, probe_duration, split_audio
 from .cache import TranscriptCache
 from .models import AsrOutput, Method, Segment, TranscriptResult, UncertainSpan, VideoMetadata, Word
+from .partial import TAIL_SECONDS, TOLERANCE_SECONDS, clip, is_over, reuse, runs_past, true_length
 from .postprocess import (
     clean_text,
     find_on_screen_references,
@@ -34,6 +39,10 @@ DEFAULT_MAX_SECONDS = 2 * 60 * 60
 RETRY_BACKOFF_SECONDS = 3.0
 # A first attempt that already ran this long is not repeated, so the retry cannot double a slow job.
 RETRY_ONLY_IF_FAILED_WITHIN_SECONDS = 60.0
+
+WORKSPACE_PREFIX = "mutescroll_"
+# No run lasts this long: the API kills a worker after 15 minutes.
+STALE_WORKSPACE_SECONDS = 3600.0
 
 T = TypeVar("T")
 
@@ -62,14 +71,17 @@ def transcribe_url(
     workdir: Path | None = None,
     cache: TranscriptCache | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    deadline: float | None = None,
 ) -> TranscriptResult:
+    """`deadline`: when to give up on the download, by `time.monotonic()`."""
     url = _prepare_url(url)
     if cache is not None:
-        hit = cache.get(url, language)
+        stored = cache.get(url, language)
+        hit = reuse(stored, max_seconds) if stored is not None else None
         if hit is not None:
             return hit
     result = _transcribe_uncached(
-        url, source, asr, second_listen, language, max_seconds, allow_auto_captions, workdir, sleep
+        url, source, asr, second_listen, language, max_seconds, allow_auto_captions, workdir, sleep, deadline
     )
     if cache is not None:
         cache.put(url, language, result)
@@ -86,21 +98,21 @@ def _transcribe_uncached(
     allow_auto_captions: bool,
     workdir: Path | None,
     sleep: Callable[[float], None] = time.sleep,
+    deadline: float | None = None,
 ) -> TranscriptResult:
     requested = None if language == "auto" else language
     info = _once_more(lambda: source.fetch_info(url), sleep)
 
-    duration = info.metadata.duration_seconds
-    if duration is not None and duration > max_seconds:
-        raise RetrievalError("too_long", f"Media is {int(duration)}s; the limit is {int(max_seconds)}s.")
-
     manual = source.fetch_captions(info, requested, automatic=False)
     if manual is not None:
-        return _from_captions(info.metadata, manual, "captions")
+        return _from_captions(info.metadata, manual, "captions", max_seconds)
 
+    options = {} if deadline is None else {"deadline": deadline}
+    if is_over(info.metadata.duration_seconds, max_seconds):
+        options["first_seconds"] = max_seconds + TAIL_SECONDS
     with _workspace(workdir) as tmp:
         try:
-            audio = _once_more(lambda: source.download_audio(url, tmp), sleep)
+            audio = _once_more(lambda: source.download_audio(url, tmp, **options), sleep)
         except RetrievalError:
             # Audio could not be fetched (e.g. datacenter IP block). Auto-captions beat nothing.
             if allow_auto_captions:
@@ -109,7 +121,7 @@ def _transcribe_uncached(
                     # Automatic platform captions stay captions_auto.
                     # Groq audio transcription below is asr, never a caption method.
                     method: Method = "captions_vendor" if auto.vendor else "captions_auto"
-                    return _from_captions(info.metadata, auto, method)
+                    return _from_captions(info.metadata, auto, method, max_seconds)
             raise
         return _transcribe_media(audio, tmp, info.metadata, asr, second_listen, requested, max_seconds)
 
@@ -150,12 +162,32 @@ class _workspace:
         if self._given is not None:
             self._given.mkdir(parents=True, exist_ok=True)
             return self._given
-        self._tmp = tempfile.TemporaryDirectory(prefix="mutescroll_")
+        # Windows cannot delete a file that a failed download still has open. Such a folder goes with the stale ones.
+        self._tmp = tempfile.TemporaryDirectory(prefix=WORKSPACE_PREFIX, ignore_cleanup_errors=True)
         return Path(self._tmp.name)
 
     def __exit__(self, *_exc: object) -> None:
         if self._tmp is not None:
             self._tmp.cleanup()
+
+
+def remove_stale_workspaces() -> None:
+    """Delete the temp folders of runs that were killed before they could do it. Never fails."""
+    ours = re.compile(re.escape(WORKSPACE_PREFIX) + r"[a-z0-9_]{8}")  # as tempfile names them
+    try:
+        entries = list(os.scandir(tempfile.gettempdir()))
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if (
+                ours.fullmatch(entry.name)
+                and entry.is_dir(follow_symlinks=False)
+                and time.time() - entry.stat(follow_symlinks=False).st_mtime > STALE_WORKSPACE_SECONDS
+            ):
+                shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError:
+            continue
 
 
 def _transcribe_media(
@@ -169,15 +201,16 @@ def _transcribe_media(
 ) -> TranscriptResult:
     if asr is None:
         raise AsrError("no ASR provider configured (set GROQ_API_KEY)")
-    audio = extract_audio(media, workdir / "audio.ogg")
+    # Nothing past the limit and its tail is decoded, so nothing past it is ever sent to be heard.
+    audio = extract_audio(media, workdir / "audio.ogg", max_seconds=max_seconds + TAIL_SECONDS)
     duration = probe_duration(audio)
-    if duration > max_seconds:
-        raise RetrievalError("too_long", f"Media is {int(duration)}s; the limit is {int(max_seconds)}s.")
+    sound = _sound_end(media, duration, max_seconds)
+    partial = is_over(metadata.duration_seconds, max_seconds) or is_over(sound, max_seconds)
 
     segments: list[Segment] = []
     doubts: list[UncertainSpan] = []
     detected = language
-    for chunk in split_audio(audio, workdir, duration):
+    for chunk in split_audio(audio, workdir, duration, tail_seconds=max(0.0, duration - max_seconds)):
         output, second = _listen_twice(asr, second_listen, chunk.path, detected)
         if detected is None and output.segments:
             detected = output.language  # keep later chunks consistent with the first speech chunk
@@ -191,11 +224,50 @@ def _transcribe_media(
         raise NoSpeechError("Processed the media but found no meaningful speech (music or sound only).")
     metadata = replace(
         metadata,
-        duration_seconds=metadata.duration_seconds or duration,
+        duration_seconds=(
+            _full_length(metadata.duration_seconds, media, sound, max_seconds)
+            if partial
+            else true_length(metadata.duration_seconds, duration, max_seconds) or duration
+        ),
         # An upload, or a link whose formats did not say: look at the file itself.
         content_type=metadata.content_type or media_kind(media),
     )
-    return _assemble(metadata, detected, "asr", segments, duration, doubts)
+    result = replace(_assemble(metadata, detected, "asr", segments, duration, doubts), heard_seconds=sound)
+    return clip(result, max_seconds, heard=sound) if partial else result
+
+
+def _sound_end(media: Path, heard: float, max_seconds: float) -> float:
+    """How far the sound goes. A gap with no audio around the limit ends the decoded part before the limit, so a
+    file that goes on after it is looked at. A video can outlast its sound, so the file's length is no answer."""
+    if is_over(heard, max_seconds):
+        return heard
+    try:
+        length = probe_duration(media)
+    except MediaError:
+        length = None  # some recorders write no length
+    if length is not None and not is_over(length, max_seconds):
+        return heard
+    try:
+        end = audio_end(media)
+    except MediaError:
+        return heard
+    return end if end is not None and is_over(end, max_seconds) else heard
+
+
+def _full_length(declared: float | None, media: Path, heard: float, max_seconds: float) -> float | None:
+    """The length of the whole recording, when only its beginning was read. None when nothing says it."""
+    if declared is not None and declared >= heard - TOLERANCE_SECONDS:
+        return declared
+    if is_over(declared, max_seconds):
+        return None  # the declared length is wrong, and only the beginning may have been fetched
+    try:
+        probed = probe_duration(media)
+    except MediaError:
+        probed = 0.0  # some recorders write no length
+    if probed >= heard - TOLERANCE_SECONDS:
+        return probed
+    # The audio ended before the reading did, so all of it was measured.
+    return heard if heard < max_seconds + TAIL_SECONDS - TOLERANCE_SECONDS else None
 
 
 def _listen_twice(
@@ -217,11 +289,18 @@ def _listen_twice(
             return output, None
 
 
-def _from_captions(metadata: VideoMetadata, captions: CaptionResult, method: Method) -> TranscriptResult:
+def _from_captions(
+    metadata: VideoMetadata, captions: CaptionResult, method: Method, max_seconds: float
+) -> TranscriptResult:
     segments = [replace(s, text=clean_text(s.text)) for s in captions.segments if s.text.strip()]
     metadata = replace(metadata, content_type=metadata.content_type or "video")  # captions belong to a video
+    partial = runs_past(metadata.duration_seconds, segments, max_seconds)
+    if segments and not partial:
+        length = true_length(metadata.duration_seconds, segments[-1].start, max_seconds)
+        metadata = replace(metadata, duration_seconds=length)
     duration = metadata.duration_seconds or (segments[-1].end if segments else 0.0)
-    return _assemble(metadata, captions.language, method, segments, duration)
+    result = _assemble(metadata, captions.language, method, segments, duration)
+    return clip(result, max_seconds) if partial else result
 
 
 def _assemble(

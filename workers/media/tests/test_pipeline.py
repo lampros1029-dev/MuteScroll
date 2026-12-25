@@ -128,20 +128,6 @@ def test_blocked_with_no_captions_reraises() -> None:
         pipeline.transcribe_url(URL, source=FakeSource(), asr=None)
 
 
-def test_rejects_videos_over_the_duration_limit() -> None:
-    with pytest.raises(RetrievalError) as err:
-        pipeline.transcribe_url(URL, source=FakeSource(duration=9000), asr=None, max_seconds=7200)
-    assert err.value.code == "too_long"
-
-
-def test_too_long_from_asr_stage_is_not_masked_by_caption_fallback(tmp_path: Path) -> None:
-    tone = make_tone(tmp_path / "in.wav", 3.0)
-    source = FakeSource(audio=tone, auto=captions(), duration=None)
-    with pytest.raises(RetrievalError) as err:
-        pipeline.transcribe_url(URL, source=source, asr=FakeAsr(), max_seconds=1)
-    assert err.value.code == "too_long"
-
-
 def test_missing_asr_provider_is_a_clear_error(tmp_path: Path) -> None:
     tone = make_tone(tmp_path / "in.wav")
     with pytest.raises(AsrError, match="GROQ_API_KEY"):

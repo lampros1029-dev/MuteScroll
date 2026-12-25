@@ -16,7 +16,8 @@ export interface SubprocessWorkerOptions {
   readonly maxOutputBytes?: number;
 }
 
-const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
+/** Three hours of Greek is about 1 MiB of JSON, and scripts with three bytes a letter are larger. */
+const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 
 /** Only these variables reach the worker. The API's other secrets never leave this process. */
 const PASSTHROUGH_ENV = [

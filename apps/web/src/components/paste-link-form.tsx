@@ -3,6 +3,7 @@
 import { useId, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 
+import { handLink } from "../lib/handed-link";
 import { detectPlatform, normalizeLink } from "../lib/platform";
 
 /** Landing-page box. It shows the platform as you type, then hands the link to /try. */
@@ -23,6 +24,7 @@ export function PasteLinkForm() {
       return;
     }
     setError(null);
+    handLink(link);
     router.push(`/try?url=${encodeURIComponent(link)}`);
   }
 

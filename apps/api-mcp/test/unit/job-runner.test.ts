@@ -6,7 +6,7 @@ import type { Job, JobPatch } from "../../src/jobs/types.js";
 import { MediaWorkerError } from "../../src/worker/errors.js";
 import type { WorkerTranscript } from "../../src/worker/transcript-schema.js";
 import type { MediaWorker, WorkerRequest } from "../../src/worker/types.js";
-import { transcriptFixture } from "../helpers/fixtures.js";
+import { partialFixture, transcriptFixture } from "../helpers/fixtures.js";
 import { delay } from "../helpers/fake-worker.js";
 
 const TTL = { activeMs: 60_000, succeededMs: 60_000, accountSucceededMs: 60_000, failedMs: 60_000 };
@@ -34,6 +34,7 @@ function sourceFor(settled: Settlement[], id: string, extra: Partial<JobSource> 
     maxSeconds: 3600,
     settle: async (credits: number) => {
       settled.push({ id, credits });
+      return credits;
     },
     ...extra,
   };
@@ -224,5 +225,187 @@ describe("JobRunner failure handoff", () => {
     expect((await store.get("job_a"))?.result?.source.title).toBe("Relayed");
     await waitUntil(() => settled.length === 1);
     expect(settled).toEqual([{ id: "job_a", credits: 2 }]);
+  });
+});
+
+describe("JobRunner partial transcripts", () => {
+  const previous = { result: { ...partialFixture(600, 3000), limited_by: "length" as const }, creditsCharged: 1 };
+
+  /** A stored partial that has been queued again, as the service leaves it. */
+  async function continued(store: MemoryJobStore, id = "job_p"): Promise<Job> {
+    await createJob(store, id);
+    await store.update(id, { status: "succeeded", ...previous });
+    const job = await store.requeuePartial(id);
+    if (job === undefined) throw new Error("not requeued");
+    return job;
+  }
+
+  it("records what limited the run, on partial transcripts only", async () => {
+    const worker: MediaWorker = { transcribe: async (request) => (request.maxSeconds === 1200 ? partialFixture(1200, 3000) : transcriptFixture(60)) };
+    const { store, runner, settled } = setup(worker);
+    runner.submit(await createJob(store, "job_1"), sourceFor(settled, "job_1", { maxSeconds: 1200, limitedBy: "credits" }));
+    runner.submit(await createJob(store, "job_2"), sourceFor(settled, "job_2", { maxSeconds: 600, limitedBy: "credits" }));
+    await waitUntil(() => settled.length === 2);
+    expect((await store.get("job_1"))?.result).toMatchObject({ transcribed_seconds: 1200, limited_by: "credits", limit_seconds: 1200 });
+    expect((await store.get("job_2"))?.result).toEqual(transcriptFixture(60));
+  });
+
+  it("charges a continued run only for the difference and stores the total", async () => {
+    const { store, runner, settled } = setup({ transcribe: async () => transcriptFixture(3000) });
+    runner.submit(await continued(store), sourceFor(settled, "job_p", { previous }));
+    await waitUntil(() => settled.length === 1);
+    expect(await store.get("job_p")).toMatchObject({ status: "succeeded", creditsCharged: 5, result: { source: { duration_seconds: 3000 } } });
+    expect(settled).toEqual([{ id: "job_p", credits: 4 }]);
+  });
+
+  it("puts the earlier transcript back, uncharged, when the continued run fails", async () => {
+    const { store, runner, settled } = setup({ transcribe: async () => Promise.reject(new MediaWorkerError("too_long")) });
+    runner.submit(await continued(store), sourceFor(settled, "job_p", { previous }));
+    await waitUntil(() => settled.length === 1);
+    expect(await store.get("job_p")).toMatchObject({ status: "succeeded", failure: null, ...previous });
+    expect(settled).toEqual([{ id: "job_p", credits: 0 }]);
+  });
+
+  const line = (start: number, end: number) => ({ start, end, speaker: null, text: "Hello there" });
+  const speaking = { ...previous, result: { ...previous.result, segments: [line(0, 2), line(520, 530)] } };
+
+  it.each([
+    ["a shorter partial", partialFixture(300, 3000)],
+    ["a complete file that ends sooner", transcriptFixture(200)],
+    ["a preview of a link that declares its full length", { ...transcriptFixture(5000), segments: [line(0, 2), line(20, 28)] }],
+  ])("keeps the earlier transcript when the continued run returns %s", async (_name, result) => {
+    const { store, runner, settled } = setup({ transcribe: async () => result });
+    runner.submit(await continued(store), sourceFor(settled, "job_p", { previous: speaking }));
+    await waitUntil(() => settled.length === 1);
+    expect(await store.get("job_p")).toMatchObject({ status: "succeeded", ...speaking });
+    expect(settled).toEqual([{ id: "job_p", credits: 0 }]);
+  });
+
+  it.each([
+    ["whose lines pass the length it declares", { ...transcriptFixture(500), segments: [line(0, 2), line(2990, 3000)] }],
+    ["that is silent from before the point the partial reached", { ...transcriptFixture(500), segments: [line(0, 2), line(520, 530)] }],
+    ["of unknown length", { ...transcriptFixture(), segments: [line(0, 2), line(520, 530)], source: { ...transcriptFixture().source, duration_seconds: null } }],
+  ])("replaces the partial with a complete transcript %s", async (_name, result) => {
+    const { store, runner, settled } = setup({ transcribe: async () => result });
+    runner.submit(await continued(store), sourceFor(settled, "job_p", { previous: speaking }));
+    await waitUntil(() => settled.length === 1);
+    expect(await store.get("job_p")).toMatchObject({ status: "succeeded", result });
+  });
+
+  it.each([
+    ["the longer result", (patch: JobPatch) => patch.creditsCharged === 5],
+    ["the start of the run", (patch: JobPatch) => patch.status === "running"],
+  ])("puts the earlier transcript back, uncharged, when the store cannot record %s", async (_name, refused) => {
+    const inner = new MemoryJobStore({ ttl: TTL, now: () => Date.now() });
+    const job = await continued(inner);
+    const store = new Proxy(inner, {
+      get(target, property, receiver) {
+        if (property !== "update") return Reflect.get(target, property, receiver);
+        return (id: string, patch: JobPatch) => (refused(patch) ? Promise.reject(new Error("disk full")) : target.update(id, patch));
+      },
+    });
+    const { runner, settled } = setup({ transcribe: async () => transcriptFixture(3000) }, 1, store);
+    runner.submit(job, sourceFor(settled, "job_p", { previous }));
+    await waitUntil(() => settled.length === 1);
+    expect(await inner.get("job_p")).toMatchObject({ status: "succeeded", ...previous });
+    expect(settled).toEqual([{ id: "job_p", credits: 0 }]);
+  });
+
+  it("puts the earlier transcript back when a handed-off continued run ends in failure", async () => {
+    const taken: Array<{ job: Job; source: JobSource }> = [];
+    const store = new MemoryJobStore({ ttl: TTL, now: () => Date.now() });
+    const settled: Settlement[] = [];
+    const runner = new JobRunner({
+      store,
+      worker: { transcribe: async () => Promise.reject(new MediaWorkerError("blocked_bot_check")) },
+      concurrency: 1,
+      creditsFor: () => 1,
+      handoff: (job, source) => taken.push({ job, source }) > 0,
+    });
+    runner.submit(await continued(store), sourceFor(settled, "job_p", { previous }));
+    await waitUntil(() => taken.length === 1);
+    expect((await store.get("job_p"))?.status).toBe("running");
+    const handed = taken[0];
+    if (handed === undefined) throw new Error("not handed off");
+    await runner.fail(handed.job, handed.source, "too_long");
+    expect(await store.get("job_p")).toMatchObject({ status: "succeeded", ...previous });
+    expect(settled).toEqual([{ id: "job_p", credits: 0 }]);
+  });
+
+  it.each([
+    ["succeeds", async () => transcriptFixture(), false],
+    ["fails", async () => Promise.reject(new MediaWorkerError("no_speech")), false],
+    ["cannot be started", async () => transcriptFixture(), true],
+  ])("owns a job from submit until its run has settled, when it %s", async (_name, transcribe, storeDown) => {
+    const { store, runner } = setup({ transcribe }, 1);
+    const job = await createJob(store, "job_1");
+    if (storeDown) store.update = async () => Promise.reject(new Error("disk full"));
+    const ownedAtSettle: boolean[] = [];
+    runner.submit(job, sourceFor([], "job_1", { settle: async (credits) => {
+      ownedAtSettle.push(runner.owns("job_1"));
+      return credits;
+    } }));
+    expect(runner.owns("job_1")).toBe(true);
+    await waitUntil(() => !runner.owns("job_1"));
+    expect(ownedAtSettle).toEqual([true]);
+    expect(runner.ownedIds).toEqual([]);
+  });
+
+  it("owns a handed-off job until the taker's result or failure has settled", async () => {
+    const taken: Array<{ job: Job; source: JobSource }> = [];
+    const store = new MemoryJobStore({ ttl: TTL, now: () => Date.now() });
+    const runner = new JobRunner({
+      store,
+      worker: { transcribe: async ({ target }) => (target.kind === "file" ? transcriptFixture() : Promise.reject(new MediaWorkerError("blocked_bot_check"))) },
+      concurrency: 1,
+      creditsFor: () => 1,
+      handoff: (job, source) => taken.push({ job, source }) > 0,
+    });
+    for (const id of ["job_1", "job_2"]) runner.submit(await createJob(store, id), sourceFor([], id));
+    await waitUntil(() => taken.length === 2 && runner.runningCount === 0);
+    expect(runner.ownedIds).toEqual(["job_1", "job_2"]);
+    const [fetched, refused] = taken;
+    if (fetched === undefined || refused === undefined) throw new Error("not handed off");
+    runner.submit(fetched.job, { ...fetched.source, target: { kind: "file", path: "/tmp/a.mp3" } });
+    await runner.fail(refused.job, refused.source, "unavailable");
+    await waitUntil(() => runner.ownedIds.length === 0);
+    expect((await store.get("job_1"))?.status).toBe("succeeded");
+  });
+
+  it("still owns a failed job that was submitted again before its first run had settled", async () => {
+    let calls = 0;
+    const { store, runner } = setup({ transcribe: async () => (++calls === 1 ? Promise.reject(new MediaWorkerError("unavailable")) : delay(60, transcriptFixture())) }, 2);
+    let settledFirst = false;
+    const settle = async (credits: number): Promise<number> => {
+      await delay(20, undefined);
+      settledFirst = true;
+      return credits;
+    };
+    runner.submit(await createJob(store, "job_1"), sourceFor([], "job_1", { settle }));
+    await waitUntil(async () => (await store.get("job_1"))?.status === "failed");
+    const again = await store.requeueFailed("job_1");
+    if (again === undefined) throw new Error("not requeued");
+    runner.submit(again, sourceFor([], "job_1"));
+    await waitUntil(() => settledFirst);
+    await delay(5, undefined);
+    expect(runner.owns("job_1")).toBe(true);
+    await waitUntil(() => !runner.owns("job_1"));
+    expect((await store.get("job_1"))?.status).toBe("succeeded");
+  });
+
+  it("lets a reader wait until a finished job has been charged", async () => {
+    const { store, runner } = setup({ transcribe: async () => transcriptFixture() });
+    let charged = false;
+    const settle = async (credits: number): Promise<number> => {
+      await delay(40, undefined);
+      charged = true;
+      return credits;
+    };
+    runner.submit(await createJob(store, "job_1"), sourceFor([], "job_1", { settle }));
+    await waitUntil(async () => (await store.get("job_1"))?.status === "succeeded");
+    expect(charged).toBe(false);
+    await runner.whenSettled("job_1");
+    expect(charged).toBe(true);
+    await runner.whenSettled("job_unknown");
   });
 });

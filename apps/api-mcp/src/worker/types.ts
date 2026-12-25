@@ -36,6 +36,7 @@ export interface WorkerRequest {
   readonly target: WorkerTarget;
   /** ISO 639-1 code or "auto". */
   readonly language: string;
+  /** Transcribe at most this much from the start. A longer recording gives a partial transcript. */
   readonly maxSeconds: number;
 }
 
