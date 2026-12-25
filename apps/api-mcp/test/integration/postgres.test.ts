@@ -42,6 +42,17 @@ describe.skipIf(!POSTGRES_AVAILABLE)("Postgres stores against a real database", 
     }
   });
 
+  it("lets servers that start together apply each migration once", async () => {
+    const fixture = await openPostgresFixture(TTL, () => OCT_15, false);
+    try {
+      const names = (await loadMigrations()).map((migration) => migration.name);
+      const applied = await Promise.all([fixture.stores.migrate(), fixture.stores.migrate(), fixture.stores.migrate()]);
+      expect(applied.flat()).toEqual(names);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   it("refuses to run when an applied migration has been edited", async () => {
     const fixture = await openPostgresFixture(TTL, () => OCT_15);
     try {
