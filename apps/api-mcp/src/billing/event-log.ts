@@ -1,5 +1,7 @@
 /** Processed Paddle notification ids, plus cancels that take effect at period end. */
 export interface BillingEventLog {
+  /** True when this event id is already recorded. */
+  has(eventId: string): Promise<boolean>;
   /** True the first time this event id is recorded. */
   claim(eventId: string, now: number): Promise<boolean>;
   /** Drops a claim so a failed apply can be retried. */
@@ -13,6 +15,10 @@ export interface BillingEventLog {
 export class MemoryBillingEventLog implements BillingEventLog {
   private readonly seen = new Set<string>();
   private readonly downgrades = new Map<string, number>();
+
+  async has(eventId: string): Promise<boolean> {
+    return this.seen.has(eventId);
+  }
 
   async claim(eventId: string, _now: number): Promise<boolean> {
     if (this.seen.has(eventId)) return false;

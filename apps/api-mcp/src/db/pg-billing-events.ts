@@ -6,6 +6,11 @@ import type { BillingEventLog } from "../billing/event-log.js";
 export class PgBillingEventLog implements BillingEventLog {
   constructor(private readonly pool: Pool) {}
 
+  async has(eventId: string): Promise<boolean> {
+    const result = await this.pool.query("SELECT 1 FROM billing_events WHERE event_id = $1", [eventId]);
+    return result.rows.length > 0;
+  }
+
   async claim(eventId: string, now: number): Promise<boolean> {
     const result = await this.pool.query(
       "INSERT INTO billing_events (event_id, received_at) VALUES ($1, $2) ON CONFLICT (event_id) DO NOTHING",
