@@ -157,8 +157,8 @@ export const copy = {
   askSearchInstead: "Search instead",
   askSearchForThis: "Search for this instead",
   askAgain: "Ask again",
-  askAi: "Answer from the model on this PC",
-  askSummary: "Whole-transcript summary from the model on this PC.",
+  askAi: "AI answer from the model on this PC",
+  askSummary: "AI summary from the model on this PC",
   repairTitle: "Repair",
   repairBody: "These actions stay on this PC. Your transcripts are not uploaded.",
   repairVerify: "Verify files",
@@ -326,6 +326,9 @@ export const copy = {
   askClosest: "Closest passages (low confidence)",
   askNumberFlag: "A number in this answer doesn't match the quoted lines. Check the quoted lines.",
   askModelProgress: "Answers are getting ready · {percent}%. You can search now.",
+  // Same text as first_run_notice() in crates/msd-llm/src/label.rs (ai-labels.test.ts).
+  askAiNotice:
+    "Answers are written by an AI model on this PC and can be wrong. Each answer shows the transcript lines it used, so you can check them.",
   askAiWarning: "AI answers can be wrong. Quoted lines show what was said.",
   askPickTranscript: "Which transcript should be summarized?",
   // Chatbot editor
@@ -455,6 +458,7 @@ export const copy = {
   // Integration G3, 24 Dec: cross-lane requests
   askTruncated: "This answer reached the length limit on this PC and may be cut short.",
   askAiFrom: "AI answer from {model} on this PC",
+  askAiSummaryFrom: "AI summary from {model} on this PC",
   askAnswerInGreek: "Answer in Greek",
   askAnswerInEnglish: "Answer in English",
   connectNeedsRepair: "Needs repair",

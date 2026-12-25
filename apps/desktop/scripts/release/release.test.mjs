@@ -229,7 +229,7 @@ test("both EULAs carry the exact PolyForm Noncommercial text from LICENSE", () =
   assert.ok(poly.length > 4000);
   for (const lang of ["en", "el"]) {
     const md = read("resources", "legal", `eula.${lang}.md`).replace(/\r\n/g, "\n");
-    assert.ok(md.startsWith("Required Notice: Copyright (c) 2026 MuteScroll"), `${lang} keeps the Required Notice`);
+    assert.ok(md.startsWith("Required Notice: Copyright (c) 2026 Labros Aggelopoulos, trading as MuteScroll"), `${lang} keeps the Required Notice`);
     assert.ok(md.endsWith(poly), `${lang} ends with the official licence text`);
   }
 });

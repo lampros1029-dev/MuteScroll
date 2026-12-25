@@ -1,20 +1,94 @@
-Required Notice: Copyright (c) 2026 MuteScroll (https://mutescroll.xyz)
+Required Notice: Copyright (c) 2026 Labros Aggelopoulos, trading as MuteScroll (https://mutescroll.xyz)
 
-MuteScroll Desktop is licensed under the PolyForm Noncommercial License 1.0.0.
-The official text is below and at
+MuteScroll Desktop ("the app") is licensed under the PolyForm
+Noncommercial License 1.0.0. The full text is below and at
 https://polyformproject.org/licenses/noncommercial/1.0.0
 
-Trademark notice
-The MuteScroll name, the MuteScroll Desktop name, and the MuteScroll logo
-are trademarks of MuteScroll. This license does not grant any right to use
-the MuteScroll name or logo, except to identify the official MuteScroll
-Desktop application and to keep the Required Notice lines that this
-distribution provides.
+The licensor is Labros Aggelopoulos, an individual in Arionos 17,
+Peristeri, Greece, who operates MuteScroll.
+Contact: mutescroll.xyz@gmail.com
 
-Third-party components
-MuteScroll Desktop includes third-party software and model files under
-their own licenses. They are listed, with their license texts, in
-resources\legal\THIRD_PARTY_NOTICES.txt in the install folder.
+In short, and the licence text decides: you may use the app for free for
+any non-commercial purpose, including personal use, study, research, and
+use by charities, schools and public bodies. Using the app for a business
+needs a separate licence; write to the contact address.
+
+The additional terms below describe the app. They do not narrow the
+licence.
+
+1. What the app does
+The app keeps transcripts you import (TXT, Markdown, SRT, VTT, JSON and
+DOCX exported from MuteScroll) in libraries on your PC, searches them, and
+answers questions and writes summaries with an AI model that runs on your
+PC. It does not sign in to MuteScroll and does not sync with a MuteScroll
+account.
+
+2. Components made by others
+The app uses an answer engine (llama.cpp) and models (EmbeddingGemma-2 and
+Qwen3.5-2B, and other models you choose under Advanced). It downloads the
+models from Hugging Face, and the answer engine from GitHub when the
+installer did not bring it. Each is licensed by its authors under its own
+licence (MIT or Apache-2.0). These and the other third-party components are
+listed, with their license texts, in
+resources\legal\THIRD_PARTY_NOTICES.txt in the install folder and at
+https://mutescroll.xyz/desktop/notices. Those licences, not this one,
+govern those components. The app checks each file it downloads against the
+SHA-256 it was built with before using it.
+
+3. AI answers and summaries
+Answers and summaries are written by an AI model on your PC and are
+labelled as AI output. They can be incomplete or wrong. Each answer shows
+the transcript lines it used and, when the transcript has timestamps, the
+second they were said. Numbers in an answer are compared with those lines
+and a mismatch is flagged. Check the cited lines before you rely on an
+answer. An answer is not legal, medical, financial or other professional
+advice.
+
+4. Your content
+Your transcripts, questions, answers and chatbots stay on your PC and
+remain yours. You are responsible for having the right to use the
+transcripts you import.
+
+5. Assistants you connect
+If you connect an assistant, the app gives it the excerpts it asks for from
+the libraries you share with it. That assistant and its provider act under
+their own terms. You can disconnect it in the app; the uninstaller removes
+the app's assistant entries.
+
+6. Privacy
+The app has no telemetry and uploads no diagnostics. The update check sends
+only the app version. The privacy page describes what leaves your PC and
+when: https://mutescroll.xyz/privacy#desktop
+
+7. Updates
+The app checks for updates shortly after it starts and once a day. It
+downloads a new version by itself, and installs it when you close the app
+or select Install now. You can turn the check off in Settings. An update is
+licensed under the licence that ships with it.
+
+8. Brand
+The licence covers the software, not the MuteScroll name or logo. You may
+use the name to say truthfully what the app is. You may not use the name or
+logo for a modified version or for another product. Keep the Required
+Notice above in copies you share under the licence.
+
+9. No warranty, and liability
+The licence's "No Liability" section applies: as far as the law allows, the
+app comes as is, without warranty. If you are a consumer, you keep the
+rights that the law of the country where you live gives you, and nothing
+here limits liability for fraud, for death or personal injury caused by
+negligence, or for another liability that the law says cannot be limited.
+
+10. Law
+Governing law and courts are as in section 12 of the MuteScroll terms
+(https://mutescroll.xyz/terms): consumers keep the mandatory protections of
+the country where they live and may bring a claim there; otherwise the laws
+of Greece apply and the courts of Athens hear the claim.
+
+11. Changes
+A new version of these terms applies to versions of the app released after
+it is published. The version that came with your copy keeps applying to
+that copy.
 
 # PolyForm Noncommercial License 1.0.0
 

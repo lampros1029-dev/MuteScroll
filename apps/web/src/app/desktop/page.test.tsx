@@ -80,7 +80,7 @@ describe("/desktop before the first build is published", () => {
     expect(screen.getByText(/first build is being tested/).getAttribute("role")).toBe("status");
     expect(screen.queryByRole("link", { name: /Download for Windows/ })).toBeNull();
     expect(screen.getByText(/When the installer is published, its SHA-256/)).toBeTruthy();
-    expect(screen.getByText(/not code-signed yet/)).toBeTruthy();
+    expect(screen.getByText(/This app is not code-signed/)).toBeTruthy();
     const app = jsonLd()[0];
     expect(app?.["@type"]).toBe("SoftwareApplication");
     expect(app).not.toHaveProperty("downloadUrl");

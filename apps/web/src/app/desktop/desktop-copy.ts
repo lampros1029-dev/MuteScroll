@@ -215,7 +215,7 @@ export const FAQ: readonly FaqItem[] = [
   {
     question: "Why does Windows warn me about the installer?",
     answer:
-      "New downloads are often flagged until enough people have run them. Check the SHA-256 under Verify your download first. If it matches, choose Keep in the browser's download list and, if SmartScreen appears, More info and then Run anyway.",
+      "The app is not code-signed, so Windows shows “Unknown publisher”. New downloads are also often flagged until enough people have run them. Check the SHA-256 under Verify your download first. If it matches, choose Keep in the browser's download list and, if SmartScreen appears, More info and then Run anyway. If Smart App Control is on in Windows 11, it may block the app, and Windows has no exception for one app.",
   },
   {
     question: "Can ChatGPT or Claude on the web see my library?",

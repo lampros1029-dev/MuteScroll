@@ -183,12 +183,17 @@ export function citationLabel(citation: Citation, title: string): string {
   return `[${citation.n ?? 1}] ${title}${citation.timestamp ? ` @ ${citation.timestamp}` : ""}`;
 }
 
+/** The AI label of an answer or summary; without a model name it still says AI. */
+export function aiLabel(turn: Turn, copy: Copy): string {
+  return turn.label ?? (turn.summary ? copy.askSummary : copy.askAi);
+}
+
 /** The finished answer with its AI label and sources, for pasting elsewhere. */
 export function answerForCopy(turn: Turn, titleOf: (id: string) => string, copy: Copy): string {
   const sources = turn.citations.map(
     (citation) => `${citationLabel(citation, citation.title ?? titleOf(citation.transcript_id))}: “${citation.text}”`,
   );
-  return [turn.answer, "", turn.label ?? copy.askAi, ...(sources.length > 0 ? ["", ...sources] : []), "", copy.copyFooter].join("\n");
+  return [turn.answer, "", aiLabel(turn, copy), ...(sources.length > 0 ? ["", ...sources] : []), "", copy.copyFooter].join("\n");
 }
 
 /**
@@ -294,15 +299,16 @@ export function applyDone(turn: Turn, done: ChatDone, copy: Copy): Turn {
   const outcome = done.status ?? null;
   const refused = done.refused ?? (outcome === "refused" || done.confidence === "none" || isRefusal(answer, copy));
   const model = done.model ?? turn.model ?? null;
+  const summary = done.summary ?? (done.kind ? done.kind === "summary" : turn.summary);
   return {
     ...turn,
     answer,
     citations: refused ? [] : done.citations.length > 0 ? done.citations : turn.citations,
-    label: done.label ?? (done.model ? fill(copy.askAiFrom, { model: done.model }) : null) ?? turn.label,
+    label: done.label ?? (done.model ? fill(summary ? copy.askAiSummaryFrom : copy.askAiFrom, { model: done.model }) : null) ?? turn.label,
     confidence: done.confidence ?? turn.confidence,
     refused,
     stopped: done.stopped ?? outcome === "stopped",
-    summary: done.summary ?? (done.kind ? done.kind === "summary" : turn.summary),
+    summary,
     flags: done.flags ?? [],
     badges: done.badges ?? [],
     status: done.error || outcome === "failed" ? "error" : "done",
@@ -767,7 +773,7 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
             />
           </HStack>
           <Text as="p" color="secondary">
-            {copy.askAiWarning}
+            {turns.length === 0 ? copy.askAiNotice : copy.askAiWarning}
           </Text>
         </VStack>
       ) : null}
@@ -939,7 +945,7 @@ function TurnView({
             ) : null}
             {!streaming && turn.answer && !turn.refused && turn.outcome !== "no_model" ? (
               <Text as="p" color="secondary">
-                {turn.label ?? (turn.summary ? copy.askSummary : copy.askAi)}
+                {aiLabel(turn, copy)}
               </Text>
             ) : null}
             {turn.citations.length > 0 ? (

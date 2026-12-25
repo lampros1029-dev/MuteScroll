@@ -89,7 +89,8 @@ describe("/desktop/beta content", () => {
     expect(within(verify).getByText("Get-FileHash .\\MuteScrollDesktop_*_x64-setup.exe -Algorithm SHA256")).toBeTruthy();
     expect(within(verify).getByRole("button", { name: "Copy command" })).toBeTruthy();
     expect(verify.textContent).toContain("must match the line for the installer in SHA256SUMS");
-    expect(verify.textContent).toContain("not code-signed yet");
+    expect(verify.textContent).toContain("not code-signed");
+    expect(verify.textContent).toContain("Smart App Control");
   });
 
   it("reuses the /desktop verify box once an installer is published", () => {

@@ -304,9 +304,16 @@ export function WindowsWarnings({ release }: { readonly release: DesktopRelease 
         <li>Your browser may say the file is not commonly downloaded. Open the download list and choose Keep.</li>
         <li>
           {release.signer === null
-            ? "This build is not code-signed yet, so Windows SmartScreen shows “Unknown publisher”. Check the SHA-256 first, then select More info and Run anyway."
+            ? "This app is not code-signed, so Windows SmartScreen shows “Unknown publisher”. Check the SHA-256 first, then select More info and Run anyway."
             : `Windows SmartScreen may ask before the first run. Check that the publisher reads ${release.signer}, then select More info and Run anyway.`}
         </li>
+        {release.signer === null ? (
+          <li>
+            If Smart App Control is on in Windows 11, it may block the installer or the app. Windows has no exception
+            for one app, so MuteScroll Desktop may not run on that PC. To check, open Windows Security, then App &amp;
+            browser control. We do not ask you to turn it off.
+          </li>
+        ) : null}
       </ul>
     </>
   );
@@ -341,7 +348,7 @@ export function VerifyBox({ release }: { readonly release: DesktopRelease }) {
         </div>
         <div>
           <dt>Publisher</dt>
-          <dd>{release.signer ?? "Not code-signed yet"}</dd>
+          <dd>{release.signer ?? "Unknown publisher (not code-signed)"}</dd>
         </div>
         <div>
           <dt>Checksums</dt>
