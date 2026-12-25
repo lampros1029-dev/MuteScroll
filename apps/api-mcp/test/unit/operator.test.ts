@@ -60,7 +60,7 @@ describe("operator flag in the memory user store", () => {
       await users.consumeBonus(id, 1);
       await users.addExtraSeat(id);
       await users.removeExtraSeat(id);
-      await users.claimGrant(`grant_${id}`, id, "pack", OCT_15);
+      await users.grantPack(`grant_${id}`, id, 500, OCT_15);
     }
     expect((await users.findById("usr_a"))?.isOperator).toBe(true);
     expect((await users.findByEmail("usr_a@example.test"))?.isOperator).toBe(true);
