@@ -23,7 +23,7 @@ Messages are copy from `apps/api-mcp/src/mcp/messages.ts` (PRD 13). Responses ne
 | 404 | `not_found`, `promo_not_found` | Unknown id, or a job the caller may not see. Never 403. A promo code that is not valid. |
 | 405 | `method_not_allowed` | `Allow` header lists the methods. |
 | 409 | `email_taken`, `not_ready`, `job_failed`, `already_in_team`, `seats_full`, `promo_used_up`, `promo_not_applicable`, `promo_payment_started` | Address already registered. Export or delete while a job runs. Export of a failed job. The person is already in a team, or holds their own Team plan. The team has no free seat. A promo code reached its limit, the open checkout is for something the code does not cover, or its payment has already started. |
-| 413 | `too_large`, `too_long` | Body or upload over its limit. Video or audio longer than the plan allows. |
+| 413 | `too_large`, `too_long` | Body or upload over its limit. `too_long` is no longer given for a long recording, which now gets a [partial transcript](#partial-transcripts); an older home relay can still report it. |
 | 415 | `unsupported_media_type`, `unsupported_file_type` | Wrong request `Content-Type`. Upload extension, MIME type or file bytes not supported. |
 | 422 | `no_speech`, `no_audio_track`, `media_error`, `live_stream`, `drm_protected` | The media cannot be transcribed. Nothing is charged. |
 | 429 | `rate_limited`, `quota_exceeded` | Too many requests, or an anonymous caller's quota is spent. `Retry-After` gives seconds. |
@@ -112,8 +112,10 @@ Rules:
 
 - Free accounts get **20 credits per calendar month (UTC)**. 1 credit = up to 10 minutes of audio (started minutes round up).
 - A run **holds 1 credit** when it starts. On success the hold is released and the real cost charged. On failure the hold is released and nothing is charged. A run that never finishes (for example, the server restarted mid-job) has its hold released by maintenance once the active-job window (2 h) has passed.
-- Each plan has a **longest recording**, the same for a link, a video file and an audio file: free 10 min, creator 60 min, pro and team 3 h. `MEDIA_MAX_SECONDS` still caps every plan.
-- Anonymous use is 5 credits per rolling 7 days. That allowance is separate from a signed-in plan's monthly credits. The longest video without an account is the Free plan's 10 min. Anonymous results are kept for 24 hours.
+- Each plan has a **longest transcript of one recording**, the same for a link, a video file and an audio file: free 10 min, creator 60 min, pro and team 3 h. `MEDIA_MAX_SECONDS` still caps every plan. A longer recording is transcribed from the start up to that length.
+- One run goes as far as the plan's length **and** the remaining credits allow, whichever is shorter: `min(plan length, MEDIA_MAX_SECONDS, credits left x 10 minutes)`. The 1 credit the run holds counts as left. Accounts with `unlimited: true` have no credit limit. With no credit left a new recording is refused with `quota_exceeded`.
+- A partial transcript is charged only for the part that was transcribed.
+- Anonymous use is 5 credits per rolling 7 days. That allowance is separate from a signed-in plan's monthly credits. The longest transcript without an account is the Free plan's 10 min. Anonymous results are kept for 24 hours.
 - The plan table is `apps/api-mcp/src/billing/plans.ts`.
 
 `GET /v1/plans` (public, no auth): `{ "plans": [{ id, name, monthly_credits, max_video_minutes, price_usd_monthly }] }`. `max_video_minutes` keeps its name and covers audio files too. The list has no checkout URLs. Signed-in checkout is `POST /v1/checkout` on the website.
@@ -172,7 +174,26 @@ Body: `{ "url": string, "language"?: "auto" | "<ISO 639-1>" }`. Anonymous, sessi
 - `202` `{ "status": "processing", "job_id" }`. The server waits up to `TOOL_WAIT_MS` first. Poll `GET`.
 - Errors per the table above. A retrieval failure answers 502 with `upload_url`. The body has no `job_id`. Accounts find the job in the library.
 
-An identical request from the same account, or from anonymous callers, returns the existing job and charges nothing. Accounts never share jobs with each other.
+An identical request from the same account, or from anonymous callers, returns the existing job and charges nothing. Accounts never share jobs with each other. The one exception is a partial transcript that can now go further.
+
+#### Partial transcripts
+
+When a recording is longer than one run may go (see [Credits and plans](#credits-and-plans)), the job still completes. `transcription.partial` says how much it covers, and `transcript_text`, `segments`, `uncertain_spans` and `on_screen_references` stop there: the last line is the last one that starts before that second, and it is kept whole. A recording up to one second over the limit counts as complete, and that second is not charged.
+
+```json
+"partial": { "transcribed_seconds": 600, "total_seconds": 8043, "limited_by": "length", "can_continue": false, "language": "auto" }
+```
+
+- `total_seconds` is the full length, or `null` when it is not known. `metadata.duration_seconds` is the full length too.
+- `limited_by` is `length` (the longest transcript of one recording on the plan) or `credits` (as far as the remaining credits went).
+- `can_continue` is only in the answers of `POST /v1/transcriptions` and `GET /v1/transcriptions/:job_id`. It is `true` when the same caller, sending the same link now, would get more. It is always `false` for an uploaded file, which has to be uploaded again, and for anonymous callers.
+- `language` is the one the transcription was asked for (`auto` when none was), not the one that was heard. It comes with `can_continue`, in the same answers.
+
+To continue, send the same `POST /v1/transcriptions` again, with the same `url` and with `partial.language` as `language`. Another language is another transcription, and is charged in full:
+
+- When the caller's limit now goes further (a longer plan, or more credits) and at least 1 credit is left, the same `job_id` runs again and is `processing` meanwhile. It goes on from the last pause in the earlier transcript when it can (see [Known limits](#known-limits-m3)). The credits already charged for it count towards the new limit, and only the difference is charged. `credits_charged` is the total.
+- Otherwise the stored partial transcript is returned. Nothing runs, nothing is charged, and the answer is never `quota_exceeded`.
+- If the new run fails or covers less than before, the job goes back to the partial transcript it had, and nothing is charged. A job has one run at a time: identical requests while it runs or waits join it.
 
 ### `GET /v1/transcriptions/:job_id`
 
@@ -190,12 +211,12 @@ An identical request from the same account, or from anonymous callers, returns t
 
 ### `GET /v1/transcriptions/:job_id/export?format=txt|md|srt|vtt|json|docx`
 
-`format` defaults to `txt`. The response is an attachment: `Content-Disposition: attachment; filename="transcript-<job_id>.<ext>"`.
+`format` defaults to `txt`. The response is an attachment: `Content-Disposition: attachment; filename="transcript-<job_id>.<ext>"`. The four parameters under [Export options](#export-options) are optional. The table describes the file when none of them is sent.
 
 | Format | Content type | Body |
 |---|---|---|
 | `txt` | `text/plain` | `transcript_text`, with a final newline |
-| `md` | `text/markdown` | `# <title>`, one metadata line (platform, author, language, method, duration), then one `[MM:SS] text` paragraph per segment. `[HH:MM:SS]` past one hour. Speaker prefix only when the worker supplied one. |
+| `md` | `text/markdown` | `# <title>`, one metadata line (source, author, language, method, duration, and how far a partial transcript goes), then one `[MM:SS] text` paragraph per segment. `[HH:MM:SS]` past one hour. Speaker prefix only when the worker supplied one. |
 | `srt` | `application/x-subrip` | Numbered cues, `HH:MM:SS,mmm --> HH:MM:SS,mmm` |
 | `vtt` | `text/vtt` | `WEBVTT`, then cues with `HH:MM:SS.mmm`. Markup in text is escaped. |
 | `json` | `application/json` | The Transcription object |
@@ -203,7 +224,24 @@ An identical request from the same account, or from anonymous callers, returns t
 
 Cue rules for `srt` and `vtt`: segments longer than 7 s or 84 characters are split at word boundaries, with time shared by character count. Cues never overlap or run backwards. Empty segments are dropped. A speaker label is printed only when the worker supplied one. Names are never invented.
 
-Errors: `400` for an unknown format, `409 not_ready` while running, `409 job_failed` for a failed job, `404` as above.
+#### Export options
+
+| Parameter | Values | Applies to | When omitted |
+|---|---|---|---|
+| `timestamps` | `on`, `off` | `txt`, `md`, `docx` | `on` |
+| `layout` | `lines`, `paragraphs` | `txt`, `md`, `docx` | `lines` |
+| `details` | `on`, `off` | `txt`, `md`, `docx` | `txt`: off. `md`: on. `docx`: the title only, when there is one. |
+| `speakers` | `on`, `off` | all but `json` | `on` |
+
+- A parameter that does not apply to the format is ignored: subtitles always carry times, and JSON is always the whole object. Its value is still checked.
+- `timestamps=off` leaves out the time at the start of each line, and lines with no words. A transcript stored without segments loses only a `[MM:SS]` or `[HH:MM:SS]` at the start of a line. In `md`, a line that starts with a Markdown marker (`-`, `>`, `#`, `7.`, `[Name]:`) gets a backslash, so a reader still shows it as spoken.
+- `layout=paragraphs` joins consecutive segments with one space. A new paragraph starts when the speaker changes, after a silence of 2 seconds or more, after a sentence end once the paragraph has 500 characters, and in any case once it has 1200. A paragraph carries the time of its first segment and one speaker label. Paragraphs are separated by a blank line. A transcript stored without segments keeps its lines.
+- `details=on` writes the title (`Transcript` when there is none) and the metadata line above the text. In `txt` nothing is escaped.
+- For a partial transcript the metadata line ends with how much is covered, for example `first 00:10:00 of 02:14:03`, or `first 00:10:00` when the full length is not known. `duration` is always the full length, and is left out when that is not known.
+- Words and numbers are never changed. Only whitespace is.
+- A signed-in Free account exports `txt` only (`403 plan_required` for the rest). Every option works on `txt`.
+
+Errors: `400 invalid_request` for an unknown format or an unknown option value, `409 not_ready` while running, `409 job_failed` for a failed job, `404` as above.
 
 ### `Transcription` object
 
@@ -216,9 +254,12 @@ Errors: `400` for an unknown format, `409 not_ready` while running, `409 job_fai
   "segments": [{ "start": 0.0, "end": 4.2, "speaker": null, "text": "…" }],
   "uncertain_spans": [{ "start": 21.3, "end": 22.0, "text": "…", "reason": "low_confidence" }],
   "on_screen_references": [{ "at": 34.5, "phrase": "…" }],
-  "credits_charged": 1
+  "credits_charged": 1,
+  "partial": null
 }
 ```
+
+`partial` is always present: `null` when the transcript covers the whole recording, otherwise the object under [Partial transcripts](#partial-transcripts). The JSON export has it without `can_continue` and `language`.
 
 `metadata` is the worker's `source` block, renamed as the contract requires. The MCP tools keep the name `source`. `platform` is `public` or `upload`. `content_type` is `audio`, `video` or `null` when it is not known.
 
@@ -245,7 +286,7 @@ Errors: `400` for an unknown format, `409 not_ready` while running, `409 job_fai
 
 - Same validation as the `/upload/:token` page: extension, MIME type, magic bytes and size.
 - `202` `{ "status": "processing", "job_id" }`. Each upload is a new job and is never shared between users.
-- Anonymous uploads use the IP quota. Account uploads use credits and the plan's length limit. Audio and video files cost the same: 1 credit per started 10 minutes.
+- Anonymous uploads use the IP quota. Account uploads use credits and the plan's length limit, and a longer file gives a partial transcript. Audio and video files cost the same: 1 credit per started 10 minutes.
 - Errors: 415 `unsupported_media_type` or `unsupported_file_type`, 413 `too_large`, 400 `invalid_request` (missing name, or interrupted), 402 or 429 `quota_exceeded`, 429 `rate_limited`.
 
 The single-use upload links from a failed job (`upload_url`, the `/upload/:token` page) still continue that job under the same `job_id`. The job's owner pays.
@@ -271,11 +312,11 @@ Succeeded jobs are kept for `ACCOUNT_JOB_TTL_DAYS` (default 7). Failed jobs foll
 
 Used only by the operator's relay (`workers/relay`). Every `/v1/relay/*` path is `404` while `RELAY_TOKEN` is unset. Every call needs `Authorization: Bearer <RELAY_TOKEN>`; a missing or wrong token is `401`.
 
-A link job that fails with `blocked_bot_check` is handed to the relay only when the relay polled in the last 30 seconds (or is polling now), has no other job, and is under `RELAY_MAX_PER_HOUR`. The job then stays `processing` on its original credit hold. Otherwise, and on every relay failure or timeout, the caller gets the usual `blocked_bot_check` answer (or the relay's code) with `upload_url`, and nothing is charged.
+A link job that fails with `blocked_bot_check` is handed to the relay only when the relay polled in the last 30 seconds (or is polling now), has no other job, and is under `RELAY_MAX_PER_HOUR`. The job then stays `processing` on its original credit hold, limit and, for a continued partial transcript, its earlier result. Otherwise, and on every relay failure or timeout, the caller gets the usual `blocked_bot_check` answer (or the relay's code) with `upload_url`, and nothing is charged. A continued partial transcript goes back to its earlier result instead.
 
-- `GET /v1/relay/next`: long poll. `200 { "job_id", "url", "language", "max_seconds" }` claims that job; `204` (empty) after `RELAY_POLL_SECONDS` (default 25) with nothing to do. A handed-off job not claimed within `RELAY_CLAIM_TIMEOUT_SECONDS` (default 20) fails as `blocked_bot_check`.
-- `POST /v1/relay/jobs/:job_id/result`: the raw body is the audio file, checked like an upload (`X-Filename` extension, `Content-Type`, `MAX_UPLOAD_BYTES`, file bytes). Optional `X-Relay-Title` and `X-Relay-Author` (percent-encoded UTF-8, at most 300 characters kept) and `X-Relay-Duration` (seconds) fill the metadata; the billed length is the server's own measure of the audio. `202 { "status": "accepted" }`; the worker then runs on the file under the job's original hold, language and length limit, and the transcript keeps `platform: "public"` with the link's title and author. `404` unknown job, `409 not_waiting` for a job that is not claimed by the relay (never handed off, already finished, or timed out), `413`, `415`, `400`.
-- `POST /v1/relay/jobs/:job_id/fail`: `{ "code": "<worker error code>", "reason": "[a-z0-9_]{1,32}" }`. The job fails with that code, settles to 0 and offers the upload link when the code is a retrieval failure. `200 { "status": "failed" }`, `400` for a bad code or reason, `404`, `409 not_waiting`.
+- `GET /v1/relay/next`: long poll. `200 { "job_id", "url", "language", "max_seconds" }` claims that job. `max_seconds` is how far from the start the transcript may go: a longer recording is still fetched, and the relay may cut the audio a little past that point. `204` (empty) after `RELAY_POLL_SECONDS` (default 25) with nothing to do. A handed-off job not claimed within `RELAY_CLAIM_TIMEOUT_SECONDS` (default 20) fails as `blocked_bot_check`.
+- `POST /v1/relay/jobs/:job_id/result`: the raw body is the audio file, checked like an upload (`X-Filename` extension, `Content-Type`, `MAX_UPLOAD_BYTES`, file bytes). Optional `X-Relay-Title` and `X-Relay-Author` (percent-encoded UTF-8, at most 300 characters kept) and `X-Relay-Duration` (seconds, the full length of the recording) fill the metadata. The billed length is the server's own measure of the audio, never past `max_seconds`. For a partial transcript the longer of the two lengths is shown as the full length. `202 { "status": "accepted" }`; the worker then runs on the file under the job's original hold, language and length limit, and the transcript keeps `platform: "public"` with the link's title and author. `404` unknown job, `409 not_waiting` for a job that is not claimed by the relay (never handed off, already finished, or timed out), `413`, `415`, `400`.
+- `POST /v1/relay/jobs/:job_id/fail`: `{ "code": "<worker error code>", "reason": "[a-z0-9_]{1,32}" }`. The job fails with that code (an older relay's `too_long` is replaced by the server's own failure when credits, not the plan, set `max_seconds`), settles to 0 and offers the upload link when the code is a retrieval failure. `200 { "status": "failed" }`, `400` for a bad code or reason, `404`, `409 not_waiting`.
 - A claimed job with no result or failure within `RELAY_RESULT_TIMEOUT_SECONDS` (default 600) fails as `blocked_bot_check`. The relay state is in memory: if the API restarts mid-relay, the job is left to the active-job TTL and the stale-hold release.
 - `GET /v1/admin/job-outcomes` counts each relayed job once, by its final outcome. The handoff itself is not counted.
 
@@ -289,7 +330,7 @@ These were decided while implementing M3. Each is also called out in `README.md`
 4. Added error codes: `invalid_request`, `unauthorized`, `invalid_credentials`, `forbidden`, `csrf_failed`, `email_taken`, `not_found`, `not_ready`, `job_failed`, `unsupported_media_type`, `unsupported_file_type`, `too_large`, `method_not_allowed`, `internal`. Worker-internal codes map to `internal`.
 5. CSRF is a double-submit cookie (`ms_csrf` with `x-csrf-token`), not a server-issued token.
 6. API keys can be created and deleted only from a web session, so a leaked key cannot mint more keys.
-7. Account plans cap the longest video (PRD 20.2), which the first draft did not say.
+7. Account plans cap the longest transcript of one recording (PRD 20.2), which the first draft did not say.
 8. A failed `POST /v1/transcriptions` has no `job_id` in its error body. The error shape is fixed.
 9. Anonymous uploads are accepted (IP quota), as well as account uploads.
 10. Anonymous jobs can be deleted by `job_id`, matching their read access.
@@ -299,4 +340,6 @@ These were decided while implementing M3. Each is also called out in `README.md`
 - Email verification and password reset are not claimed to be configured in production. When the mailer variables are missing, those routes respond `503` `email_not_configured`.
 - Rate limits, anonymous quota and upload links are per process, even with Postgres. They reset on restart.
 - Jobs run in the process that accepted them. A restart loses in-flight work, which then expires, so clients must treat a job that stops moving as failed after its active window.
-- A run holds 1 credit. A job can overdraw the balance by up to its plan's longest-job cost minus 1 (for example 5 credits on creator). The next run is then refused.
+- A run holds 1 credit and is limited to what is left when it starts. Runs of one account that overlap can each count the same credits, so together they can transcribe more than was left. The charge never passes the balance. `credits_charged` is what was really paid, and continuing such a job later charges the rest.
+- Continuing a partial transcript transcribes only what comes after its last pause between two lines, and keeps the lines before it as they were. The recording is transcribed again from the start, so that the wording of the earlier part can change slightly, when the sound has no such pause (for example music under the speech), when the length of the recording is unknown or has changed, and when the earlier transcript came from captions.
+- If the process stops while a partial transcript is being continued, the job stays `processing` until the active-job window (2 h) has passed. The next request for it, or maintenance, then puts the earlier transcript back.

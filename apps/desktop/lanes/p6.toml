@@ -1,0 +1,2 @@
+[l6]
+owns = ["crates/msd-mcp/**", "crates/msd-bridge/**", "crates/msd-clientcfg/**", "mcpb/**"]

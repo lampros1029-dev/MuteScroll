@@ -8,6 +8,7 @@ import {
   methodLabel,
   nearestSegmentIndex,
   platformLabel,
+  recordingSeconds,
   reasonLabel,
   sortedSpans,
   speakerLabel,
@@ -15,6 +16,7 @@ import {
   untitledLabel,
 } from "../../lib/transcript/view-model";
 import { FlagMark } from "./flag-mark";
+import { PartialEnd } from "./partial-notice";
 
 interface TranscriptViewProps {
   readonly transcription: Transcription;
@@ -39,6 +41,8 @@ function stampTarget(index: number, seconds: number, source: string | null): Sta
  */
 export function TranscriptView({ transcription, variant = "full" }: TranscriptViewProps) {
   const duration = durationSeconds(transcription);
+  const recording = recordingSeconds(transcription);
+  const partial = transcription.partial ?? null;
   const source = transcription.metadata.source_url ?? null;
   const numbers = speakerNumbers(transcription.segments);
   const flags = sortedSpans(transcription.uncertain_spans);
@@ -50,7 +54,7 @@ export function TranscriptView({ transcription, variant = "full" }: TranscriptVi
   const facts = [
     platformLabel(transcription.metadata.platform, transcription.metadata.content_type),
     contentTypeLabel(transcription.metadata.content_type),
-    duration > 0 ? formatDuration(duration) : null,
+    recording === null ? null : formatDuration(recording),
     language,
     methodLabel(transcription.method),
   ].filter((fact): fact is string => fact !== null);
@@ -86,6 +90,7 @@ export function TranscriptView({ transcription, variant = "full" }: TranscriptVi
       ) : (
         <PlainLines text={transcription.transcript_text} />
       )}
+      {partial === null ? null : <PartialEnd partial={partial} total={recording} />}
 
       {variant === "full" ? (
         <ReviewPanel

@@ -1,0 +1,2 @@
+[l4]
+owns = ["crates/msd-retrieve/**"]

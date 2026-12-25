@@ -1,0 +1,118 @@
+name: Desktop CI
+
+# MuteScroll Desktop only. Path-filtered so web/API changes never run this,
+# and this never builds or deploys web/API services.
+on:
+  push:
+    branches: ["desktop/**"]
+    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml", ".gitattributes"]
+  pull_request:
+    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml", ".gitattributes"]
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/desktop/ui
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/ui/package-lock.json
+      - run: npm ci
+      - name: npm audit (production dependencies, fails on high)
+        run: npm audit --omit=dev --audit-level=high
+      - name: IPC bindings match the Rust commands and structs
+        run: |
+          node --test ../scripts/check-bindings.test.mjs
+          node ../scripts/check-bindings.mjs
+      - run: npm test
+      - run: npm run build
+      - run: npm run astryx -- doctor
+      - run: npm run astryx -- doctor --built dist
+      - run: npx playwright install --with-deps chromium
+      - run: npm run e2e
+
+  supply-chain:
+    name: cargo-deny (licences, advisories, sources)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain from rust-toolchain.toml (cargo metadata)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+      - name: cargo deny check (apps/desktop/deny.toml)
+        run: cargo deny --locked check --show-stats
+
+  rust:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: apps/desktop
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      # .cargo/config.toml builds into C:\msd-target for the dev PC; CI builds where the cache
+      # below saves and restores (the variable wins over the config file).
+      CARGO_TARGET_DIR: ${{ github.workspace }}\apps\desktop\target
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain from rust-toolchain.toml
+        run: |
+          # Install explicitly: rustup's auto-install on first use is deprecated.
+          rustup toolchain install
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop -> target
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/ui/package-lock.json
+      - name: Build UI (Tauri embeds ui/dist)
+        run: |
+          npm ci --prefix ui
+          npm run build --prefix ui
+      - name: Fetch crates (the supply-chain test reads cargo metadata offline)
+        run: cargo fetch --locked
+      - name: Release script tests (templates, licences, workflow rules)
+        run: node --test "scripts/release/*.test.mjs"
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        # Test scratch outside %LOCALAPPDATA% (the runner's TEMP is inside it), so the private
+        # folder checks for a moved models folder run here too.
+        env:
+          MSD_TEST_TMP: ${{ runner.temp }}\msd-test
+        run: |
+          New-Item -ItemType Directory -Force $env:MSD_TEST_TMP | Out-Null
+          cargo test --workspace --locked --no-fail-fast
+      - name: Bridge release build
+        run: cargo build --release --locked -p msd-bridge
+      - name: Tauri debug build (no bundle)
+        run: npx --yes @tauri-apps/cli@2.13.1 build --debug --no-bundle

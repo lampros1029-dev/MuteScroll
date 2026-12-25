@@ -993,49 +993,177 @@ code {
   white-space: nowrap;
 }
 
-.toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.75rem 1.5rem;
-  padding-block: 0.85rem;
+/* Export area: one quiet block on the transcript's own columns (labels under the timestamps' column). */
+.export {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+  padding-block: 1.25rem;
   border-block: 1px solid var(--rule);
 }
 
-.toolbar-group {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.35rem;
+.export-title {
+  font-size: 1.5rem;
 }
 
-.toolbar-caption {
-  margin-right: 0.35rem;
+.export-row {
+  display: grid;
+  grid-template-columns: 6.75rem minmax(0, 1fr);
+  align-items: baseline;
+  gap: 0.35rem 1rem;
+}
+
+.export-label {
   font-size: 0.875rem;
   font-weight: 600;
   color: var(--ink-soft);
 }
 
-.export-list {
+.export-formats {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.2rem;
-  list-style: none;
+  gap: 0.4rem;
 }
 
-.toolbar-credits {
-  flex-basis: 100%;
+.export-format {
+  position: relative;
+  display: inline-flex;
+}
+
+/* The native radio stays in place under its label, so touch, keyboard and screen readers all reach it. */
+.export-format input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.export-format span {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.5rem;
+  padding: 0 0.85rem;
+  border: 1.5px solid var(--rule);
+  border-radius: var(--radius-sm);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.export-format input:checked + span {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.export-settings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.5rem;
+}
+
+.export-setting {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 2.5rem;
+  font-size: 0.975rem;
+  cursor: pointer;
+}
+
+.export-setting input {
+  flex: none;
+  width: 1.15rem;
+  height: 1.15rem;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: inherit;
+}
+
+.export-setting:has(input:disabled) {
+  color: var(--ink-faint);
+  cursor: not-allowed;
+}
+
+.export-note {
+  grid-column: 2;
+  font-size: 0.9rem;
+  color: var(--ink-soft);
+}
+
+.export-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.export-credits {
   font-size: 0.9rem;
   color: var(--ink-soft);
 }
 
 /* Copy and export actions only. Rest stays the page ink on the page ground.
    Hover and keyboard focus share one orange fill with dark text so it stays readable. */
-.toolbar .btn:hover,
-.toolbar .btn:focus-visible {
+.export .btn:hover,
+.export .btn:focus-visible,
+.export-format input:hover + span,
+.export-format input:focus-visible + span {
   color: #1d1b16;
   background: #ff8a5c;
-  outline-color: #ff8a5c;
+  border-color: #ff8a5c;
+}
+
+/* A ring in the page ink: an orange one would melt into the orange fill. */
+.export .btn:focus-visible,
+.export-format input:focus-visible + span {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+
+/* High contrast mode replaces the fill above, and with it the only mark of the chosen format. */
+@media (forced-colors: active) {
+  .export-format input:checked + span {
+    forced-color-adjust: none;
+    border-color: Highlight;
+    outline-color: CanvasText;
+    background: Highlight;
+    color: HighlightText;
+  }
+}
+
+/* ---------- Partial transcripts ---------- */
+
+.partial {
+  display: grid;
+  gap: 0.6rem;
+  justify-items: start;
+  max-width: 50rem;
+  padding: 0.2rem 0 0.2rem 1.25rem;
+  border-left: 4px solid var(--accent);
+}
+
+.partial-title {
+  font-size: clamp(1.35rem, 2.6vw, 1.7rem);
+  line-height: 1.2;
+}
+
+.partial p {
+  color: var(--ink-soft);
+}
+
+.partial .partial-problem {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.transcript-end {
+  padding: 0.95rem 0.6rem 0;
+  border-top: 1px solid var(--rule);
+  font-size: 0.975rem;
+  color: var(--ink-soft);
 }
 
 .result {
@@ -1627,6 +1755,14 @@ code {
     padding-top: 0;
   }
 
+  .export-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .export-note {
+    grid-column: 1;
+  }
+
   .review-item {
     grid-template-columns: minmax(0, 1fr);
     gap: 0.2rem;
@@ -1704,8 +1840,12 @@ code {
     width: 100%;
   }
 
-  .toolbar-group .btn {
-    min-height: 2.5rem;
+  .export-actions .btn {
+    flex: 1 1 auto;
+  }
+
+  .export-actions .btn-primary {
+    flex-basis: 100%;
   }
 }
 

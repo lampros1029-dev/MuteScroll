@@ -3,6 +3,7 @@ import type {
   Failure,
   OnScreenReference,
   Outcome,
+  PartialCoverage,
   TranscriptMetadata,
   TranscriptSegment,
   Transcription,
@@ -76,6 +77,22 @@ function parseReference(raw: unknown): OnScreenReference | null {
   return { at, phrase };
 }
 
+/** Null for a whole recording, for an API without the key, and for anything that does not say how far it goes. */
+function parsePartial(raw: unknown): PartialCoverage | null {
+  if (!isRecord(raw)) return null;
+  const transcribed = finiteNumber(raw["transcribed_seconds"]);
+  if (transcribed === null || transcribed <= 0) return null;
+  const total = finiteNumber(raw["total_seconds"]);
+  const language = optionalString(raw["language"]);
+  return {
+    transcribed_seconds: transcribed,
+    total_seconds: total !== null && total > transcribed ? total : null,
+    limited_by: raw["limited_by"] === "credits" ? "credits" : "length",
+    can_continue: raw["can_continue"] === true,
+    ...(language === null ? {} : { language }),
+  };
+}
+
 /** Accepts the transcript object from the API, normalising field names. Returns null if unusable. */
 export function parseTranscription(raw: unknown): Transcription | null {
   if (!isRecord(raw)) return null;
@@ -97,6 +114,7 @@ export function parseTranscription(raw: unknown): Transcription | null {
       .map(parseReference)
       .filter((ref): ref is OnScreenReference => ref !== null),
     credits_charged: finiteNumber(raw["credits_charged"]) ?? 0,
+    partial: parsePartial(raw["partial"]),
   };
 }
 

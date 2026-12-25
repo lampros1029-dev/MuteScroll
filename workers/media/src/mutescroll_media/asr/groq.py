@@ -71,7 +71,7 @@ class GroqProvider:
         return _parse_verbose_json(payload)
 
     def _request_with_retries(self, audio_path: Path, data: dict[str, str | list[str]]) -> dict[str, Any]:
-        last_error = "unknown error"
+        last_error, reason = "unknown error", ""
         for attempt in range(1, self._max_attempts + 1):
             try:
                 with audio_path.open("rb") as handle:
@@ -82,19 +82,20 @@ class GroqProvider:
                         files={"file": (audio_path.name, handle, "application/octet-stream")},
                     )
             except httpx.TransportError as exc:
-                last_error = f"network error: {exc.__class__.__name__}"
+                last_error, reason = f"network error: {exc.__class__.__name__}", ""
             else:
                 if response.status_code == 200:
                     return response.json()  # type: ignore[no-any-return]
                 last_error = f"HTTP {response.status_code}: {_error_message(response)}"
+                reason = f"http_{response.status_code}"  # http_429: an account limit was reached
                 if response.status_code in (400, 401, 403, 404, 413, 422):
-                    raise AsrError(f"groq rejected the request ({last_error})", retryable=False)
+                    raise AsrError(f"groq rejected the request ({last_error})", retryable=False, reason=reason)
                 if response.status_code == 429:
                     self._sleep(_retry_after(response, attempt))
                     continue
             if attempt < self._max_attempts:
                 self._sleep(min(2.0**attempt, 20.0))
-        raise AsrError(f"groq failed after {self._max_attempts} attempts ({last_error})", retryable=True)
+        raise AsrError(f"groq failed after {self._max_attempts} attempts ({last_error})", retryable=True, reason=reason)
 
 
 def second_listener(api_key: str) -> GroqProvider:

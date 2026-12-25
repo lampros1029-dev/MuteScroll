@@ -1,0 +1,16 @@
+# Test-only MCP pipe server for the conformance job (.github/workflows/desktop-mcp.yml): the real
+# PipeHost and DesktopServer from msd-mcp over FakeBackend::sample(), so the real bridge
+# (mutescroll-desktop-mcp.exe) and the MCP Inspector talk to the shipped server code without the
+# app, a library or models. Never shipped. Its own cargo workspace; the main workspace never
+# builds it.
+[package]
+name = "msd-test-pipe-server"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+msd-mcp = { path = "../../../crates/msd-mcp", default-features = false }
+
+[workspace]
+members = ["."]

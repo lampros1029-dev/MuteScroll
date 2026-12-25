@@ -15,7 +15,7 @@ import { PgMcpClientSessionStore } from "./pg-mcp-sessions.js";
 import { PgPromoStore } from "./pg-promos.js";
 import { PgTeamStore } from "./pg-teams.js";
 import { createPool } from "./pool.js";
-import { pendingMigrations } from "./migrate.js";
+import { runMigrations } from "./migrate.js";
 import { PgUserAttributionStore, PgConversionEventStore } from "../attribution/pg-attribution.js";
 
 export interface PostgresStoresOptions {
@@ -55,7 +55,7 @@ export function createPostgresStores(options: PostgresStoresOptions): PostgresSt
     mcpSessions: new PgMcpClientSessionStore(pool),
     teams: new PgTeamStore(pool),
     promos: new PgPromoStore(pool),
-    pendingMigrations: () => pendingMigrations(pool),
+    migrate: () => runMigrations(pool),
     close: () => pool.end(),
   };
 }

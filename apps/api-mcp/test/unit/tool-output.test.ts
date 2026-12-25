@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { partialNote } from "../../src/mcp/messages.js";
 import { LONG_TRANSCRIPT_WORDS, failureOutput, isLongTranscript, toCallToolResult } from "../../src/mcp/output.js";
 import { toolOutputSchema } from "../../src/mcp/schemas.js";
 
@@ -80,6 +81,35 @@ Note: this transcript is long.`)).toBe(true);
     expect(shown).not.toMatch(/pricing|checkout|upgrade|plans/i);
     // Structured content carries the transcript only, exactly as before.
     expect(result.structuredContent).toEqual(output);
+  });
+
+  it("adds the partial note after the text, before the long note, and never to structured content", () => {
+    const note = partialNote({ transcribed_seconds: 600, total_seconds: 8043, limited_by: "length" }, PLANS);
+    const short = completed("[00:00] Hello there");
+    const result = toCallToolResult(short, undefined, WEB, note);
+    expect(textOf(result)).toBe(`[00:00] Hello there\n\n---\n${note}`);
+    expect(result.structuredContent).toEqual(short);
+
+    const long = completed(Array.from({ length: LONG_TRANSCRIPT_WORDS }, () => "word").join(" "));
+    const shown = textOf(toCallToolResult(long, undefined, WEB, note));
+    expect(shown.startsWith(`${long.transcript_text}\n\n---\n${note}\nNote: this transcript is long.`)).toBe(true);
+    // The page holds the same part, so it must not be called the full transcript.
+    expect(shown).toContain(`This transcript, with exports, is also here: ${WEB}/try?job=${JOB_ID}`);
+    expect(shown).not.toContain("full transcript");
+    expect(textOf(toCallToolResult(long, undefined, WEB))).toContain(` The full transcript, with exports, is also here: ${WEB}/try?job=${JOB_ID}`);
+  });
+
+  it("words the partial note plainly: how far, why, and that the person must be told", () => {
+    const length = partialNote({ transcribed_seconds: 600, total_seconds: 8043, limited_by: "length" }, PLANS);
+    expect(length).toContain("the first 10:00 of 2:14:03");
+    expect(length).toContain("not the whole recording");
+    expect(length).toMatch(/tell the person/i);
+    expect(length).toContain(`Plan details: ${PLANS}`);
+    const credits = partialNote({ transcribed_seconds: 1800, total_seconds: null, limited_by: "credits" }, PLANS);
+    expect(credits).toContain("the first 30:00 of");
+    expect(credits).toContain("credits");
+    expect(credits).not.toBe(length);
+    for (const note of [length, credits]) expect(note).not.toMatch(/checkout|pricing|upgrade|discount|trial|\bprices?\b|\bsave\b|\bbuy\b|any video/i);
   });
 
   it("counts characters for text written without spaces", () => {

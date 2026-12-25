@@ -2,10 +2,11 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { parseVideoUrl } from "@mutescroll/shared";
 
-import { rateKeyFor, viewerOf } from "../caller.js";
+import { rateKeyFor, viewerOf, type Caller } from "../caller.js";
 import { transcribeLimiterFor, type AppContext } from "../context.js";
 import type { PlanId } from "../billing/plans.js";
 import { EXPORT_FORMATS, parseExportFormat, renderExport, type ExportFormat } from "../export/formatters.js";
+import { parseExportOptions } from "../export/options.js";
 import { normalizeLanguage } from "../jobs/language.js";
 import type { Job } from "../jobs/types.js";
 import { sendJson } from "../http/respond.js";
@@ -46,18 +47,19 @@ export async function createTranscription(req: IncomingMessage, res: ServerRespo
   if (outcome.kind === "quota_exceeded") throw quotaExceeded(ctx, caller, outcome.resetAt);
   const job = (await ctx.service.waitForSettled(outcome.job.id, ctx.config.toolWaitMs, POLL_INTERVAL_MS)) ?? outcome.job;
   if (job.status === "failed") throw jobFailure(ctx, caller, job);
-  sendJobState(res, job);
+  await sendJobState(res, ctx, caller, job);
 }
 
 /** GET /v1/transcriptions/:job_id. A failed job answers 200 with a `failed` status, as documented. */
 export async function getTranscription(req: IncomingMessage, res: ServerResponse, ctx: AppContext, jobId: string): Promise<void> {
   const requester = await identify(req, res, ctx, { allowSession: true });
   const job = await visibleJob(ctx, requester, jobId);
+  const caller = callerOf(requester);
   if (job.status === "failed") {
-    const error = jobFailure(ctx, callerOf(requester), job);
+    const error = jobFailure(ctx, caller, job);
     return sendJson(res, 200, { status: "failed", error: errorBody(error) });
   }
-  sendJobState(res, job);
+  await sendJobState(res, ctx, caller, job);
 }
 
 /** DELETE /v1/transcriptions/:job_id. Running jobs cannot be deleted yet. OAuth connectors cannot delete. */
@@ -84,7 +86,10 @@ export async function deleteTranscription(req: IncomingMessage, res: ServerRespo
   }
 }
 
-/** GET /v1/transcriptions/:job_id/export?format=txt|md|srt|vtt|json|docx (txt when omitted). */
+/**
+ * GET /v1/transcriptions/:job_id/export?format=txt|md|srt|vtt|json|docx (txt when omitted), with the optional
+ * `timestamps`, `layout`, `details` and `speakers` parameters.
+ */
 export async function exportTranscription(
   req: IncomingMessage,
   res: ServerResponse,
@@ -96,12 +101,14 @@ export async function exportTranscription(
   const job = await visibleJob(ctx, requester, jobId);
   const format = parseExportFormat(query.get("format") ?? undefined);
   if (format === null) throw new ApiError(400, "invalid_request", `format must be one of ${EXPORT_FORMATS.join(", ")}.`);
+  const parsed = parseExportOptions(query);
+  if (!parsed.ok) throw new ApiError(400, "invalid_request", `${parsed.parameter} must be one of ${parsed.allowed.join(", ")}.`);
   if (job.status === "failed") throw new ApiError(409, "job_failed", "This transcription failed, so there is nothing to export.");
   if (job.status !== "succeeded" || job.result === null) throw new ApiError(409, "not_ready", "This transcription is not ready yet.");
   if (requester.kind === "account" && !requester.user.isOperator && !exportAllowed(requester.access.plan, format)) {
     throw new ApiError(403, "plan_required", "The Free plan can export plain text only.");
   }
-  const rendered = renderExport(format, transcriptionView(job.result, job.creditsCharged));
+  const rendered = renderExport(format, transcriptionView(job.result, job.creditsCharged), parsed.options);
   sendDownload(res, rendered.body, rendered.contentType, `transcript-${job.id}.${format}`, rendered.encoding);
 }
 
@@ -133,11 +140,16 @@ function languageField(value: unknown): string | null {
   return typeof value === "string" ? normalizeLanguage(value) : null;
 }
 
-/** 200 with the transcription when done, 202 while it runs. */
-function sendJobState(res: ServerResponse, job: Job): void {
+/** 200 with the transcription when done, 202 while it runs. A partial one says whether this caller can get more. */
+async function sendJobState(res: ServerResponse, ctx: AppContext, caller: Caller, job: Job): Promise<void> {
   if (job.status === "succeeded" && job.result !== null) {
     const view = transcriptionView(job.result, job.creditsCharged);
-    const transcription = { ...view, metadata: { ...view.metadata, source_url: sourceUrlOf(job) } };
+    const transcription = {
+      ...view,
+      metadata: { ...view.metadata, source_url: sourceUrlOf(job) },
+      // The requested language is part of what "the same request" means, so a client needs it to continue the job.
+      partial: view.partial === null ? null : { ...view.partial, can_continue: await ctx.service.canContinue(job, caller), language: job.language },
+    };
     sendJson(res, 200, { status: "completed", job_id: job.id, transcription });
     return;
   }

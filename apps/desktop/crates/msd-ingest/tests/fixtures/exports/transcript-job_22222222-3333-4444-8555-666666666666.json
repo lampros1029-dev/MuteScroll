@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "platform": "vimeo",
+    "content_type": "video",
+    "title": "Long_talk [part *1*]",
+    "author": null,
+    "duration_seconds": 3725
+  },
+  "language": "en",
+  "method": "captions_auto",
+  "segments": [
+    {
+      "start": 0,
+      "end": 5,
+      "speaker": null,
+      "text": "Opening line"
+    },
+    {
+      "start": 1800.4,
+      "end": 1806,
+      "speaker": null,
+      "text": "Halfway through the talk we discuss the roadmap."
+    },
+    {
+      "start": 3723,
+      "end": 3725,
+      "speaker": null,
+      "text": "Goodbye"
+    }
+  ],
+  "uncertain_spans": [],
+  "transcript_text": "[00:00:00] Opening line\n[00:30:00] Halfway through the talk we discuss the roadmap.\n[01:02:03] Goodbye",
+  "on_screen_references": [],
+  "credits_charged": 1
+}

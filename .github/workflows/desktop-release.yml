@@ -1,0 +1,243 @@
+name: Desktop release
+
+# MuteScroll Desktop installer build (docs/desktop/RELEASE.md, ULTRAPLAN 7.3-7.5, Phase 9).
+# Manual dispatch only: never on push, pull request or schedule. The job runs in the
+# `desktop-release` environment, which the operator creates with themselves as required
+# reviewer and fills with the secrets (D16). While a secret is absent its step is skipped, so
+# the job still builds an unsigned installer artifact for testing. No step deploys anything.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag: desktop-vX.Y.Z, desktop-vX.Y.Z-rc.N or desktop-vX.Y.Z-beta.N"
+        required: true
+        type: string
+      draft_release:
+        description: "Create the draft GitHub release (the tag must be on a main commit)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
+
+jobs:
+  installer:
+    runs-on: windows-2025
+    environment: desktop-release
+    timeout-minutes: 150
+    permissions:
+      contents: write # draft release only
+      id-token: write # artifact attestation
+      attestations: write
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: apps/desktop
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      # apps/desktop/.cargo/config.toml builds into C:\msd-target for the dev PC. CI builds into
+      # apps/desktop/target, the folder every later step (prepare-bundle --target-dir target, the
+      # bundle glob, the assets) reads. The variable wins over the config file.
+      CARGO_TARGET_DIR: ${{ github.workspace }}\apps\desktop\target
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      # The runner context is not available in job-level env, so the staging paths are set here.
+      - name: Set staging paths
+        run: |
+          "MSD_STAGE=$env:RUNNER_TEMP\msd-stage" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MSD_SIGN_LOG=$env:RUNNER_TEMP\msd-signatures.log" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Check the tag and version
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^desktop-v(\d+\.\d+\.\d+(-(rc|beta)\.\d+)?)$') { throw "Tag must look like desktop-v1.2.3, -rc.N or -beta.N" }
+          $version = $Matches[1]
+          $cargo = node -e "import('./scripts/release/lib.mjs').then(m => console.log(m.appVersion()))"
+          if ($cargo -ne $version) { throw "Tag version $version != app version $cargo" }
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD origin/main
+          $onMain = $LASTEXITCODE -eq 0
+          # The pwsh step ends with the last native exit code: a tag off main is not a failure.
+          $global:LASTEXITCODE = 0
+          if ("${{ inputs.draft_release }}" -eq "true" -and -not $onMain) { throw "A draft release needs the tag on a main commit (Phase 9 todo 6)." }
+          if (-not $onMain) { Write-Host "::warning::$env:RELEASE_TAG is not on main: artifact only, no release." }
+          "MSD_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Which secrets are present
+        id: secrets
+        env:
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_CERT_THUMBPRINT: ${{ secrets.ES_CERT_THUMBPRINT }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          $esigner = [bool]($env:ES_USERNAME -and $env:ES_CERT_THUMBPRINT)
+          $updater = [bool]$env:TAURI_SIGNING_PRIVATE_KEY
+          "has_esigner=$($esigner.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "has_updater_key=$($updater.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          Write-Host "Authenticode signing: $esigner. Updater artifacts: $updater."
+
+      - name: Rust toolchain from rust-toolchain.toml
+        run: |
+          # Install explicitly: rustup's auto-install on first use is deprecated.
+          rustup toolchain install
+          rustup show active-toolchain
+          rustc --version
+          cargo metadata --format-version 1 --no-deps | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log('target dir:',JSON.parse(s).target_directory))"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/ui/package-lock.json
+
+      - name: Install UI dependencies and build the UI
+        run: |
+          npm ci --prefix ui
+          npm run build --prefix ui
+
+      - name: Fetch crates (the supply-chain test reads cargo metadata offline)
+        run: cargo fetch --locked
+
+      - name: Release tests (template drift, licences, config)
+        run: node --test "scripts/release/*.test.mjs"
+
+      - name: Fetch the llama.cpp runtime and check its sha256
+        run: |
+          $zip = node scripts/release/fetch-runtime.mjs --out "$env:MSD_STAGE\downloads" | Select-Object -Last 1
+          "MSD_RUNTIME_ZIP=$zip" >> $env:GITHUB_ENV
+
+      - name: Build the app and the bridge (JSON messages feed the notices)
+        run: |
+          New-Item -ItemType Directory -Force $env:MSD_STAGE | Out-Null
+          cargo build --release --locked -p msd-bridge --message-format=json-render-diagnostics > "$env:MSD_STAGE\cargo-bridge.jsonl"
+          if ($LASTEXITCODE -ne 0) { throw "bridge build failed" }
+          cargo build --release --locked -p msd-app --features tauri/custom-protocol --message-format=json-render-diagnostics > "$env:MSD_STAGE\cargo-app.jsonl"
+          if ($LASTEXITCODE -ne 0) { throw "app build failed" }
+
+      - name: Find the VC++ runtime DLLs for llama-server.exe
+        # The newest redist folder by file version, never vswhere's first match: the 14.29 copy
+        # a VS 2026 image also carries makes llama-server crash at start on every PC.
+        run: |
+          $crt = pwsh -NoProfile -File scripts/release/find-vc-redist.ps1 | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0 -or -not $crt -or -not (Test-Path $crt)) { throw "no VC++ redist folder" }
+          "MSD_VC_REDIST=$crt" >> $env:GITHUB_ENV
+
+      - name: Prepare the bundle (runtime, bridge, overlay)
+        # The public key is the one in tauri.conf.json, so it cannot drift from the app's.
+        run: |
+          $pubkey = (Get-Content src-tauri\tauri.conf.json -Raw | ConvertFrom-Json).plugins.updater.pubkey
+          $prep = @("scripts/release/prepare-bundle.mjs", "--stage", $env:MSD_STAGE, "--target-dir", "target",
+            "--runtime-zip", $env:MSD_RUNTIME_ZIP, "--vc-redist-dir", $env:MSD_VC_REDIST,
+            "--notices", "$env:MSD_STAGE\THIRD_PARTY_NOTICES.txt", "--require-runtime")
+          if ("${{ steps.secrets.outputs.has_esigner }}" -eq "true") { $prep += @("--sign-script", "scripts/release/sign.ps1") }
+          if ("${{ steps.secrets.outputs.has_updater_key }}" -eq "true") { $prep += @("--updater-pubkey", $pubkey) }
+          node @prep
+          $runtime = Get-ChildItem "$env:MSD_STAGE\runtime" -Directory | Select-Object -First 1
+          "MSD_RUNTIME_STAGE=$($runtime.FullName)" >> $env:GITHUB_ENV
+
+      - name: Runtime dependency gate (every DLL the shipped runtime imports is a system DLL or next to it)
+        run: node scripts/release/runtime-gate.mjs deps --dir $env:MSD_RUNTIME_STAGE --vcredist require
+
+      - name: Third-party notices and licence gate
+        run: >
+          node scripts/release/third-party-notices.mjs
+          --cargo-artifacts "$env:MSD_STAGE\cargo-app.jsonl"
+          --cargo-artifacts "$env:MSD_STAGE\cargo-bridge.jsonl"
+          --runtime-dir "$env:MSD_RUNTIME_STAGE"
+          --out "$env:MSD_STAGE\THIRD_PARTY_NOTICES.txt"
+
+      - name: Set up eSigner signing
+        if: steps.secrets.outputs.has_esigner == 'true'
+        env:
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+        run: |
+          # The eSigner Cloud Key Adapter install and login go here once the certificate exists
+          # (D5). Kept as a hard stop so a half-configured signer never produces a release.
+          throw "eSigner Cloud Key Adapter setup is not written yet: see docs/desktop/RELEASE.md (Signing)."
+
+      - name: Sign the staged runtime and bridge before bundling
+        if: steps.secrets.outputs.has_esigner == 'true'
+        env:
+          ES_CERT_THUMBPRINT: ${{ secrets.ES_CERT_THUMBPRINT }}
+        run: |
+          # Microsoft's VC++ DLLs already carry Microsoft's signature
+          $files = @(Get-ChildItem $env:MSD_RUNTIME_STAGE -File -Include *.exe,*.dll -Recurse |
+            Where-Object { $_.Name -notmatch '^(msvcp140|vcruntime140(_1)?)\.dll$' } | ForEach-Object FullName)
+          $files += @(Get-ChildItem "$env:MSD_STAGE\bin\*.exe" | ForEach-Object FullName)
+          pwsh -NoProfile -File scripts/release/sign.ps1 @files
+
+      - name: Build the NSIS installer
+        env:
+          ES_CERT_THUMBPRINT: ${{ steps.secrets.outputs.has_esigner == 'true' && secrets.ES_CERT_THUMBPRINT || '' }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ steps.secrets.outputs.has_updater_key == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.secrets.outputs.has_updater_key == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: npx --prefix ui tauri build --bundles nsis --config "$env:MSD_STAGE\tauri.release.json"
+
+      - name: Verify signatures (0 unsigned files)
+        if: steps.secrets.outputs.has_esigner == 'true'
+        run: |
+          $setup = Get-ChildItem "target\release\bundle\nsis\*-setup.exe" | Select-Object -First 1
+          pwsh -NoProfile -File scripts/release/verify-signatures.ps1 -Installer $setup.FullName -Signer "${{ vars.DESKTOP_SIGNER_CN }}"
+          $count = if (Test-Path $env:MSD_SIGN_LOG) { (Get-Content $env:MSD_SIGN_LOG).Count } else { 0 }
+          Write-Host "Signatures this release: $count (eSigner tier, Appendix A row 27)"
+
+      - name: Release assets, latest.json, SHA256SUMS and npm SBOM
+        run: |
+          # The installer is renamed MuteScrollDesktop_<version>_x64-setup.exe (GitHub would turn the
+          # space in "MuteScroll Desktop" into a dot). latest.json is written only when the updater
+          # signature exists, always with rollout_pct 0: the GitHub copy is the fallback feed (7.5).
+          $out = "$env:MSD_STAGE\release"
+          npm sbom --prefix ui --omit dev --sbom-format cyclonedx > "$env:MSD_STAGE\sbom-ui.cdx.json"
+          node scripts/release/release-assets.mjs --bundle-dir "target\release\bundle\nsis" --out $out `
+            --version $env:MSD_VERSION --tag $env:RELEASE_TAG `
+            --extra $env:MSD_RUNTIME_ZIP --extra "$env:MSD_STAGE\THIRD_PARTY_NOTICES.txt" --extra "$env:MSD_STAGE\sbom-ui.cdx.json"
+          if ($LASTEXITCODE -ne 0) { throw "release assets failed" }
+          Get-Content "$out\SHA256SUMS"
+          "MSD_RELEASE_DIR=$out" >> $env:GITHUB_ENV
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ env.MSD_RELEASE_DIR }}\*-setup.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mutescroll-desktop-${{ env.MSD_VERSION }}
+          path: ${{ env.MSD_RELEASE_DIR }}
+          if-no-files-found: error
+
+      - name: Draft GitHub release
+        if: inputs.draft_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Drafts only; publishing happens by hand after Phase 10. Pre-releases never become
+          # "latest", so the updater's GitHub fallback keeps pointing at an app release (7.4).
+          $flags = @("--draft", "--title", "MuteScroll Desktop $env:MSD_VERSION", "--notes", "Draft. See SHA256SUMS.")
+          if ($env:MSD_VERSION -match '-(rc|beta)\.') { $flags += @("--prerelease", "--latest=false") }
+          gh release create $env:RELEASE_TAG @flags (Get-ChildItem $env:MSD_RELEASE_DIR -File | ForEach-Object FullName)
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+
+      - name: Latest guard (the updater's GitHub fallback needs an app release as "latest")
+        if: inputs.draft_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A draft never becomes "latest". This reports what the fallback endpoint
+          # releases/latest/download/latest.json resolves to today (7.4); after the manual
+          # publish the operator re-runs the same check (docs/desktop/RELEASE.md).
+          $latest = gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>$null
+          if ($LASTEXITCODE -ne 0 -or -not $latest) { Write-Host "No published release is marked latest yet."; exit 0 }
+          if ($latest -notlike "desktop-v*") { Write-Host "::warning::The latest release is $latest, not a desktop-v* app release: the updater's GitHub fallback would miss latest.json." }
+          else { Write-Host "Latest release: $latest" }

@@ -69,6 +69,10 @@ class TranscriptResult:
     transcript_text: str
     uncertain_spans: list[UncertainSpan] = field(default_factory=list)
     on_screen_references: list[OnScreenReference] = field(default_factory=list)
+    # How far from the start a partial transcript goes. None: the whole recording.
+    transcribed_seconds: float | None = None
+    # The measured audio behind a speech-recognition result. For the cache only, not in the output.
+    heard_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-ready dict matching the `transcribe_video` completed response (PRD 8.1)."""
@@ -83,6 +87,7 @@ class TranscriptResult:
             },
             "language": self.language,
             "method": self.method,
+            "transcribed_seconds": self.transcribed_seconds,
             "transcript_text": self.transcript_text,
             "segments": [
                 {
@@ -96,3 +101,24 @@ class TranscriptResult:
             "uncertain_spans": [asdict(u) for u in self.uncertain_spans],
             "on_screen_references": [asdict(r) for r in self.on_screen_references],
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TranscriptResult:
+        """The result behind `to_dict`. Extra keys, such as the ones the API adds, are ignored."""
+        source, reached = data["source"], data.get("transcribed_seconds")
+        return cls(
+            metadata=VideoMetadata(
+                platform=source["platform"],
+                title=source.get("title"),
+                author=source.get("author"),
+                duration_seconds=source.get("duration_seconds"),
+                content_type=source.get("content_type"),
+            ),
+            language=data.get("language"),
+            method=data["method"],
+            segments=[Segment(float(s["start"]), float(s["end"]), s["text"], s.get("speaker")) for s in data["segments"]],
+            transcript_text=data["transcript_text"],
+            uncertain_spans=[UncertainSpan(u["start"], u["end"], u["text"], u["reason"]) for u in data["uncertain_spans"]],
+            on_screen_references=[OnScreenReference(r["at"], r["phrase"]) for r in data["on_screen_references"]],
+            transcribed_seconds=None if reached is None else float(reached),
+        )

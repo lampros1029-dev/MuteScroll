@@ -1,0 +1,19 @@
+[package]
+name = "msd-diag"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+msd-types = { path = "../msd-types" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+regex = "=1.13.2"
+tracing = { workspace = true }
+tracing-appender = "=0.2.6"
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["fmt", "std", "registry"] }
+zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Wdk_System_SystemServices", "Win32_UI_Input_KeyboardAndMouse"] }

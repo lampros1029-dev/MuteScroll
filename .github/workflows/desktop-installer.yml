@@ -1,0 +1,162 @@
+name: Desktop installer suite
+
+# MuteScroll Desktop only (R3-N5, R3-B2, R3-B3, R3-N2; ULTRAPLAN 9.1 Installer row, Phase 9 GHA-W25).
+# On a throw-away windows-2025 runner: an unsigned installer built from this commit with the three
+# VC++ DLLs (vswhere), the runtime dependency gate, then the per-user installer suite
+# (smoke-install, silent, uninstall-keep-data, downgrade, and upgrade-locked four times). The
+# per-user installer writes HKCU\Software\MuteScroll\Desktop and its uninstall entry; on this
+# ephemeral runner that is harmless, which is why the suite runs here and not on a dev PC.
+# Unsigned: nothing here is released or signed, and no secret is read.
+on:
+  push:
+    branches: ["desktop/**"]
+    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml", ".gitattributes"]
+  pull_request:
+    paths: ["apps/desktop/**", ".github/workflows/desktop-*.yml", ".gitattributes"]
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  installer-suite:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: apps/desktop
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}\apps\desktop\target
+    steps:
+      - uses: actions/checkout@v5
+
+      # The runner context is not available in job-level env (GitHub rejects the file), so the
+      # scratch folders are set here.
+      - name: Set scratch folders
+        run: |
+          $t = $env:RUNNER_TEMP
+          @(
+            "MSD_STAGE=$t\msd-stage",
+            "MSD_OLDER_TARGET=$t\msd-older-target",
+            "MSD_SUITE=$t\installer-tests",
+            "MSD_INSTALLERS=$t\installer-tests\installers"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop -> target
+          key: installer
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/ui/package-lock.json
+
+      - name: UI dependencies
+        run: npm ci --prefix ui
+
+      - name: Fetch the llama.cpp runtime and check its sha256
+        run: |
+          $zip = node scripts/release/fetch-runtime.mjs --out "$env:MSD_STAGE\downloads" | Select-Object -Last 1
+          "MSD_RUNTIME_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Find the VC++ runtime DLLs for llama-server.exe
+        # The newest redist folder by file version, never vswhere's first match (14.29, which
+        # makes llama-server crash at start); prepare-bundle refuses an older copy.
+        run: |
+          $crt = pwsh -NoProfile -File scripts/release/find-vc-redist.ps1 | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0 -or -not $crt -or -not (Test-Path $crt)) { throw "no VC++ redist folder" }
+          "MSD_VC_REDIST=$crt" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build the installer N from this commit (unsigned, with the VC++ DLLs)
+        run: |
+          pwsh -NoProfile -File scripts/release/build-installer.ps1 -UseMsvc -TargetDir $env:CARGO_TARGET_DIR `
+            -Stage $env:MSD_STAGE -RuntimeZip $env:MSD_RUNTIME_ZIP -VcRedistDir $env:MSD_VC_REDIST
+          if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+          $runtime = Get-ChildItem "$env:MSD_STAGE\runtime" -Directory | Select-Object -First 1
+          "MSD_RUNTIME_STAGE=$($runtime.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $setup = Get-ChildItem "$env:CARGO_TARGET_DIR\release\bundle\nsis\*-setup.exe" | Select-Object -First 1
+          "MSD_INSTALLER=$($setup.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Runtime dependency gate (VC++ DLLs required next to llama-server.exe)
+        run: node scripts/release/runtime-gate.mjs deps --dir $env:MSD_RUNTIME_STAGE --vcredist require
+
+      - name: WebView2 debugging port by machine policy (throw-away runner)
+        # The job runs elevated, and there WebView2 started the app's browser without the
+        # --remote-debugging-port from WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS. One port for every
+        # harness below (they run one at a time).
+        run: pwsh -NoProfile -File tests/e2e-native/tools/ci-webview2-port.ps1 -Port 9333
+
+      - name: Install smoke test (fake profile, test data root)
+        run: |
+          pwsh -NoProfile -File scripts/release/smoke-install.ps1 -Installer $env:MSD_INSTALLER `
+            -InstallDir "$env:MSD_SUITE\install" -DataRoot "$env:MSD_SUITE\data" -FakeHome "$env:MSD_SUITE\home" `
+            -Report "$env:MSD_SUITE\smoke-report.txt" -Screenshot "$env:MSD_SUITE\installed-app.png" `
+            -MovedModels "$env:MSD_SUITE\moved-models" -WaitForOtherAppSeconds 0
+          if ($LASTEXITCODE -ne 0) { throw "smoke-install failed" }
+
+      - name: N-1 and N installers (N-1 with a different bridge build, so the upgrade swaps it)
+        run: |
+          # The same commit, the bridge built at opt-level 2: different bytes, same behaviour.
+          cargo build --release --locked -p msd-bridge --config "profile.release.opt-level=2" `
+            --target-dir $env:MSD_OLDER_TARGET --message-format=json-render-diagnostics > "$env:MSD_STAGE\older-bridge.jsonl"
+          if ($LASTEXITCODE -ne 0) { throw "older bridge build failed" }
+          $older = "$env:MSD_OLDER_TARGET\release"
+          Copy-Item "$env:CARGO_TARGET_DIR\release\MuteScrollDesktop.exe" $older
+          # In this process, not `pwsh -File`: -File cannot bind a list to the [string[]]
+          # artifact parameters (the script got the literal, unexpanded text of the list).
+          & ./tests/installer/build-versions.ps1 -UseMsvc `
+            -OlderRelease $older -OlderArtifacts @("$env:MSD_STAGE\cargo-app.jsonl", "$env:MSD_STAGE\older-bridge.jsonl") `
+            -NewerRelease "$env:CARGO_TARGET_DIR\release" -NewerArtifacts @("$env:MSD_STAGE\cargo-app.jsonl", "$env:MSD_STAGE\cargo-bridge.jsonl") `
+            -RuntimeZip $env:MSD_RUNTIME_ZIP -VcRedistDir $env:MSD_VC_REDIST `
+            -TargetRoot "$env:RUNNER_TEMP\msd-versions" -Out $env:MSD_INSTALLERS
+          foreach ($v in "0.1.0", "0.1.1") {
+            if (-not (Test-Path "$env:MSD_INSTALLERS\MuteScroll-Desktop-$v-setup.exe")) { throw "test installer $v was not written" }
+          }
+
+      - name: Installer suite (silent, keep data, downgrade)
+        id: suite
+        run: |
+          $n1 = "$env:MSD_INSTALLERS\MuteScroll-Desktop-0.1.0-setup.exe"
+          $n = "$env:MSD_INSTALLERS\MuteScroll-Desktop-0.1.1-setup.exe"
+          $failed = @()
+          pwsh -NoProfile -File tests/installer/silent.ps1 -Installer $n -Root $env:MSD_SUITE; if ($LASTEXITCODE -ne 0) { $failed += "silent" }
+          pwsh -NoProfile -File tests/installer/uninstall-keep-data.ps1 -Installer $n -Root $env:MSD_SUITE -DebugPort 9333; if ($LASTEXITCODE -ne 0) { $failed += "uninstall-keep-data" }
+          pwsh -NoProfile -File tests/installer/downgrade.ps1 -Older $n1 -Newer $n -Root $env:MSD_SUITE -DebugPort 9333; if ($LASTEXITCODE -ne 0) { $failed += "downgrade" }
+          if ($failed) { throw "failed: $($failed -join ', ')" }
+
+      - name: Upgrade while an assistant holds the bridge (four runs, R3-N2)
+        # Also after a failed suite: one run then reports every installer test (the job still fails).
+        if: ${{ success() || (failure() && steps.suite.conclusion == 'failure') }}
+        run: |
+          $n1 = "$env:MSD_INSTALLERS\MuteScroll-Desktop-0.1.0-setup.exe"
+          $n = "$env:MSD_INSTALLERS\MuteScroll-Desktop-0.1.1-setup.exe"
+          foreach ($run in 1..4) {
+            Write-Host "==> upgrade-locked run $run"
+            pwsh -NoProfile -File tests/installer/upgrade-locked.ps1 -Older $n1 -Newer $n -Root "$env:MSD_SUITE\upgrade-$run" -DebugPort 9333
+            if ($LASTEXITCODE -ne 0) { throw "upgrade-locked run $run failed" }
+          }
+
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-installer-suite
+          path: |
+            ${{ runner.temp }}\installer-tests\**\*.txt
+            ${{ runner.temp }}\installer-tests\*.png
+          if-no-files-found: ignore
+          retention-days: 14

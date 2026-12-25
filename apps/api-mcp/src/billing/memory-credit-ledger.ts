@@ -56,10 +56,11 @@ export class MemoryCreditLedger implements CreditLedger {
     return { ok: true };
   }
 
-  async settle(input: SettleInput): Promise<void> {
+  async settle(input: SettleInput): Promise<number> {
     const run = { runKey: input.runKey, userId: input.userId, jobId: input.jobId, period: input.period, createdAt: input.now };
     this.appendOnce({ ...run, key: releaseKey(input.runKey), kind: "release", credits: input.reserved });
-    if (this.keys.has(chargeKey(input.runKey)) || this.keys.has(packKey(input.runKey))) return;
+    const settled = this.entries.filter((entry) => entry.kind === "charge" && entry.runKey === input.runKey);
+    if (settled.length > 0) return settled.reduce((total, entry) => total + entry.credits, 0);
     const { plan, pack } =
       input.allowance === undefined
         ? { plan: input.charged, pack: 0 }
@@ -69,6 +70,7 @@ export class MemoryCreditLedger implements CreditLedger {
       this.append({ ...run, key: packKey(input.runKey), period: PACK_PERIOD, kind: "charge", credits: pack });
       this.packs.takePackCredits(input.userId, pack);
     }
+    return plan + pack;
   }
 
   async releaseStaleHolds(cutoff: number, now: number): Promise<number> {

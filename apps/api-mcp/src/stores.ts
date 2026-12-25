@@ -46,8 +46,8 @@ export interface Stores {
   readonly teams: TeamStore;
   /** Accounts that redeemed the unlimited promo code. */
   readonly promos: PromoStore;
-  /** Names of migrations not yet applied. Always empty for memory stores. */
-  pendingMigrations(): Promise<string[]>;
+  /** Applies the migrations that are new to the database and returns their names. Nothing to do for memory stores. */
+  migrate(): Promise<string[]>;
   close(): Promise<void>;
 }
 
@@ -75,7 +75,7 @@ export function createMemoryStores(options: MemoryStoresOptions): Stores {
     mcpSessions: new MemoryMcpClientSessionStore(),
     teams: new MemoryTeamStore(),
     promos: new MemoryPromoStore(users),
-    pendingMigrations: async () => [],
+    migrate: async () => [],
     close: async () => undefined,
   };
 }

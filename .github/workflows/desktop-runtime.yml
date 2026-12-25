@@ -1,0 +1,118 @@
+name: Desktop runtime gates
+
+# MuteScroll Desktop only (ULTRAPLAN 4.1, R3-M7). The pinned llama.cpp runtime (resources/
+# components.toml), downloaded with its sha256 check, must:
+#   - import only Windows system DLLs, its own pinned server files, the VC++ runtime (shipped next
+#     to it by prepare-bundle) or the GPU driver's vulkan-1.dll (ggml-vulkan only);
+#   - document every flag msd-runtime passes (llama-server --help);
+#   - load a tiny generated GGUF on the CPU, as chat and as embeddings, with the flags msd-runtime
+#     uses, from a Greek folder name with spaces, and under Intel SDE as a CPU without AVX2.
+# No model is downloaded: scripts/release/tiny-gguf.mjs writes a 120 KB model.
+# It runs when the runtime or what starts it changes (plan 9.1: on runtime bumps), not on every
+# desktop push: each run downloads the runtime zip and Intel SDE (R3-M7).
+on:
+  push:
+    branches: ["desktop/**"]
+    paths:
+      - "apps/desktop/resources/components.toml"
+      - "apps/desktop/crates/msd-runtime/**"
+      - "apps/desktop/crates/msd-components/src/server_files.rs"
+      - "apps/desktop/scripts/release/fetch-runtime.mjs"
+      - "apps/desktop/scripts/release/runtime-gate.mjs"
+      - "apps/desktop/scripts/release/runtime-gate.test.mjs"
+      - "apps/desktop/scripts/release/tiny-gguf.mjs"
+      - ".github/workflows/desktop-runtime.yml"
+      - ".gitattributes"
+  pull_request:
+    paths:
+      - "apps/desktop/resources/components.toml"
+      - "apps/desktop/crates/msd-runtime/**"
+      - "apps/desktop/crates/msd-components/src/server_files.rs"
+      - "apps/desktop/scripts/release/fetch-runtime.mjs"
+      - "apps/desktop/scripts/release/runtime-gate.mjs"
+      - "apps/desktop/scripts/release/runtime-gate.test.mjs"
+      - "apps/desktop/scripts/release/tiny-gguf.mjs"
+      - ".github/workflows/desktop-runtime.yml"
+      - ".gitattributes"
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Gate script tests
+        run: node --test scripts/release/runtime-gate.test.mjs
+
+      - name: Fetch the pinned runtime and check its sha256
+        run: |
+          $zip = node scripts/release/fetch-runtime.mjs --out "$env:RUNNER_TEMP\runtime-download" | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zip)) { throw "runtime download or hash check failed" }
+          $dir = Join-Path $env:RUNNER_TEMP "runtime"
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $exe = Get-ChildItem $dir -Recurse -Filter llama-server.exe | Select-Object -First 1
+          if (-not $exe) { throw "llama-server.exe not in $zip" }
+          "MSD_RUNTIME_DIR=$($exe.DirectoryName)" >> $env:GITHUB_ENV
+          "MSD_LLAMA_SERVER=$($exe.FullName)" >> $env:GITHUB_ENV
+
+      - name: Dependency gate (VC++ runtime comes from prepare-bundle)
+        run: node scripts/release/runtime-gate.mjs deps --dir $env:MSD_RUNTIME_DIR --vcredist bundled
+
+      - name: Dependency gate with the VC++ DLLs next to it (the shipped layout)
+        # The newest redist folder by file version: vswhere lists 14.29 first, and that copy makes
+        # llama-server crash at start (0xC0000005). The flag and smoke steps below run with these.
+        run: |
+          $crt = pwsh -NoProfile -File scripts/release/find-vc-redist.ps1 | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0 -or -not $crt -or -not (Test-Path $crt)) { throw "no VC++ redist folder" }
+          foreach ($name in "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll") { Copy-Item (Join-Path $crt $name) $env:MSD_RUNTIME_DIR }
+          node scripts/release/runtime-gate.mjs deps --dir $env:MSD_RUNTIME_DIR --vcredist require
+
+      - name: Flag contract (llama-server --help lists every flag msd-runtime passes)
+        run: node scripts/release/runtime-gate.mjs flags --exe $env:MSD_LLAMA_SERVER
+
+      - name: Tiny GGUF
+        run: |
+          node scripts/release/tiny-gguf.mjs --out "$env:RUNNER_TEMP\tiny\tiny.gguf"
+          "MSD_TINY_GGUF=$env:RUNNER_TEMP\tiny\tiny.gguf" >> $env:GITHUB_ENV
+
+      - name: CPU smoke (chat and embeddings)
+        run: node scripts/release/runtime-gate.mjs smoke --exe $env:MSD_LLAMA_SERVER --model $env:MSD_TINY_GGUF
+
+      - name: Greek folder names with spaces (runtime and model)
+        run: node scripts/release/runtime-gate.mjs smoke --exe $env:MSD_LLAMA_SERVER --model $env:MSD_TINY_GGUF --copy-to "$env:RUNNER_TEMP\Ελληνικά δοκιμή"
+
+      - name: Intel SDE
+        # Third-party action: pinned to the commit of its v7.0 tag, so a moved tag cannot change it.
+        uses: petarpetrovt/setup-sde@88f87005bd9adf38850e3393f7cd7484f88c1859 # v7.0
+        with:
+          environmentVariableName: SDE_PATH
+          sdeVersion: 10.17.0
+
+      - name: No-AVX2 smoke (SDE as Sandy Bridge, AVX without AVX2)
+        run: |
+          $sde = @("$env:SDE_PATH\sde64.exe", "$env:SDE_PATH\sde.exe", "$env:SDE_PATH") | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $sde) { throw "SDE not found under $env:SDE_PATH" }
+          Write-Host "SDE: $sde"
+          node scripts/release/runtime-gate.mjs smoke --exe $env:MSD_LLAMA_SERVER --model $env:MSD_TINY_GGUF --sde $sde --sde-cpu snb --expect-cpu sandybridge --timeout-s 1200
+
+      - name: No-AVX smoke (SDE as Nehalem, SSE4.2 only; plan 9.1 -nhm)
+        run: |
+          $sde = @("$env:SDE_PATH\sde64.exe", "$env:SDE_PATH\sde.exe", "$env:SDE_PATH") | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $sde) { throw "SDE not found under $env:SDE_PATH" }
+          node scripts/release/runtime-gate.mjs smoke --exe $env:MSD_LLAMA_SERVER --model $env:MSD_TINY_GGUF --sde $sde --sde-cpu nhm --expect-cpu "sse42|x64" --timeout-s 1800

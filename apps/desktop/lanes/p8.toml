@@ -1,0 +1,2 @@
+[l8]
+owns = ["apps/web/**", "apps/api-mcp/**"]

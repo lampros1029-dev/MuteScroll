@@ -1,0 +1,41 @@
+{
+  "metadata": {
+    "platform": "upload",
+    "content_type": "audio",
+    "title": "Ομιλία για την οικονομία",
+    "author": null,
+    "duration_seconds": 64.5
+  },
+  "language": "el",
+  "method": "asr",
+  "segments": [
+    {
+      "start": 0.5,
+      "end": 6,
+      "speaker": "Speaker 1",
+      "text": "Καλημέρα σε όλους."
+    },
+    {
+      "start": 6,
+      "end": 14,
+      "speaker": "Speaker 2",
+      "text": "Η οικονομία της Ελλάδας μεγάλωσε 3,5% πέρσι;"
+    },
+    {
+      "start": 14,
+      "end": 30,
+      "speaker": "Speaker 1",
+      "text": "Κρατήσαμε τα λόγια όπως ειπώθηκαν, χωρίς αλλαγές στους αριθμούς, όπως το 1.000 και το 2.500 ευρώ."
+    },
+    {
+      "start": 40,
+      "end": 64.5,
+      "speaker": "Speaker 2",
+      "text": "Ευχαριστούμε πολύ."
+    }
+  ],
+  "uncertain_spans": [],
+  "transcript_text": "[00:00] Speaker 1: Καλημέρα σε όλους.\n[00:06] Speaker 2: Η οικονομία της Ελλάδας μεγάλωσε 3,5% πέρσι;\n[00:14] Speaker 1: Κρατήσαμε τα λόγια όπως ειπώθηκαν, χωρίς αλλαγές στους αριθμούς, όπως το 1.000 και το 2.500 ευρώ.\n[00:40] Speaker 2: Ευχαριστούμε πολύ.",
+  "on_screen_references": [],
+  "credits_charged": 1
+}

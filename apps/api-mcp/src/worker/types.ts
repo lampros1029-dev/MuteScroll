@@ -36,7 +36,10 @@ export interface WorkerRequest {
   readonly target: WorkerTarget;
   /** ISO 639-1 code or "auto". */
   readonly language: string;
+  /** Transcribe at most this much from the start. A longer recording gives a partial transcript. */
   readonly maxSeconds: number;
+  /** A partial transcript of the same recording. The worker goes on from it when it can, and returns all of it. */
+  readonly previous?: WorkerTranscript;
 }
 
 /** Runs one transcription. Implementations must throw `MediaWorkerError` for every failure. */

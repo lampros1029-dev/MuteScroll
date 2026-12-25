@@ -1,0 +1,21 @@
+[package]
+name = "msd-engine"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+msd-types = { path = "../msd-types" }
+msd-ingest = { path = "../msd-ingest" }
+msd-index = { path = "../msd-index" }
+msd-normalize = { path = "../msd-normalize" }
+msd-retrieve = { path = "../msd-retrieve" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# L5 backup.rs: catalog snapshot (SQLite online backup API), backup zip, manifest hashes.
+rusqlite = { workspace = true, features = ["backup", "hooks"] }
+sha2 = { workspace = true }
+# The per-install query-cache secret (already in Cargo.lock).
+getrandom = "=0.3.4"
+zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

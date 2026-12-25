@@ -1,2 +1,9 @@
 * text=auto eol=lf
 *.ps1 text eol=crlf
+# NSIS sources and the installer licence texts are CRLF, like the Tauri template they track
+# (scripts/release/release.test.mjs checks this on every checkout, CI included).
+apps/desktop/installer/**/*.nsi text eol=crlf
+apps/desktop/installer/**/*.nsh text eol=crlf
+apps/desktop/installer/license/*.txt text eol=crlf
+# Fuzzer crash inputs kept as regression tests: byte for byte, never normalized.
+apps/desktop/crates/msd-ingest/tests/fixtures/fuzz-crashes/** -text

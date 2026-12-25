@@ -53,9 +53,9 @@ export interface CreditLedger {
   reserve(input: ReserveInput): Promise<{ readonly ok: boolean }>;
   /**
    * Releases the hold, records the charge and takes the pack's part off the pack, in one step. Once a charge
-   * is recorded, settling the run again changes nothing.
+   * is recorded, settling the run again changes nothing. Returns the credits the run was charged.
    */
-  settle(input: SettleInput): Promise<void>;
+  settle(input: SettleInput): Promise<number>;
   /**
    * Releases holds created at or before `cutoff` that were never settled, e.g. after a crash.
    * It writes the same `release:<runKey>` row that settle would, so a late settle still charges

@@ -55,14 +55,17 @@ export class PgCreditLedger implements CreditLedger {
     });
   }
 
-  async settle(input: SettleInput): Promise<void> {
+  async settle(input: SettleInput): Promise<number> {
     const run = { userId: input.userId, jobId: input.jobId, period: input.period, now: input.now };
-    await withTransaction(this.pool, async (client) => {
+    return withTransaction(this.pool, async (client) => {
       // A deleted account has no row to lock and no pack; its run is still released and recorded.
       await lockUser(client, input.userId);
       await insertEntry(client, { ...run, key: releaseKey(input.runKey), kind: "release", credits: input.reserved });
-      const settled = await client.query("SELECT 1 FROM credit_ledger WHERE idempotency_key IN ($1, $2)", [chargeKey(input.runKey), packKey(input.runKey)]);
-      if ((settled.rowCount ?? 0) > 0) return;
+      const settled = await client.query<{ readonly credits: number }>("SELECT credits FROM credit_ledger WHERE idempotency_key IN ($1, $2)", [
+        chargeKey(input.runKey),
+        packKey(input.runKey),
+      ]);
+      if (settled.rows.length > 0) return settled.rows.reduce((total, row) => total + Number(row.credits), 0);
       const { plan, pack } =
         input.allowance === undefined
           ? { plan: input.charged, pack: 0 }
@@ -72,6 +75,7 @@ export class PgCreditLedger implements CreditLedger {
         await insertEntry(client, { ...run, key: packKey(input.runKey), period: PACK_PERIOD, kind: "charge", credits: pack });
         await client.query("UPDATE users SET bonus_credits = bonus_credits - $2 WHERE id = $1", [input.userId, pack]);
       }
+      return plan + pack;
     });
   }
 

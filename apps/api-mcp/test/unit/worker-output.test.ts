@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { errorCodeForExitCode, MediaWorkerError } from "../../src/worker/errors.js";
 import { parseWorkerOutput } from "../../src/worker/parse-output.js";
 import { buildCliArgs, buildWorkerEnv } from "../../src/worker/subprocess-worker.js";
-import { transcriptFixture } from "../helpers/fixtures.js";
+import { partialFixture, transcriptFixture } from "../helpers/fixtures.js";
 
 function codeOf(run: () => unknown): string {
   try {
@@ -19,6 +19,13 @@ describe("parseWorkerOutput", () => {
   it("returns the transcript for exit 0 with a valid to_dict() payload", () => {
     const stdout = JSON.stringify(transcriptFixture(58));
     expect(parseWorkerOutput(stdout, 0).transcript_text).toBe("[00:00] Hello there");
+  });
+
+  it("keeps how far a partial transcript goes, and accepts a worker that does not say", () => {
+    expect(parseWorkerOutput(JSON.stringify(partialFixture(600, 8043)), 0).transcribed_seconds).toBe(600);
+    expect(parseWorkerOutput(JSON.stringify({ ...transcriptFixture(), transcribed_seconds: null }), 0).transcribed_seconds).toBeNull();
+    expect(parseWorkerOutput(JSON.stringify(transcriptFixture()), 0).transcribed_seconds).toBeUndefined();
+    expect(codeOf(() => parseWorkerOutput(JSON.stringify({ ...transcriptFixture(), transcribed_seconds: "600" }), 0))).toBe("invalid_output");
   });
 
   it("rejects a vendor caption method the live reader does not emit", () => {
