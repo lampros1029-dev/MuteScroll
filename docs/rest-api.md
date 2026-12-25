@@ -141,7 +141,7 @@ The API stores a hash of a free-use code, the account, and the time. Deleting th
 
 Called by Paddle, not by the browser. No session, no API key, and no CSRF cookie. The only check is the `Paddle-Signature` header: HMAC-SHA256 of `ts` + `:` + the raw body, using the notification destination secret. A timestamp older than 5 minutes is rejected.
 
-`subscription.activated` and `subscription.updated` set the account's plan from the subscription's price id (`custom_data.user_id` is the account). `subscription.canceled` returns the account to free immediately, or at period end when Paddle's `scheduled_change` (or the billing period) is still in the future. Any other event is `200` and changes nothing. A repeated `event_id` is a no-op. A bad signature is `401`.
+`subscription.activated` and `subscription.updated` set the account's plan from the subscription's price id (`custom_data.user_id` is the account). `subscription.canceled` returns the account to free immediately, or at period end when Paddle's `scheduled_change` (or the billing period) is still in the future. Any other event is `200` and changes nothing. A repeated `event_id` is a no-op. So is an event that Paddle says happened (`occurred_at`) before the last one that set the plan. A bad signature is `401`.
 
 The Founding Pass price entitles the Pro plan. It is not a fifth plan id.
 

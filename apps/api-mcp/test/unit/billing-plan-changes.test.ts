@@ -40,14 +40,14 @@ const SCENARIOS: readonly { name: string; before: readonly SubscriptionChange[];
   { name: "a cancel at period end", before: [BUY_PRO], from: PRO, change: CANCEL_AT_PERIOD_END, to: { ...PRO, endsLater: true } },
 ];
 
-function deliver(stores: BillingStores, eventId: string, change: SubscriptionChange): Promise<ApplyResult> {
-  return applySubscriptionChange(stores.users, stores.billingEvents, stores.billingLinks, eventId, change, NOW);
+function deliver(stores: BillingStores, eventId: string, change: SubscriptionChange, occurredAt: number | null = null): Promise<ApplyResult> {
+  return applySubscriptionChange(stores.users, stores.billingEvents, stores.billingLinks, eventId, change, NOW, { occurredAt });
 }
 
 /** True when the delivery failed, so Paddle sends it again. */
-async function deliverCut(stores: BillingStores, cut: Cut, eventId: string, change: SubscriptionChange): Promise<boolean> {
+async function deliverCut(stores: BillingStores, cut: Cut, eventId: string, change: SubscriptionChange, occurredAt: number | null = null): Promise<boolean> {
   try {
-    await deliver(interrupted(stores, cut), eventId, change);
+    await deliver(interrupted(stores, cut), eventId, change, occurredAt);
     return false;
   } catch (error) {
     if (!(error instanceof CutError)) throw error;
@@ -55,10 +55,16 @@ async function deliverCut(stores: BillingStores, cut: Cut, eventId: string, chan
   }
 }
 
-async function planState(stores: BillingStores): Promise<PlanState> {
-  const user = await stores.users.findById(USER);
+async function planState(stores: BillingStores, userId = USER): Promise<PlanState> {
+  const user = await stores.users.findById(userId);
   const waiting = await stores.billingEvents.dueFree(PERIOD_END);
-  return { plan: user?.plan, interval: user?.billingInterval, endsLater: waiting.includes(USER) };
+  return { plan: user?.plan, interval: user?.billingInterval, endsLater: waiting.includes(userId) };
+}
+
+/** Every order the items can arrive in. */
+function orders<T>(items: readonly T[]): T[][] {
+  if (items.length < 2) return [[...items]];
+  return items.flatMap((first, index) => orders(items.filter((_, other) => other !== index)).map((rest) => [first, ...rest]));
 }
 
 const same = (a: PlanState, b: PlanState): boolean => JSON.stringify(a) === JSON.stringify(b);
@@ -109,14 +115,13 @@ for (const mode of STORE_MODES) {
     }
 
     it.each(CUT_KINDS)(
-      "does not bring an old plan back when a delivery that took effect is retried after a newer event ($when, $lasts)",
+      "does not bring an old plan back when a failed delivery is retried after a newer event ($when, $lasts)",
       async ({ when, lasts }) => {
         const wrong: string[] = [];
         await forEachCut(mode, [], async (stores, at) => {
-          const failed = await deliverCut(stores, { at, when, lasts }, "evt_old", BUY_PRO);
-          if (!same(await planState(stores), PRO)) return failed;
-          await deliver(stores, "evt_new", CANCEL_NOW);
-          await deliver(stores, "evt_old", BUY_PRO);
+          const failed = await deliverCut(stores, { at, when, lasts }, "evt_old", BUY_PRO, NOW - 2000);
+          await deliver(stores, "evt_new", CANCEL_NOW, NOW - 1000);
+          await deliver(stores, "evt_old", BUY_PRO, NOW - 2000);
           const after = await planState(stores);
           if (!same(after, FREE)) wrong.push(`call ${at}: ${JSON.stringify(after)}`);
           return failed;
@@ -125,6 +130,62 @@ for (const mode of STORE_MODES) {
       },
       60_000,
     );
+
+    it("ends the same whatever order Paddle delivers the events in", async () => {
+      const history = [BUY_PRO, MOVE_TO_TEAM, CANCEL_LATER, CANCEL_NOW].map((change, index) => ({ id: index, change, occurredAt: NOW + index * 1000 }));
+      const wrong: string[] = [];
+      await withBuyer(() => mode.open(TTL, () => NOW), [], async ({ stores }) => {
+        for (const length of [2, 3, 4]) {
+          const expected = [{ plan: "team", interval: "year", endsLater: false }, { ...PRO, endsLater: true }, FREE][length - 2];
+          for (const order of orders(history.slice(0, length))) {
+            const name = `${length}_${order.map(({ id }) => id).join("")}`;
+            const userId = `usr_${name}`;
+            const subject = { ...SUBJECT, subscriptionId: `sub_${name}`, customerId: null };
+            await stores.users.create({ id: userId, email: `${name}@example.test`, passwordHash: "x", plan: "free", createdAt: NOW });
+            await stores.billingLinks.bind(subject.subscriptionId, userId);
+            for (const { id, change, occurredAt } of order) await deliver(stores, `evt_${name}_${id}`, { ...change, userId, subject }, occurredAt);
+            const got = await planState(stores, userId);
+            if (JSON.stringify(got) !== JSON.stringify(expected)) wrong.push(`${name}: ${JSON.stringify(got)}`);
+          }
+        }
+      });
+      expect(wrong).toEqual([]);
+    }, 60_000);
+
+    it("reports an event that is older than the last one applied, and does not apply it later either", async () => {
+      await withBuyer(() => mode.open(TTL, () => NOW), [], async ({ stores }) => {
+        expect(await deliver(stores, "evt_new", CANCEL_NOW, NOW)).toBe("applied");
+        expect(await deliver(stores, "evt_old", BUY_PRO, NOW - 1)).toBe("outdated");
+        expect(await deliver(stores, "evt_old", BUY_PRO, NOW - 1)).toBe("duplicate");
+        expect(await planState(stores)).toEqual(FREE);
+        expect(await deliver(stores, "evt_back", BUY_PRO, NOW + 1)).toBe("applied");
+        expect(await planState(stores)).toEqual(PRO);
+      });
+    });
+
+    it("applies two events of the same moment in the order they arrive", async () => {
+      await withBuyer(() => mode.open(TTL, () => NOW), [], async ({ stores }) => {
+        expect(await deliver(stores, "evt_1", BUY_PRO, NOW)).toBe("applied");
+        expect(await deliver(stores, "evt_2", MOVE_TO_TEAM, NOW)).toBe("applied");
+        expect((await planState(stores)).plan).toBe("team");
+      });
+    });
+
+    it("applies an event that does not say when it happened, and still turns away older ones after it", async () => {
+      await withBuyer(() => mode.open(TTL, () => NOW), [], async ({ stores }) => {
+        await deliver(stores, "evt_1", BUY_PRO, NOW);
+        expect(await deliver(stores, "evt_undated", MOVE_TO_TEAM, null)).toBe("applied");
+        expect(await deliver(stores, "evt_old", CANCEL_NOW, NOW - 1)).toBe("outdated");
+        expect((await planState(stores)).plan).toBe("team");
+      });
+    });
+
+    it("keeps the newer change when an older and a newer event arrive together", async () => {
+      await withBuyer(() => mode.open(TTL, () => NOW), [], async ({ stores }) => {
+        await Promise.all([deliver(stores, "evt_new", CANCEL_NOW, NOW), deliver(stores, "evt_old", BUY_PRO, NOW - 1)]);
+        expect(await planState(stores)).toEqual(FREE);
+      });
+    });
 
     it("applies an event once when it arrives several times together", async () => {
       await withBuyer(() => mode.open(TTL, () => NOW), [], async ({ stores }) => {
@@ -154,6 +215,34 @@ for (const mode of STORE_MODES) {
   });
 }
 
+describe("the Paddle webhook", () => {
+  it("reads when each event happened, and answers 200 to one that comes too late", async () => {
+    const server = await startTestServer(testConfig(PADDLE_ENV), { now: () => NOW });
+    try {
+      const { stores } = server.ctx;
+      await stores.users.create({ id: USER, email: "buyer@example.test", passwordHash: "x", plan: "free", createdAt: NOW });
+      await stores.billingLinks.bind("sub_plan", USER);
+      const body = (id: string, type: string, occurredAt: string, status: string): string =>
+        JSON.stringify({
+          event_id: id,
+          event_type: type,
+          occurred_at: occurredAt,
+          data: { id: "sub_plan", status, custom_data: { user_id: USER }, items: [{ price: { id: "pri_pro" }, quantity: 1 }] },
+        });
+      const canceled = body("evt_cancel", "subscription.canceled", "2026-12-20T11:00:05.637846Z", "canceled");
+      const activated = body("evt_buy", "subscription.activated", "2026-12-20T11:00:01.120000Z", "active");
+      const again = body("evt_again", "subscription.activated", "2026-12-20T11:00:09.120000Z", "active");
+      expect(await postSigned(server.baseUrl, canceled)).toBe(200);
+      expect(await postSigned(server.baseUrl, activated)).toBe(200);
+      expect((await stores.users.findById(USER))?.plan).toBe("free");
+      expect(await postSigned(server.baseUrl, again)).toBe(200);
+      expect((await stores.users.findById(USER))?.plan).toBe("pro");
+    } finally {
+      await server.close();
+    }
+  });
+});
+
 /** The write itself fails inside the database, after an earlier write of the same change. */
 describe.skipIf(!POSTGRES_AVAILABLE)("plan changes when Postgres rejects a write", () => {
   const REJECTED = [
@@ -178,6 +267,11 @@ describe.skipIf(!POSTGRES_AVAILABLE)("plan changes when Postgres rejects a write
 });
 
 const SECRET = "whsec_test";
+const PADDLE_ENV = {
+  PADDLE_API_KEY: "test_sdbx_key",
+  PADDLE_WEBHOOK_SECRET: SECRET,
+  PADDLE_PRICE_IDS: "pro=pri_pro,pack_500=pri_pack500",
+};
 const PAID = {
   id: "txn_paid",
   status: "completed",
@@ -196,33 +290,29 @@ function paymentBody(priceId: string): string {
   });
 }
 
+async function postSigned(baseUrl: string, body: string): Promise<number> {
+  const ts = Math.floor(NOW / 1000);
+  const h1 = createHmac("sha256", SECRET).update(`${ts}:${body}`).digest("hex");
+  const response = await fetch(`${baseUrl}/v1/paddle/webhook`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "paddle-signature": `ts=${ts};h1=${h1}` },
+    body,
+  });
+  await response.arrayBuffer();
+  return response.status;
+}
+
 /** Sends one payment through the real webhook, cut, and then again as Paddle's retry when the first answer was not 200. */
 async function payTwice(stores: BillingStores, cut: Cut, body: string): Promise<{ failed: boolean; purchases: number; credits: number }> {
   const cutStores = cuttable(stores);
-  const config = testConfig({
-    PADDLE_API_KEY: "test_sdbx_key",
-    PADDLE_WEBHOOK_SECRET: SECRET,
-    PADDLE_PRICE_IDS: "pro=pri_pro,pack_500=pri_pack500",
-  });
   // The caller closes the stores.
-  const server = await startTestServer(config, { now: () => NOW, stores: { ...(stores as StoreFixture["stores"]), ...cutStores.stores, close: async () => undefined } });
+  const server = await startTestServer(testConfig(PADDLE_ENV), { now: () => NOW, stores: { ...(stores as StoreFixture["stores"]), ...cutStores.stores, close: async () => undefined } });
   try {
-    const ts = Math.floor(NOW / 1000);
-    const h1 = createHmac("sha256", SECRET).update(`${ts}:${body}`).digest("hex");
-    const send = async (): Promise<number> => {
-      const response = await fetch(`${server.baseUrl}/v1/paddle/webhook`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "paddle-signature": `ts=${ts};h1=${h1}` },
-        body,
-      });
-      await response.arrayBuffer();
-      return response.status;
-    };
     cutStores.arm(cut);
-    const first = await send();
+    const first = await postSigned(server.baseUrl, body);
     cutStores.arm(null);
     const failed = first !== 200;
-    if (failed) expect(await send()).toBe(200);
+    if (failed) expect(await postSigned(server.baseUrl, body)).toBe(200);
     const rows = await stores.conversionEvents.aggregateByAttribution(NOW - DAY, NOW + DAY);
     return {
       failed,

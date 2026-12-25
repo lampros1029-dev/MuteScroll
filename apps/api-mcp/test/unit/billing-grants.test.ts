@@ -85,6 +85,36 @@ for (const mode of STORE_MODES) {
       }
     });
 
+    it("does not add a seat whose subscription was already cancelled when the purchase arrives late", async () => {
+      const fixture = await mode.open(TTL, () => NOW);
+      try {
+        await addBuyer(fixture.stores);
+        await fixture.stores.billingLinks.bind("sub_seat_2", USER);
+        await deliver(fixture.stores, "evt_other", { ...ADD_SEAT, grantKey: "sub_seat_2" });
+        await deliver(fixture.stores, "evt_cancel", REMOVE_SEAT);
+        await deliver(fixture.stores, "evt_late", ADD_SEAT);
+        await deliver(fixture.stores, "evt_later", ADD_SEAT);
+        expect(await balance(fixture.stores)).toEqual({ credits: 0, seats: 1 });
+        await deliver(fixture.stores, "evt_cancel_again", REMOVE_SEAT);
+        expect(await balance(fixture.stores)).toEqual({ credits: 0, seats: 1 });
+      } finally {
+        await fixture.close();
+      }
+    });
+
+    it("does not bring a cancelled seat back when a different event for its subscription arrives", async () => {
+      const fixture = await mode.open(TTL, () => NOW);
+      try {
+        await addBuyer(fixture.stores);
+        await deliver(fixture.stores, "evt_seat", ADD_SEAT);
+        await deliver(fixture.stores, "evt_cancel", REMOVE_SEAT);
+        await deliver(fixture.stores, "evt_payment", ADD_SEAT);
+        expect(await balance(fixture.stores)).toEqual({ credits: 0, seats: 0 });
+      } finally {
+        await fixture.close();
+      }
+    });
+
     it("adds up two different packs, and does not bring a cancelled seat back when its first event is repeated", async () => {
       const fixture = await mode.open(TTL, () => NOW);
       try {

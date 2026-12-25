@@ -166,11 +166,13 @@ export class MemoryUserStore implements UserStore, MemoryPackCredits {
     return true;
   }
 
-  async revokeSeat(key: string, userId: string): Promise<boolean> {
+  async revokeSeat(key: string, userId: string, _now: number): Promise<boolean> {
     const user = this.byId.get(userId);
     const grant = this.grants.get(key);
-    if (user === undefined || grant === undefined || grant.kind !== "seat" || grant.userId !== userId) return false;
-    this.grants.delete(key);
+    if (user === undefined || key.length === 0) return false;
+    if (grant === undefined) this.grants.set(key, { userId, kind: "seat_ended" });
+    if (grant?.kind !== "seat" || grant.userId !== userId) return false;
+    this.grants.set(key, { userId, kind: "seat_ended" });
     this.byId.set(userId, { ...user, extraSeats: Math.max(0, user.extraSeats - 1) });
     return true;
   }

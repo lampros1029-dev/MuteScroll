@@ -10,7 +10,12 @@ export interface PlanUpdate {
   readonly interval?: BillingInterval | null;
   /** When the account becomes free. Null means it does not, and drops a time that was set before. */
   readonly freeAt: number | null;
+  /** When the event happened at Paddle. Null when it did not say; it is then applied as it arrives. */
+  readonly occurredAt: number | null;
 }
+
+/** `outdated`: a newer event already set this account's plan. The event id is recorded and nothing else changes. */
+export type PlanUpdateResult = "applied" | "duplicate" | "outdated";
 
 /** Processed Paddle notification ids, plus cancels that take effect at period end. */
 export interface BillingEventLog {
@@ -23,17 +28,23 @@ export interface BillingEventLog {
   claim(eventId: string, now: number, purchase?: Purchase | null): Promise<boolean>;
   /**
    * Records the event id and changes the user's plan, interval and scheduled downgrade, all or nothing.
-   * False, with nothing written, when the event id is already recorded.
+   * Nothing is written when the event id is already recorded.
    */
-  applyPlan(eventId: string, userId: string, update: PlanUpdate, now: number): Promise<boolean>;
+  applyPlan(eventId: string, userId: string, update: PlanUpdate, now: number): Promise<PlanUpdateResult>;
   clearSchedule(userId: string): Promise<void>;
   dueFree(now: number): Promise<readonly string[]>;
+}
+
+/** Events of the same moment are applied in the order they arrive. */
+export function isOutdated(update: PlanUpdate, lastEventAt: number | null): boolean {
+  return update.occurredAt !== null && lastEventAt !== null && update.occurredAt < lastEventAt;
 }
 
 /** Process-local log used when DATABASE_URL is unset. Lost on restart. */
 export class MemoryBillingEventLog implements BillingEventLog {
   private readonly seen = new Set<string>();
   private readonly downgrades = new Map<string, number>();
+  private readonly planEventAt = new Map<string, number>();
 
   constructor(
     private readonly users: MemoryUserStore,
@@ -52,13 +63,15 @@ export class MemoryBillingEventLog implements BillingEventLog {
     return true;
   }
 
-  async applyPlan(eventId: string, userId: string, update: PlanUpdate, _now: number): Promise<boolean> {
-    if (this.seen.has(eventId)) return false;
+  async applyPlan(eventId: string, userId: string, update: PlanUpdate, _now: number): Promise<PlanUpdateResult> {
+    if (this.seen.has(eventId)) return "duplicate";
     this.seen.add(eventId);
+    if (isOutdated(update, this.planEventAt.get(userId) ?? null)) return "outdated";
+    if (update.occurredAt !== null) this.planEventAt.set(userId, update.occurredAt);
     this.users.updatePlan(userId, update);
     if (update.freeAt === null) this.downgrades.delete(userId);
     else this.downgrades.set(userId, update.freeAt);
-    return true;
+    return "applied";
   }
 
   async clearSchedule(userId: string): Promise<void> {

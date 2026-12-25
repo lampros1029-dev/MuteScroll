@@ -32,8 +32,12 @@ export async function paddleWebhook(req: IncomingMessage, res: ServerResponse, c
     const recorded = purchase !== null && owner === purchase.userId && (await billingEvents.claim(verified.eventId, ctx.now(), purchase));
     if (!recorded) logEvent("billing.webhook_ignored", { eventType: verified.eventType });
   } else {
-    const result = await applySubscriptionChange(users, billingEvents, billingLinks, verified.eventId, verified.change, ctx.now(), purchase);
+    const result = await applySubscriptionChange(users, billingEvents, billingLinks, verified.eventId, verified.change, ctx.now(), {
+      occurredAt: verified.occurredAt,
+      purchase,
+    });
     if (result === "ignored") logEvent("billing.webhook_unlinked", { eventType: verified.eventType });
+    if (result === "outdated") logEvent("billing.webhook_outdated", { eventType: verified.eventType });
   }
   sendJson(res, 200, { ok: true });
 }

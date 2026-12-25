@@ -47,7 +47,8 @@ export type NewUser = Omit<
   readonly billingInterval?: BillingInterval | null;
 };
 
-export type GrantKind = "pack" | "seat";
+/** `seat_ended` stays behind when a seat subscription is cancelled, so a late event for it cannot add the seat. */
+export type GrantKind = "pack" | "seat" | "seat_ended";
 
 /** Thrown when a sign-up uses an address that already has an account. */
 export class EmailTakenError extends Error {
@@ -82,10 +83,10 @@ export interface UserStore {
    * False, with nothing added, when the id was recorded before.
    */
   grantPack(key: string, userId: string, credits: number, now: number): Promise<boolean>;
-  /** Records this Paddle id and adds its extra seat in one step. False when the id was recorded before. */
+  /** Records this Paddle id and adds its extra seat in one step. False when the id was recorded before, or has ended. */
   grantSeat(key: string, userId: string, now: number): Promise<boolean>;
-  /** Drops the user's seat grant for this Paddle id and removes its seat in one step. False when there is no such grant. */
-  revokeSeat(key: string, userId: string): Promise<boolean>;
+  /** Marks this Paddle id as ended for good and removes its seat in one step. False when it had no seat to remove. */
+  revokeSeat(key: string, userId: string, now: number): Promise<boolean>;
 }
 
 export interface SessionRecord {
