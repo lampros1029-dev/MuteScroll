@@ -1,0 +1,2 @@
+[l3]
+owns = ["crates/msd-runtime/**", "crates/msd-hw/**", "crates/msd-components/**", "crates/msd-diag/**"]

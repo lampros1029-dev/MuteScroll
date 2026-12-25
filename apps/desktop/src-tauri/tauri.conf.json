@@ -1,0 +1,75 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MuteScroll Desktop",
+  "identifier": "xyz.mutescroll.desktop",
+  "build": {
+    "frontendDist": "../ui/dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm --prefix ../ui run dev",
+    "beforeBuildCommand": "npm --prefix ../ui run build"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "title": "MuteScroll Desktop",
+        "width": 1100,
+        "height": 720,
+        "minWidth": 1024,
+        "minHeight": 560
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'sha256-Vl/kHOsgXXVOoitwAJzC/UrsYDjtwG+Tw8C3Z9det8U=' 'sha256-S3X78TfYa2X+eJlpah8LnW4Dq9tZQGGwE5PSRFXzGGo='; img-src 'self' data:; font-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "MuteScroll",
+    "copyright": "Copyright (c) 2026 Labros Aggelopoulos, trading as MuteScroll",
+    "homepage": "https://mutescroll.xyz/desktop",
+    "category": "Productivity",
+    "shortDescription": "Search your MuteScroll transcripts and ask about them on your PC",
+    "longDescription": "MuteScroll Desktop keeps your MuteScroll transcripts in a private library on your PC. Search them by meaning and exact words, ask a local model that cites the second, and connect your assistants.",
+    "icon": ["../assets/icons/icon.ico", "../assets/icons/128x128.png", "../assets/icons/32x32.png"],
+    "resources": {
+      "../resources/": "resources/"
+    },
+    "createUpdaterArtifacts": false,
+    "windows": {
+      "webviewInstallMode": { "type": "embedBootstrapper", "silent": true },
+      "nsis": {
+        "installMode": "currentUser",
+        "template": "../installer/installer.nsi",
+        "installerHooks": "../installer/hooks.nsh",
+        "languages": ["English", "Greek"],
+        "customLanguageFiles": {
+          "English": "../installer/lang/English.nsh",
+          "Greek": "../installer/lang/Greek.nsh"
+        },
+        "displayLanguageSelector": false,
+        "installerIcon": "../assets/icons/icon.ico",
+        "uninstallerIcon": "../assets/icons/icon.ico",
+        "headerImage": "../installer/art/header.bmp",
+        "sidebarImage": "../installer/art/sidebar.bmp",
+        "compression": "lzma"
+      }
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": { "schemes": ["mutescroll-desktop"] }
+    },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJBQUIyRkU4QTI5ODU3QzMKUldURFY1aWk2QytydXJ0NHVUMDNMYmp6ZytBWTlMaCt5Qmk1Z3hCWG9BaU5RcWdqUk51bHVRSnEK",
+      "requireSignedVersion": true,
+      "endpoints": [
+        "https://mutescroll.xyz/desktop/latest.json",
+        "https://github.com/lampros1029-dev/MuteScroll/releases/latest/download/latest.json"
+      ],
+      "windows": { "installMode": "passive" }
+    }
+  }
+}

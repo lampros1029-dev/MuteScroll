@@ -26,3 +26,11 @@ pilot-run.log
 
 # TypeScript incremental build info (apps/web uses incremental: true)
 *.tsbuildinfo
+
+# MuteScroll Desktop (Cargo workspace root is apps/desktop)
+apps/desktop/target/
+apps/desktop/runtime/dist/
+apps/desktop/ui/node_modules/
+apps/desktop/ui/dist/
+apps/desktop/ui/test-results/
+apps/desktop/ui/playwright-report/

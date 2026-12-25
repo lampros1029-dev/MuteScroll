@@ -1,0 +1,27 @@
+Pricing a small software product
+[00:00] Speaker 1: Welcome back. Today I'm talking with a founder who sells a small invoicing tool to freelancers.
+[00:09] Speaker 2: Thanks for having me. We started three years ago with two people and a spreadsheet of early users.
+[00:21] Speaker 1: Let's start with price. What did you charge on day one?
+[00:26] Speaker 2: Nine dollars a month. We picked it because a competitor charged ten and we wanted to look cheaper.
+[00:38] Speaker 2: That was a mistake. Customers did not compare us on price, they compared us on how fast they got paid.
+[00:51] Speaker 1: So what changed?
+[00:54] Speaker 2: We raised the plan to twelve dollars and added automatic payment reminders. Signups did not drop at all.
+[01:08] Speaker 2: In fact conversion from trial to paid went up from 18% to 23% in the first month after the change.
+[01:22] Speaker 1: Did you offer a yearly plan?
+[01:25] Speaker 2: Yes, with a 20% discount for paying a year up front. About a third of new customers pick it now.
+[01:39] Speaker 1: What about churn? That's the number every founder worries about.
+[01:44] Speaker 2: Monthly churn was 3.5% when we started. Today it is closer to 2%, mostly because reminders keep people engaged.
+[02:01] Speaker 2: We also call every customer who cancels. Half of them say they stopped freelancing, not that the product failed.
+[02:15] Speaker 1: Do you have a free tier?
+[02:18] Speaker 2: We do, limited to three clients. It brings in students and people testing the waters, and some of them upgrade later.
+[02:33] Speaker 1: You mentioned testing. How do you test prices without upsetting people?
+[02:39] Speaker 2: We only test on the pricing page for new visitors, never on existing accounts. Current customers keep their price.
+[02:52] Speaker 2: One test compared twelve and fifteen dollars. Fifteen made slightly more money but brought in fewer customers, so we stayed at twelve.
+[03:08] Speaker 1: Last year you launched an AI feature. How did you price it?
+[03:13] Speaker 2: The AI add-on writes invoice descriptions from a short note. It costs four dollars extra and roughly one customer in ten uses it.
+[03:27] Speaker 2: We were careful to say what it does and does not do. It never changes amounts or tax numbers, it only writes the text.
+[03:41] Speaker 1: What about refunds?
+[03:44] Speaker 2: Anyone can ask for a refund within fourteen days, no questions asked. Very few people use it, maybe one in two hundred.
+[03:58] Speaker 1: If you could give one piece of advice to someone setting a price for the first time?
+[04:04] Speaker 2: Talk to twenty customers before you pick a number. Ask what problem costs them money, then price against that problem.
+[04:17] Speaker 1: Great advice. Thanks for joining us.

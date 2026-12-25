@@ -1,0 +1,61 @@
+# cargo-deny 0.22 configuration for the MuteScroll Desktop workspace (R3-M7, ULTRAPLAN 8.4).
+# CI: the `supply-chain` job in .github/workflows/desktop-ci.yml runs `cargo deny check`.
+# The licence allowlist is the set the Windows dependency graph needs today (24 Dec 2026), and
+# every entry is also on the release allowlist in scripts/release/lib.mjs (ALLOWED_LICENSES),
+# which scripts/release/supply-chain.test.mjs checks.
+
+[graph]
+# The app ships for 64-bit Windows only; Linux-only crates (GTK and friends) are out of scope.
+targets = ["x86_64-pc-windows-msvc"]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+# Vulnerabilities always fail. Unmaintained and unsound notices fail for the workspace's direct
+# dependencies only (cargo-deny's default scope); yanked versions warn.
+unmaintained = "workspace"
+unsound = "workspace"
+yanked = "warn"
+ignore = []
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.9
+exceptions = []
+
+[licenses.private]
+# The workspace crates are unpublished (publish = false) and carry the PolyForm Noncommercial
+# licence file; cargo-deny checks third-party crates only.
+ignore = true
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = [
+  # The app never spawns PowerShell or opens a shell at runtime; no crate that wraps one.
+  { crate = "powershell_script", reason = "no PowerShell at runtime (house rule)" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

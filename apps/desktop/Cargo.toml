@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+  "src-tauri",
+  "crates/msd-types",
+  "crates/msd-normalize",
+  "crates/msd-ingest",
+  "crates/msd-index",
+  "crates/msd-retrieve",
+  "crates/msd-llm",
+  "crates/msd-runtime",
+  "crates/msd-hw",
+  "crates/msd-components",
+  "crates/msd-mcp",
+  "crates/msd-clientcfg",
+  "crates/msd-diag",
+  "crates/msd-export",
+  "crates/msd-engine",
+  "crates/msd-bridge",
+  "crates/msd-eval",
+  "crates/msd-cli",
+  "tools/manifest-sign",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE"
+publish = false
+
+[workspace.dependencies]
+tauri = { version = "=2.13.1", features = [] }
+tauri-build = { version = "=2.8.1", features = [] }
+tauri-plugin-updater = "=2.14.1"
+tauri-plugin-single-instance = "=2.5.5"
+tauri-plugin-deep-link = "=2.6.3"
+tauri-plugin-dialog = "=2.9.0"
+tauri-plugin-notification = "=2.8.1"
+tauri-plugin-opener = "=2.7.3"
+tauri-specta = "=2.0.0-rc.30"
+rmcp = { version = "=3.16.0", features = ["server", "transport-io", "transport-streamable-http-server", "macros"] }
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+blake3 = "1"
+tracing = "0.1"
+tracing-appender = "0.2"
+unicode-normalization = "0.1"
+toml_edit = "0.22"
+
+# Plan 7.1: thin LTO for release builds (smaller, faster binaries; codegen-units stays at the
+# default so the 16 GB dev PC can still link). Cargo has no per-crate `panic` setting, so the
+# bridge keeps the default unwind strategy.
+[profile.release]
+lto = "thin"

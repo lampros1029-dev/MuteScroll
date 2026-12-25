@@ -1,0 +1,59 @@
+{
+  "status": "completed",
+  "job_id": "job_0f1e2d3c-4b5a-4968-8776-655443322110",
+  "transcription": {
+    "metadata": {
+      "platform": "youtube",
+      "content_type": "video",
+      "title": "Pricing interview",
+      "author": "Ada Lovelace",
+      "duration_seconds": 125,
+      "source_url": "https://www.youtube.com/watch?v=Abc123XyZ_0"
+    },
+    "language": "en",
+    "method": "captions",
+    "segments": [
+      {
+        "start": 0,
+        "end": 4.2,
+        "speaker": null,
+        "text": "Welcome back to the show."
+      },
+      {
+        "start": 4.2,
+        "end": 9.8,
+        "speaker": null,
+        "text": "Today we talk about pricing and the 3.5% fee."
+      },
+      {
+        "start": 12,
+        "end": 21.5,
+        "speaker": null,
+        "text": "We kept the words as they were said, and every answer shows where it was said in the recording, with a timestamp you can open."
+      },
+      {
+        "start": 21.5,
+        "end": 30,
+        "speaker": null,
+        "text": "Costs went from 1,000 to 1,250 dollars & taxes <included>."
+      },
+      {
+        "start": 95.25,
+        "end": 125,
+        "speaker": null,
+        "text": "Thanks for listening."
+      }
+    ],
+    "uncertain_spans": [
+      {
+        "start": 22,
+        "end": 23,
+        "text": "1,250",
+        "reason": "low_confidence"
+      }
+    ],
+    "transcript_text": "[00:00] Welcome back to the show.\n[00:04] Today we talk about pricing and the 3.5% fee.\n[00:12] We kept the words as they were said, and every answer shows where it was said in the recording, with a timestamp you can open.\n[00:21] Costs went from 1,000 to 1,250 dollars & taxes <included>.\n[01:35] Thanks for listening.",
+    "on_screen_references": [],
+    "credits_charged": 1
+  }
+}

@@ -16,3 +16,4 @@
 *.secrets
 pilot-*
 *.log
+apps/desktop

@@ -1,0 +1,3 @@
+[00:00:00] Opening line
+[00:30:00] Halfway through the talk we discuss the roadmap.
+[01:02:03] Goodbye

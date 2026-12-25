@@ -1,0 +1,11 @@
+1
+00:00:00,000 --> 00:00:05,000
+Opening line
+
+2
+00:30:00,400 --> 00:30:06,000
+Halfway through the talk we discuss the roadmap.
+
+3
+01:02:03,000 --> 01:02:05,000
+Goodbye

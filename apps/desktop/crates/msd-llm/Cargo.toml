@@ -1,0 +1,19 @@
+[package]
+name = "msd-llm"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+msd-types = { path = "../msd-types" }
+msd-normalize = { path = "../msd-normalize" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# The real-model test (ignored by default) runs through the runtime's own supervisor and client.
+msd-runtime = { path = "../msd-runtime" }
+msd-hw = { path = "../msd-hw" }
+# The answer smoke eval (ignored by default) retrieves through the product's own engine.
+msd-engine = { path = "../msd-engine" }

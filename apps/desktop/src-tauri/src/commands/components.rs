@@ -1,0 +1,628 @@
+//! Components panel commands: the pinned runtime and model downloads (`msd-components`).
+//!
+//! Progress is pushed to the UI as the `components://progress` event
+//! (`msd_types::api::ComponentProgress`). Every command returns quickly; downloads run on the
+//! manager's own thread. While a download runs, the app counts as busy (closing the window
+//! hides it to the tray, headless mode does not exit).
+//!
+//! On a metered connection (plan 7.6) a download waits (`status: "waiting"`,
+//! `error_kind: "metered"`) until `components_allow_metered` ("Download now") or an unmetered
+//! connection; Settings' `ask_on_metered` turns the question off. `components_network` tells the
+//! UI what the connection costs before anything downloads.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use msd_components::{Manager, Manifest, NetConfig, NetCost, ProxySetting, STARTER_ID};
+use msd_types::api::{ComponentProgress, ComponentState, NetworkState};
+use msd_types::paths;
+use tauri::{AppHandle, Emitter, Manager as _};
+use tauri_plugin_dialog::DialogExt;
+
+use crate::headless::{self, BusyGuard};
+use crate::setup::{
+    current_settings, data_root, models_dir_override, persist_settings, AppSettings, MAIN_WINDOW,
+};
+
+pub const PROGRESS_EVENT: &str = "components://progress";
+
+static MANAGER: OnceLock<Arc<Manager>> = OnceLock::new();
+
+/// The process-wide manager (also used by `system_probe` and the repair commands).
+pub fn manager() -> &'static Arc<Manager> {
+    MANAGER.get_or_init(|| {
+        let root = data_root();
+        let dir = paths::components_dir_in(root, models_dir_override().as_deref());
+        let manager = Manager::new(Manifest::compiled(), dir, net_config());
+        manager.set_cost_probe(Some(Arc::new(connection_cost)));
+        // The app's own key, or a debug build's throw-away test key (testseam).
+        manager.set_models_root_key(Some(crate::testseam::app_key()));
+        manager
+    })
+}
+
+/// What Windows says the connection costs (`INetworkCostManager`, no admin rights). A debug
+/// build's test seam (`MSD_TEST_SEAMS`, `net_cost`) answers first.
+pub fn connection_cost() -> NetCost {
+    if let Some(cost) = crate::testseam::net_cost() {
+        return cost;
+    }
+    msd_hw::net::connection_cost_flags()
+        .map(NetCost::from_nlm_flags)
+        .unwrap_or(NetCost::Unknown)
+}
+
+/// Proxy, download limit, offline mode and the metered-connection question from Settings.
+pub fn net_config() -> NetConfig {
+    NetConfig {
+        ask_on_metered: crate::commands::settings::host_prefs().ask_on_metered,
+        ..net_config_from(&current_settings())
+    }
+}
+
+pub fn net_config_from(settings: &AppSettings) -> NetConfig {
+    let proxy = match settings.proxy_mode.as_str() {
+        "none" => ProxySetting::Off,
+        "manual" => match settings
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            Some(url) => ProxySetting::Manual(url.to_string()),
+            None => ProxySetting::System,
+        },
+        _ => ProxySetting::System,
+    };
+    NetConfig {
+        proxy,
+        offline: settings.offline,
+        bandwidth_limit_bps: settings.download_limit_bps.filter(|bps| *bps > 0),
+        ..NetConfig::default()
+    }
+}
+
+/// Rows a switch to offline mode pauses: everything that is fetching or waiting to fetch.
+pub fn rows_to_pause(rows: &[ComponentState]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| matches!(row.status.as_str(), "downloading" | "queued"))
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+/// Rows that offline mode paused, so turning it off resumes exactly those.
+static OFFLINE_PAUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Rows to start again when offline mode is turned off: the ones it paused, and the ones that
+/// were resumed while it was on (they wait with the `offline` error).
+pub fn rows_to_resume(rows: &[ComponentState], paused_by_offline: &[String]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| {
+            (row.status == "paused" && paused_by_offline.contains(&row.id))
+                || (row.status == "waiting" && row.error_kind.as_deref() == Some("offline"))
+        })
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+/// After Settings changed the proxy, limit or offline mode. Downloads that start or resume from
+/// now on use them; turning offline mode on pauses what is downloading, and turning it off
+/// resumes what offline mode held. Does nothing before a download first used the manager.
+pub fn refresh_net_with(went_offline: bool, went_online: bool) {
+    let Some(manager) = MANAGER.get() else {
+        return;
+    };
+    manager.set_net(net_config());
+    let mut paused = OFFLINE_PAUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if went_offline {
+        for id in rows_to_pause(&manager.list()) {
+            match manager.pause(&id) {
+                Ok(_) => {
+                    if !paused.contains(&id) {
+                        paused.push(id);
+                    }
+                }
+                Err(err) => tracing::warn!("download not paused for offline mode: {err}"),
+            }
+        }
+    }
+    if went_online {
+        for id in rows_to_resume(&manager.list(), &paused) {
+            if let Err(err) = manager.resume(&id) {
+                tracing::warn!("download not resumed after offline mode: {err}");
+            }
+        }
+        paused.clear();
+    }
+}
+
+/// After Settings changed the runtime's own settings (group RT): background embedding on
+/// battery, and the metered-connection question (turning it off starts what waited for it).
+pub fn apply_host_prefs(
+    before: &crate::commands::settings::HostPrefs,
+    after: &crate::commands::settings::HostPrefs,
+) {
+    msd_runtime::host::set_embed_on_battery(after.embed_on_battery);
+    if before.ask_on_metered != after.ask_on_metered {
+        if let Some(manager) = MANAGER.get() {
+            manager.set_net(net_config());
+            if !after.ask_on_metered {
+                manager.start_metered_rows();
+            }
+        }
+    }
+}
+
+/// Connect the runtime's host protection to the app (idempotent): background embedding pauses
+/// on battery through the engine's reason-aware pause (`PauseReason::Battery`), and the saved
+/// "embed on battery" setting applies. The app calls this once at start, after the runtime
+/// starts; the first components command calls it too.
+pub fn install_runtime_hooks() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        msd_runtime::host::set_embed_on_battery(
+            crate::commands::settings::host_prefs().embed_on_battery,
+        );
+        msd_runtime::host::set_battery_pause_hook(Some(Arc::new(|pause: bool| {
+            let engine = crate::setup::engine();
+            let Ok(engine) = engine.lock() else {
+                return;
+            };
+            if pause {
+                engine.pause_embedding(msd_engine::PauseReason::Battery);
+                tracing::info!("background embedding paused: on battery");
+            } else {
+                engine.resume_embedding(msd_engine::PauseReason::Battery);
+                tracing::info!("background embedding resumed: on AC power");
+            }
+        })));
+    });
+}
+
+fn el() -> bool {
+    current_settings().language == "el"
+}
+
+/// A native folder picker (the webview has no dialog API). `None` when the person cancels.
+fn pick_folder(app: &AppHandle, title: &str) -> Option<PathBuf> {
+    let mut dialog = app.dialog().file().set_title(title);
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        dialog = dialog.set_parent(&window);
+    }
+    dialog.blocking_pick_folder()?.into_path().ok()
+}
+
+/// A native file picker for a model (`.gguf`) or the runtime (`.zip`).
+fn pick_component_file(app: &AppHandle) -> Option<PathBuf> {
+    let el = el();
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title(if el {
+            "Διάλεξε ένα αρχείο μοντέλου ή μηχανής εκτέλεσης"
+        } else {
+            "Choose a model or runtime file"
+        })
+        .add_filter(
+            if el {
+                "Μοντέλο ή μηχανή εκτέλεσης (.gguf, .zip)"
+            } else {
+                "Model or runtime (.gguf, .zip)"
+            },
+            &["gguf", "zip"],
+        );
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        dialog = dialog.set_parent(&window);
+    }
+    dialog.blocking_pick_file()?.into_path().ok()
+}
+
+fn busy_slot() -> &'static Mutex<Option<BusyGuard>> {
+    static BUSY: OnceLock<Mutex<Option<BusyGuard>>> = OnceLock::new();
+    BUSY.get_or_init(|| Mutex::new(None))
+}
+
+/// Connect the manager to this app window once: progress events plus the busy guard.
+fn attach(app: &AppHandle) -> &'static Arc<Manager> {
+    static ATTACHED: OnceLock<()> = OnceLock::new();
+    let manager = manager();
+    install_runtime_hooks();
+    ATTACHED.get_or_init(|| {
+        let app = app.clone();
+        manager.set_listener(Some(Arc::new(move |event: &ComponentProgress| {
+            let running = matches!(
+                event.status.as_str(),
+                "downloading" | "verifying" | "queued"
+            );
+            if let Ok(mut guard) = busy_slot().lock() {
+                if running && guard.is_none() {
+                    *guard = Some(headless::begin("download"));
+                } else if !running && manager_idle() {
+                    *guard = None;
+                }
+            }
+            let _ = app.emit(PROGRESS_EVENT, event.clone());
+        })));
+    });
+    manager
+}
+
+fn manager_idle() -> bool {
+    manager()
+        .list()
+        .iter()
+        .all(|row| !matches!(row.status.as_str(), "downloading" | "verifying" | "queued"))
+}
+
+/// The built-in keyword search row: always ready, nothing to download.
+fn search_row() -> ComponentState {
+    ComponentState {
+        id: "search".into(),
+        status: "ready".into(),
+        progress: Some(100),
+        received: Some(1),
+        total: Some(1),
+        name: Some("Keyword search".into()),
+        purpose: Some("Finds exact words in your transcripts. Works right away.".into()),
+        role: Some("search".into()),
+        version: None,
+        model_name: None,
+        license: None,
+        source_host: None,
+        speed_bps: None,
+        eta_secs: None,
+        error: None,
+        folder: None,
+        error_kind: None,
+        url: None,
+    }
+}
+
+fn pick(id: Option<String>) -> String {
+    id.filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| STARTER_ID.to_string())
+}
+
+#[tauri::command]
+pub fn components_list(app: AppHandle) -> Result<Vec<ComponentState>, String> {
+    let manager = attach(&app);
+    let mut rows = vec![search_row()];
+    rows.extend(manager.list());
+    Ok(rows)
+}
+
+/// Start (or queue) one download. Without an id, every component that is not ready is queued
+/// (runtime first) and the answer-model row is returned.
+#[tauri::command]
+pub fn components_start(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
+    let manager = attach(&app);
+    manager.set_net(net_config());
+    match id.filter(|s| !s.trim().is_empty()) {
+        Some(id) if id == "search" => Ok(search_row()),
+        Some(id) => manager.start(&id),
+        None => {
+            manager.start_all();
+            manager.get(STARTER_ID)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn components_pause(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
+    let id = pick(id);
+    if id == "search" {
+        return Ok(search_row());
+    }
+    attach(&app).pause(&id)
+}
+
+#[tauri::command]
+pub fn components_resume(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
+    let id = pick(id);
+    if id == "search" {
+        return Ok(search_row());
+    }
+    let manager = attach(&app);
+    manager.set_net(net_config());
+    manager.resume(&id)
+}
+
+#[tauri::command]
+pub fn components_cancel(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
+    let id = pick(id);
+    if id == "search" {
+        return Ok(search_row());
+    }
+    attach(&app).cancel(&id)
+}
+
+/// "Download now" on a metered connection: downloads may use it until the connection is
+/// unmetered again (or the app restarts). Starts every row that waited for that.
+#[tauri::command]
+pub fn components_allow_metered(app: AppHandle) -> Result<Vec<ComponentState>, String> {
+    let manager = attach(&app);
+    manager.set_net(net_config());
+    let mut rows = vec![search_row()];
+    rows.extend(manager.allow_metered());
+    Ok(rows)
+}
+
+/// What the connection costs now, before anything downloads (the onboarding card and the
+/// Components panel say so on a metered connection).
+#[tauri::command(async)]
+pub fn components_network(app: AppHandle) -> Result<NetworkState, String> {
+    let manager = attach(&app);
+    Ok(network_state(
+        manager.connection_cost(),
+        net_config().ask_on_metered,
+        manager.metered_allowed(),
+    ))
+}
+
+pub fn network_state(cost: NetCost, ask_on_metered: bool, metered_allowed: bool) -> NetworkState {
+    NetworkState {
+        cost: cost.key().to_string(),
+        ask_on_metered,
+        metered_allowed,
+        downloads_wait: cost == NetCost::Metered && ask_on_metered && !metered_allowed,
+    }
+}
+
+/// Re-hash a downloaded file against its pinned SHA-256 (several seconds per GB).
+#[tauri::command(async)]
+pub fn components_verify(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
+    let id = pick(id);
+    if id == "search" {
+        return Ok(search_row());
+    }
+    attach(&app).verify(&id)
+}
+
+/// Delete a downloaded component (frees its space). The answer engine stops first so Windows
+/// releases the files.
+#[tauri::command(async)]
+pub fn components_remove(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
+    let id = pick(id);
+    if id == "search" {
+        return Ok(search_row());
+    }
+    let manager = attach(&app);
+    msd_runtime::shutdown();
+    let result = manager.remove(&id);
+    restart_runtime();
+    result
+}
+
+/// Move every component to `dir` (for example another drive) and remember it in Settings.
+/// Without `dir` a native folder picker asks where; cancelling returns the row unchanged.
+#[tauri::command(async)]
+pub fn components_move(
+    app: AppHandle,
+    id: Option<String>,
+    dir: Option<String>,
+) -> Result<ComponentState, String> {
+    let manager = attach(&app);
+    let target = match dir.filter(|d| !d.trim().is_empty()) {
+        Some(dir) => PathBuf::from(dir.trim()),
+        None => {
+            let title = if el() {
+                "Πού να μεταφερθούν τα μοντέλα;"
+            } else {
+                "Where should the models go?"
+            };
+            match pick_folder(&app, title) {
+                Some(folder) => folder,
+                None => return row(manager, pick(id)),
+            }
+        }
+    };
+    check_move_target(&target, el())?;
+    check_not_nested(&manager.layout().root, &target, el())?;
+    msd_runtime::shutdown();
+    let moved = manager.move_to(&target);
+    if moved.is_ok() {
+        let mut next = current_settings();
+        next.models_dir = Some(target.display().to_string());
+        persist_settings(&next)?;
+        crate::setup::reload_settings();
+    }
+    restart_runtime();
+    moved?;
+    row(manager, pick(id))
+}
+
+/// Use a model or runtime file the user already has. Accepted only if its SHA-256 matches the
+/// compiled-in manifest.
+#[tauri::command(async)]
+pub fn components_import_file(
+    app: AppHandle,
+    id: Option<String>,
+    path: Option<String>,
+) -> Result<ComponentState, String> {
+    let id = pick(id);
+    if id == "search" {
+        return Ok(search_row());
+    }
+    let manager = attach(&app);
+    let path = match path.filter(|p| !p.trim().is_empty()) {
+        Some(path) => PathBuf::from(path.trim()),
+        None => match pick_component_file(&app) {
+            Some(path) => path,
+            None => return row(manager, id),
+        },
+    };
+    manager.import_file(&id, &path)
+}
+
+/// A models folder must be an absolute folder on this PC, not OneDrive or a network drive.
+pub fn check_move_target(target: &std::path::Path, el: bool) -> Result<(), String> {
+    if !target.is_absolute() {
+        return Err(if el {
+            "Διάλεξε έναν φάκελο σε δίσκο αυτού του υπολογιστή."
+        } else {
+            "Choose a folder on a drive of this PC."
+        }
+        .into());
+    }
+    crate::commands::settings::validate_models_dir(&target.to_string_lossy(), el).map(|_| ())
+}
+
+/// A move target inside the current models folder (or around it) would copy a folder into
+/// itself; the manager refuses it too, this says so in the app's language.
+pub fn check_not_nested(
+    current: &std::path::Path,
+    target: &std::path::Path,
+    el: bool,
+) -> Result<(), String> {
+    let (a, b) = (
+        msd_components::manager::resolved(current),
+        msd_components::manager::resolved(target),
+    );
+    if a != b && (a.starts_with(&b) || b.starts_with(&a)) {
+        return Err(if el {
+            "Διάλεξε έναν φάκελο έξω από τον τωρινό φάκελο των μοντέλων."
+        } else {
+            "Pick a folder outside the current models folder."
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn row(manager: &Arc<Manager>, id: String) -> Result<ComponentState, String> {
+    if id == "search" {
+        Ok(search_row())
+    } else {
+        manager.get(&id)
+    }
+}
+
+/// Start the runtime again with the current components folder (after remove or move).
+pub fn restart_runtime() {
+    let root = data_root();
+    let dir = paths::components_dir_in(root, models_dir_override().as_deref());
+    if let Err(err) = msd_runtime::start_models_in(root, &dir) {
+        tracing::warn!("model servers not restarted: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_config_carries_the_limit_offline_mode_and_proxy() {
+        let plain = net_config_from(&AppSettings::default());
+        assert!(!plain.offline);
+        assert_eq!(plain.bandwidth_limit_bps, None);
+        assert_eq!(plain.proxy, ProxySetting::System);
+        let set = net_config_from(&AppSettings {
+            offline: true,
+            download_limit_bps: Some(512 * 1024),
+            proxy_mode: "manual".into(),
+            proxy_url: Some(" http://proxy.local:3128 ".into()),
+            ..AppSettings::default()
+        });
+        assert!(set.offline);
+        assert_eq!(set.bandwidth_limit_bps, Some(512 * 1024));
+        assert_eq!(
+            set.proxy,
+            ProxySetting::Manual("http://proxy.local:3128".into())
+        );
+        let none = net_config_from(&AppSettings {
+            proxy_mode: "none".into(),
+            download_limit_bps: Some(0),
+            ..AppSettings::default()
+        });
+        assert_eq!(none.proxy, ProxySetting::Off);
+        assert_eq!(none.bandwidth_limit_bps, None);
+    }
+
+    #[test]
+    fn offline_pauses_only_running_downloads() {
+        let row = |id: &str, status: &str| ComponentState {
+            id: id.into(),
+            status: status.into(),
+            ..search_row()
+        };
+        let rows = [
+            row("runtime", "ready"),
+            row("embed", "downloading"),
+            row("chat", "queued"),
+            row("other", "verifying"),
+            row("paused", "paused"),
+        ];
+        assert_eq!(rows_to_pause(&rows), vec!["embed", "chat"]);
+    }
+
+    #[test]
+    fn turning_offline_mode_off_resumes_only_what_it_held() {
+        let row = |id: &str, status: &str, kind: Option<&str>| ComponentState {
+            id: id.into(),
+            status: status.into(),
+            error_kind: kind.map(str::to_string),
+            ..search_row()
+        };
+        let rows = [
+            row("embed", "paused", None),
+            row("chat", "paused", None),
+            row("runtime", "waiting", Some("offline")),
+            row("other", "waiting", Some("network")),
+            row("done", "ready", None),
+        ];
+        // The person paused "chat" themselves; offline mode paused "embed".
+        assert_eq!(
+            rows_to_resume(&rows, &["embed".to_string()]),
+            vec!["embed", "runtime"]
+        );
+    }
+
+    #[test]
+    fn move_targets_stay_on_this_pc() {
+        assert!(check_move_target(std::path::Path::new("models"), false)
+            .unwrap_err()
+            .contains("this PC"));
+        assert!(
+            check_move_target(std::path::Path::new(r"\\nas\models"), false)
+                .unwrap_err()
+                .contains("network")
+        );
+        assert!(check_move_target(std::path::Path::new(r"C:\Users\x\OneDrive\m"), true).is_err());
+        assert!(check_move_target(std::path::Path::new(r"D:\msd-tmp\shell\models"), false).is_ok());
+        let current = std::path::Path::new(r"D:\msd-tmp\final\components");
+        assert!(
+            check_not_nested(current, &current.join("models").join("moved"), true)
+                .unwrap_err()
+                .contains("έξω")
+        );
+        assert!(
+            check_not_nested(current, std::path::Path::new(r"D:\msd-tmp\final"), false).is_err()
+        );
+        assert!(check_not_nested(current, std::path::Path::new(r"E:\models"), false).is_ok());
+    }
+
+    #[test]
+    fn network_state_says_when_downloads_wait() {
+        let metered = network_state(NetCost::Metered, true, false);
+        assert_eq!(metered.cost, "metered");
+        assert!(metered.downloads_wait);
+        assert!(!network_state(NetCost::Metered, true, true).downloads_wait);
+        assert!(!network_state(NetCost::Metered, false, false).downloads_wait);
+        assert!(!network_state(NetCost::Unmetered, true, false).downloads_wait);
+        assert_eq!(network_state(NetCost::Unknown, true, false).cost, "unknown");
+        // Reading the real connection never fails.
+        let _ = connection_cost();
+        // The setting's default asks.
+        assert!(NetConfig::default().ask_on_metered);
+    }
+
+    #[test]
+    fn search_row_is_always_ready() {
+        let row = search_row();
+        assert_eq!(row.status, "ready");
+        assert_eq!(row.progress, Some(100));
+        assert_eq!(pick(None), STARTER_ID);
+        assert_eq!(pick(Some(" ".into())), STARTER_ID);
+        assert_eq!(pick(Some("embed".into())), "embed");
+    }
+}

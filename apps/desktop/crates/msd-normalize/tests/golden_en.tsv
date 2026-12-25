@@ -1,0 +1,175 @@
+# input<TAB>expected normalized form, language=en
+Hello	hello
+HELLO	hello
+hello	hello
+World	world
+WORLD	world
+running	running
+runs	runs
+run	run
+caresses	caresses
+caress	caress
+ponies	ponies
+pony	pony
+cats	cats
+cat	cat
+feed	feed
+agreed	agreed
+plaster	plaster
+bled	bled
+motoring	motoring
+sing	sing
+conflated	conflated
+troubling	troubling
+sized	sized
+hopping	hopping
+tanned	tanned
+falling	falling
+hissing	hissing
+fizzed	fizzed
+failing	failing
+filing	filing
+happy	happy
+sky	sky
+economy	economy
+economic	economic
+economics	economics
+organization	organization
+organize	organize
+relational	relational
+condition	condition
+rational	rational
+vietnamization	vietnamization
+predication	predication
+operator	operator
+feudalism	feudalism
+decisiveness	decisiveness
+hopefulness	hopefulness
+callousness	callousness
+formaliti	formaliti
+sensitiviti	sensitiviti
+sensibiliti	sensibiliti
+triplicate	triplicate
+formative	formative
+electriciti	electriciti
+electrical	electrical
+hopeful	hopeful
+goodness	goodness
+revival	revival
+allowance	allowance
+inference	inference
+airliner	airliner
+gyroscopic	gyroscopic
+adjustable	adjustable
+defensible	defensible
+irritant	irritant
+replacement	replacement
+adjustment	adjustment
+dependent	dependent
+adoption	adoption
+homologou	homologou
+communism	communism
+activate	activate
+angulariti	angulariti
+homologous	homologous
+effective	effective
+bowdlerize	bowdlerize
+probate	probate
+rate	rate
+cease	cease
+controll	controll
+roll	roll
+A.I.	ai
+U.S.A.	usa
+EQ	eq
+ﬁ	fi
+3.5%	3p5
+3,5%	3p5
+1,000	1000
+1.000	1p000
+1,000,000	1000000
+The cost is 3.5%.	the cost is 3p5
+[Music] hello [Applause]	hello
+file	file
+price 12.50 dollars	price 12p50 dollars
+year 2024	year 2024
+Text Hello 0	text hello 0
+Text HELLO 1	text hello 1
+Text hello 2	text hello 2
+Text World 3	text world 3
+Text WORLD 4	text world 4
+Text running 5	text running 5
+Text runs 6	text runs 6
+Text run 7	text run 7
+Text caresses 8	text caresses 8
+Text caress 9	text caress 9
+Text ponies 10	text ponies 10
+Text pony 11	text pony 11
+Text cats 12	text cats 12
+Text cat 13	text cat 13
+Text feed 14	text feed 14
+Text agreed 15	text agreed 15
+Text plaster 16	text plaster 16
+Text bled 17	text bled 17
+Text motoring 18	text motoring 18
+Text sing 19	text sing 19
+Text conflated 20	text conflated 20
+Text troubling 21	text troubling 21
+Text sized 22	text sized 22
+Text hopping 23	text hopping 23
+Text tanned 24	text tanned 24
+Text falling 25	text falling 25
+Text hissing 26	text hissing 26
+Text fizzed 27	text fizzed 27
+Text failing 28	text failing 28
+Text filing 29	text filing 29
+Text happy 30	text happy 30
+Text sky 31	text sky 31
+Text economy 32	text economy 32
+Text economic 33	text economic 33
+Text economics 34	text economics 34
+Text organization 35	text organization 35
+Text organize 36	text organize 36
+Text relational 37	text relational 37
+Text condition 38	text condition 38
+Text rational 39	text rational 39
+Text vietnamization 40	text vietnamization 40
+Text predication 41	text predication 41
+Text operator 42	text operator 42
+Text feudalism 43	text feudalism 43
+Text decisiveness 44	text decisiveness 44
+Text hopefulness 45	text hopefulness 45
+Text callousness 46	text callousness 46
+Text formaliti 47	text formaliti 47
+Text sensitiviti 48	text sensitiviti 48
+Text sensibiliti 49	text sensibiliti 49
+Text triplicate 50	text triplicate 50
+Text formative 51	text formative 51
+Text electriciti 52	text electriciti 52
+Text electrical 53	text electrical 53
+Text hopeful 54	text hopeful 54
+Text goodness 55	text goodness 55
+Text revival 56	text revival 56
+Text allowance 57	text allowance 57
+Text inference 58	text inference 58
+Text airliner 59	text airliner 59
+Text gyroscopic 60	text gyroscopic 60
+Text adjustable 61	text adjustable 61
+Text defensible 62	text defensible 62
+Text irritant 63	text irritant 63
+Text replacement 64	text replacement 64
+Text adjustment 65	text adjustment 65
+Text dependent 66	text dependent 66
+Text adoption 67	text adoption 67
+Text homologou 68	text homologou 68
+Text communism 69	text communism 69
+Text activate 70	text activate 70
+Text angulariti 71	text angulariti 71
+Text homologous 72	text homologous 72
+Text effective 73	text effective 73
+Text bowdlerize 74	text bowdlerize 74
+Text probate 75	text probate 75
+Text rate 76	text rate 76
+Text cease 77	text cease 77
+Text controll 78	text controll 78
+Text roll 79	text roll 79

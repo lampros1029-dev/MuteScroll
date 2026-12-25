@@ -1,0 +1,6 @@
+[build]
+# Repo lives on D:; keep artifacts on C: as the plan requires.
+target-dir = "C:\\msd-target"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

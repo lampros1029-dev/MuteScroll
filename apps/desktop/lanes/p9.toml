@@ -1,0 +1,2 @@
+[l9]
+owns = ["installer/**", "scripts/sign.ps1", "scripts/verify-signatures.ps1"]

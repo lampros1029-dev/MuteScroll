@@ -1,0 +1,66 @@
+/*
+ * Page-level rules for MuteScroll Desktop. Everything on screens uses theme
+ * tokens; the two raw values below are the pre-paint page colours, the same
+ * as --color-background-body, so the window never flashes white before the
+ * root Theme puts the tokens on <html> (ULTRAPLAN 6.1).
+ */
+:root {
+  background-color: #f6f2ea;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    background-color: #14130f;
+  }
+}
+
+:root[data-theme="dark"] {
+  background-color: #14130f;
+}
+
+:root[data-astryx-theme] {
+  background-color: var(--color-background-body);
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+/* The middle bar of the mark breathes on the splash; static under reduced motion. */
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-astryx-reduced-motion]) .ms-mark-breath {
+    animation: ms-mark-breath var(--duration-slow, 975ms) var(--ease-standard, ease-in-out) infinite alternate;
+    transform-box: fill-box;
+    transform-origin: left center;
+  }
+}
+
+@keyframes ms-mark-breath {
+  from {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+  to {
+    opacity: 0.55;
+    transform: scaleX(0.82);
+  }
+}
+
+/*
+ * List rows take focus on the row (focus-within). The list clips the row's sides, so the ring
+ * is drawn inside the row and all four sides show (6.11).
+ */
+:root .astryx-list-item:focus-within {
+  outline-offset: calc(-1 * var(--focus-outline-width, 3px));
+}
+
+/* Greek column headers are long: let them break at syllables, not mid-letter. */
+:root:lang(el) th,
+:root:lang(el) [role="columnheader"] {
+  hyphens: auto;
+  overflow-wrap: normal;
+  word-break: normal;
+}

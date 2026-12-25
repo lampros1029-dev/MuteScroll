@@ -1,0 +1,39 @@
+{
+  "manifest_version": "0.3",
+  "name": "mutescroll-library",
+  "display_name": "MuteScroll Desktop",
+  "version": "0.1.0",
+  "description": "Search your MuteScroll transcript libraries on this computer and cite timestamps.",
+  "long_description": "Connects Claude to the transcript libraries in MuteScroll Desktop on this PC. Search returns short timestamped excerpts with links; fetch and read_transcript return more context; ask writes a short answer with the local model on this PC. The transcripts stay on this PC. MuteScroll Desktop must be installed.",
+  "author": {
+    "name": "MuteScroll",
+    "url": "https://mutescroll.xyz/desktop"
+  },
+  "homepage": "https://mutescroll.xyz/desktop",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "icon": "icon.png",
+  "server": {
+    "type": "binary",
+    "entry_point": "server/mutescroll-desktop-mcp.exe",
+    "mcp_config": {
+      "command": "${__dirname}/server/mutescroll-desktop-mcp.exe",
+      "args": ["stdio", "--managed-by=mutescroll-desktop"]
+    }
+  },
+  "tools": [
+    { "name": "search", "description": "Search the user's MuteScroll transcript libraries on this computer. Returns short timestamped excerpts with links." },
+    { "name": "fetch", "description": "Get the passage for an id from search, with surrounding context and its timestamp link." },
+    { "name": "read_transcript", "description": "Read a transcript in order from a start time, with timestamps." },
+    { "name": "list_libraries", "description": "List the transcript libraries the user shares with assistants." },
+    { "name": "list_transcripts", "description": "List transcripts in the shared libraries." },
+    { "name": "ask", "description": "Ask the local model in MuteScroll Desktop a question about the user's transcripts, with timestamp citations." }
+  ],
+  "prompts": [
+    { "name": "cite_answer", "description": "Answer a question from the user's transcripts with citations.", "arguments": ["question"], "text": "Answer this question from my MuteScroll transcripts: ${arguments.question}. Call the search tool first and cite timestamps." },
+    { "name": "transcript_brief", "description": "Brief of one transcript.", "arguments": ["transcript_id"], "text": "Write a short brief of the MuteScroll transcript ${arguments.transcript_id}. Call read_transcript first." },
+    { "name": "compare_views", "description": "Compare what the transcripts say about a topic.", "arguments": ["topic"], "text": "Compare what my MuteScroll transcripts say about ${arguments.topic}. Call search first and cite timestamps." }
+  ],
+  "compatibility": {
+    "platforms": ["win32"]
+  }
+}

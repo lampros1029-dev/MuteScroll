@@ -1,0 +1,61 @@
+[package]
+name = "msd-app"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "MuteScrollDesktop"
+path = "src/main.rs"
+
+[features]
+default = ["services"]
+# Startup contract: `msd_runtime::start_models`/`shutdown` (lane L2) and
+# `crate::mcp_host::start`/`stop` (lane L4). Build with `--no-default-features` to test the
+# shell before those land.
+services = []
+
+[build-dependencies]
+tauri-build = { workspace = true }
+
+[dependencies]
+msd-engine = { path = "../crates/msd-engine" }
+msd-index = { path = "../crates/msd-index" }
+msd-types = { path = "../crates/msd-types" }
+msd-diag = { path = "../crates/msd-diag" }
+msd-hw = { path = "../crates/msd-hw" }
+msd-llm = { path = "../crates/msd-llm" }
+msd-bridge = { path = "../crates/msd-bridge" }
+msd-mcp = { path = "../crates/msd-mcp" }
+msd-components = { path = "../crates/msd-components" }
+msd-clientcfg = { path = "../crates/msd-clientcfg" }
+msd-export = { path = "../crates/msd-export" }
+msd-runtime = { path = "../crates/msd-runtime" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tauri = { workspace = true, features = ["tray-icon"] }
+tauri-plugin-dialog = { workspace = true }
+tauri-plugin-notification = { workspace = true }
+tauri-plugin-opener = { workspace = true }
+tauri-plugin-single-instance = { workspace = true }
+tauri-plugin-deep-link = { workspace = true }
+tauri-plugin-updater = { workspace = true }
+# Group SH (wave 3): signed manifest, rollout bucket, update feed and start self-test. All are
+# already in Cargo.lock through tauri-plugin-updater, msd-components and wry (no new downloads).
+minisign-verify = "=0.3.2"
+semver = "=1.0.28"
+getrandom = "=0.3.4"
+sha2 = { workspace = true }
+reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "rustls-no-provider", "system-proxy"] }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
+
+[dev-dependencies]
+# Throw-away manifest keys made in memory at test time (never the product key, D16).
+manifest-sign = { path = "../tools/manifest-sign" }
+# Small SQLite catalogs in the Repair tests (already in Cargo.lock through msd-engine).
+rusqlite = { workspace = true }
