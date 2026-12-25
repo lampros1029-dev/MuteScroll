@@ -116,6 +116,10 @@ impl LaunchPlan {
                 push(&mut a, "--reasoning-budget", "0".into());
                 a.push("--no-mmproj".into());
                 a.push("--cache-prompt".into());
+                // The slot itself keeps the last conversation, so a follow-up question stays fast.
+                // Without this limit the server also keeps every earlier prompt in memory: about
+                // 130 MB per question, up to 8 GB (measured on b13465, 25 Dec 2026).
+                push(&mut a, "--cache-ram", "0".into());
                 if let Some(b) = self.batch {
                     push(&mut a, "-b", b.to_string());
                 }
@@ -136,8 +140,13 @@ impl LaunchPlan {
             ServerRole::Rerank => {
                 a.push("--rerank".into());
                 push(&mut a, "-c", self.ctx.to_string());
-                push(&mut a, "-ub", "1024".into());
+                // One question with one passage must fit one physical batch.
+                push(&mut a, "-b", self.ctx.to_string());
+                push(&mut a, "-ub", self.ctx.to_string());
                 push(&mut a, "-np", "1".into());
+                // Nothing to reuse between passages; without these it keeps up to 8 GB of states.
+                a.push("--no-cache-prompt".into());
+                push(&mut a, "--cache-ram", "0".into());
             }
         }
         if let Some(ub) = self.ubatch {
@@ -242,6 +251,12 @@ mod tests {
         assert!(args.contains(&"--no-mmproj".to_string()));
         assert!(args.contains(&"--no-webui".to_string()));
         assert!(!args.contains(&"--embeddings".to_string()));
+        assert!(args.contains(&"--cache-prompt".to_string()));
+        assert_eq!(
+            value(&args, "--cache-ram"),
+            Some("0"),
+            "old prompts must not pile up in memory"
+        );
         assert_eq!(value(&args, "-b"), None, "the GPU keeps the default batch");
         assert!(loopback_only(value(&args, "--host").unwrap()));
         assert!(!loopback_only("0.0.0.0"));
@@ -299,6 +314,20 @@ mod tests {
         assert_eq!(value(&args, "-np"), Some("1"));
         assert_eq!(value(&args, "-dev"), Some("none"));
         assert!(!args.contains(&"--jinja".to_string()));
+    }
+
+    #[test]
+    fn the_reranker_reads_a_pair_in_one_batch_and_keeps_no_states() {
+        let mut p = plan(ServerRole::Rerank, Device::Cpu);
+        p.ctx = 2048;
+        let args = p.args();
+        assert!(args.contains(&"--rerank".to_string()));
+        assert!(args.contains(&"--no-cache-prompt".to_string()));
+        assert_eq!(value(&args, "--cache-ram"), Some("0"));
+        assert_eq!(value(&args, "-b"), Some("2048"));
+        assert_eq!(value(&args, "-ub"), Some("2048"));
+        assert_eq!(value(&args, "-dev"), Some("none"));
+        assert!(!args.contains(&"--embeddings".to_string()));
     }
 
     #[test]

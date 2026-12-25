@@ -422,6 +422,44 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
     let summary = !args.shared_only
         && (args.summary || (!question.is_empty() && is_summary_intent(&question)));
 
+    // A Stop works from here on, also while the passages are still being looked up.
+    let cancel = CancelToken::new();
+    let _known = env.gate.announce(&request_id, &cancel);
+    let stopped = || {
+        let done = ChatDone {
+            request_id: request_id.clone(),
+            kind: if summary { "summary" } else { "answer" }.into(),
+            status: "stopped".into(),
+            language: lang.code().into(),
+            chatbot_id: profile.id.clone(),
+            ..ChatDone::default()
+        }
+        .finish_fields();
+        sink.emit(EVENT_DONE, to_value(&done));
+        done
+    };
+
+    let previous = history.last().map(|turn| turn.question.clone());
+    // The reranker reads first, without the lock, so the rest of the app goes on meanwhile.
+    if !summary {
+        let job = env.engine.lock().ok().and_then(|guard| {
+            guard.answer_rerank_job(
+                &question,
+                previous.as_deref(),
+                libraries.clone(),
+                args.transcript_id.as_deref(),
+                tier.code(),
+                args.shared_only,
+            )
+        });
+        if let Some(job) = job {
+            job.run();
+            if cancel.is_cancelled() {
+                return stopped();
+            }
+        }
+    }
+
     // Retrieval (engine lock held only here).
     let plan = {
         let guard = match env.engine.lock() {
@@ -480,7 +518,6 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
                 ),
             }
         } else {
-            let previous = history.last().map(|turn| turn.question.clone());
             let ctx = guard.answer_context(
                 &question,
                 previous.as_deref(),
@@ -499,7 +536,6 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
     let mut done = match plan {
         Plan::Done(done) => done,
         plan => {
-            let cancel = CancelToken::new();
             let queued_text = match lang {
                 Lang::En => "Waiting for the previous answer to finish.",
                 Lang::El => "Περιμένει να τελειώσει η προηγούμενη απάντηση.",
@@ -519,17 +555,7 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
                 )
             };
             let Some(_slot) = env.gate.enter(&request_id, &cancel, &mut on_queued) else {
-                let done = ChatDone {
-                    request_id: request_id.clone(),
-                    kind: if summary { "summary" } else { "answer" }.into(),
-                    status: "stopped".into(),
-                    language: lang.code().into(),
-                    chatbot_id: profile.id.clone(),
-                    ..ChatDone::default()
-                }
-                .finish_fields();
-                sink.emit(EVENT_DONE, to_value(&done));
-                return done;
+                return stopped();
             };
             let _embed_pause = EmbedPause::for_engine(env.engine);
             let mut on_event = |event: Event<'_>| match event {
@@ -1120,6 +1146,50 @@ mod tests {
             bench_prompt_speed(&msd_hw::bench::BenchFile::default()),
             None
         );
+    }
+
+    /// Someone presses Stop while the reranker reads the passages.
+    struct StoppedWhileReading(Arc<GenerationGate>);
+    impl msd_types::Reranker for StoppedWhileReading {
+        fn model_id(&self) -> String {
+            "slow".into()
+        }
+        fn rerank(&self, _: &str, passages: &[String]) -> Result<Vec<f32>, String> {
+            assert!(self.0.stop(Some("r1")), "the question is known already");
+            Ok(vec![0.0; passages.len()])
+        }
+    }
+
+    #[test]
+    fn stop_reaches_a_question_whose_passages_are_still_being_read() {
+        let fake = Arc::new(FakeChatModel::new("m", 4096).with_replies(["Made up."]));
+        let (_, store, model) = setup(Some(fake.clone()));
+        let gate = Arc::new(GenerationGate::default());
+        let reranker: Arc<dyn msd_types::Reranker> =
+            Arc::new(StoppedWhileReading(Arc::clone(&gate)));
+        let mut engine = Engine::new_with(msd_engine::EngineOptions {
+            embedder: Arc::new(|| None),
+            reranker: Arc::new(move || Some(Arc::clone(&reranker))),
+            embed_worker: false,
+            ..Default::default()
+        })
+        .unwrap();
+        engine.import_bytes("talk.txt", talk().as_bytes()).unwrap();
+        let engine = Mutex::new(engine);
+        let env = AskEnv {
+            engine: &engine,
+            catalog: Some(&store),
+            model,
+            gate: &gate,
+            limits: None,
+        };
+        let sink = Collect::default();
+        let done = run_ask(&env, args("What is the price per seat?", "r1"), &sink);
+        assert_eq!(done.status, "stopped");
+        assert_eq!(sink.names(), vec![EVENT_DONE.to_string()]);
+        assert_eq!(fake.call_count(), 0);
+        assert!(list_turns(&store.lock().unwrap(), None).unwrap().is_empty());
+        assert!(!gate.stop(Some("r1")), "forgotten once it is over");
     }
 
     #[test]

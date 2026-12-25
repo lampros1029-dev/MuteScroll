@@ -26,6 +26,20 @@ pub trait Embedder: Send + Sync {
 pub trait Reranker: Send + Sync {
     fn model_id(&self) -> String;
     fn rerank(&self, query: &str, passages: &[String]) -> Result<Vec<f32>, String>;
+    /// How many passages it can read in reasonable time on this PC.
+    fn max_passages(&self) -> usize {
+        usize::MAX
+    }
+    /// The scores it can give without making anyone wait. A search asks for these while it holds
+    /// the library, so a reranker that talks to a server answers from memory only, with `None`
+    /// for a passage it has not read.
+    fn ready_scores(&self, query: &str, passages: &[String]) -> Result<Vec<Option<f32>>, String> {
+        Ok(self
+            .rerank(query, passages)?
+            .into_iter()
+            .map(Some)
+            .collect())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -54,8 +54,8 @@ host rules as `apps/web/src/lib/seek-url.ts`; `reader`: `mutescroll-desktop://op
 
 | Call | Returns |
 |---|---|
-| `get_passage(chunk_id, PassageWindow)` | `Result<Passage, String>`: whole segments around the chunk, ±`context_seconds` (default 45) within `token_budget` (default 600 estimated tokens). Stale id → `Err("This passage id is no longer valid. Run search again.")`. Use for MCP `fetch`. |
-| `retrieve_for_answer(question, &AnswerScope)` | `Result<AnswerContext, String>`: numbered `AnswerSource`s (windows of one transcript merged when they overlap or sit within 30 s), `confidence`, `refuse` (true at `none`: refuse without calling the model), `closest` (up to 3, for "Show closest passages anyway"; never send them to the model). A short follow-up (≤ 6 content words, or a deictic word) is searched with `previous_question` prepended (`retrieval_query`). |
+| `get_passage(chunk_id, PassageWindow)` | `Result<Passage, String>`: whole segments around the chunk, ±`context_seconds` (default 45) within `token_budget` (default 600 estimated tokens). Stale id → `Err("This passage id is no longer valid. Run search again.")`. A paragraph longer than a chunk is cut to the sentences around the hit. |
+| `retrieve_for_answer(question, &AnswerScope)` | `Result<AnswerContext, String>`: numbered `AnswerSource`s (windows of one transcript merged when they overlap or sit within 30 s, at most 3 hits each; best hit first), `confidence`, `refuse` (true at `none`: refuse without calling the model), `closest` (up to 3, for "Show closest passages anyway"; never send them to the model). A short follow-up (≤ 6 content words, or a deictic word) is searched with `previous_question` prepended (`retrieval_query`). |
 | `all_chunks(transcript_id)` | `Result<Vec<Passage>, String>`: every chunk in order with its own lines (summaries, D34). |
 | `pause_embedding(reason)` | `PauseReason::{Answer, SafeMode, Battery, User}`; `pause_embedding(true/false)` still works and means `Answer`. Embedding runs only when no reason is left (`resume_embedding(reason)`, `embedding_pause_reasons()`, `embedding_paused()`, `EngineStats.pause_reasons`). |
 

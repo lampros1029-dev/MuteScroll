@@ -7,6 +7,10 @@ use msd_types::{CanonicalSegment, RetrieveHit};
 
 pub const CONTEXT_SECONDS: u64 = 45;
 pub const MERGE_GAP_MS: u64 = 30_000;
+/// Hits in one merged window. A question about one transcript can bring sixteen hits from it; in
+/// one source they would be read in the talk's order and cut at the token budget, the best hit
+/// too when it was said last.
+pub const MERGE_HITS: usize = 3;
 /// Untimed imports extend by paragraphs instead of seconds.
 pub const UNTIMED_NEIGHBOURS: usize = 2;
 
@@ -126,8 +130,8 @@ pub struct RankedWindow {
     pub hits: Vec<usize>,
 }
 
-/// Merge windows of the same transcript that overlap or sit within 30 s. The merged window keeps
-/// the position of its best-ranked member.
+/// Merge windows of the same transcript that overlap or sit within 30 s, up to [`MERGE_HITS`]
+/// hits each. The merged window keeps the position of its best-ranked member.
 pub fn merge_windows(mut windows: Vec<RankedWindow>) -> Vec<RankedWindow> {
     // A merge can bridge two earlier windows; repeat until nothing changes.
     loop {
@@ -142,10 +146,11 @@ pub fn merge_windows(mut windows: Vec<RankedWindow>) -> Vec<RankedWindow> {
 fn merge_once(windows: Vec<RankedWindow>) -> Vec<RankedWindow> {
     let mut out: Vec<RankedWindow> = Vec::new();
     for window in windows {
-        if let Some(existing) = out
-            .iter_mut()
-            .find(|e| e.transcript_id == window.transcript_id && close(e, &window))
-        {
+        if let Some(existing) = out.iter_mut().find(|e| {
+            e.transcript_id == window.transcript_id
+                && e.hits.len() + window.hits.len() <= MERGE_HITS
+                && close(e, &window)
+        }) {
             existing.window.from = existing.window.from.min(window.window.from);
             existing.window.to = existing.window.to.max(window.window.to);
             existing.start_ms = min_opt(existing.start_ms, window.start_ms);
@@ -303,5 +308,13 @@ mod tests {
         assert_eq!(merged[0].window, Window { from: 10, to: 16 });
         assert_eq!(merged[0].hits, vec![0, 2]);
         assert_eq!(merged[1].transcript_id, "b");
+        // Many hits side by side: the three best stay together, the rest follow in rank order.
+        let merged = merge_windows(
+            (0..7)
+                .map(|i| w("a", 20 - i, 20 - i, 200_000, 210_000, i as usize))
+                .collect(),
+        );
+        let hits: Vec<_> = merged.iter().map(|m| m.hits.clone()).collect();
+        assert_eq!(hits, vec![vec![0, 1, 2], vec![3, 4, 5], vec![6]]);
     }
 }

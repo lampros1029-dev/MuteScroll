@@ -45,6 +45,7 @@ impl CancelToken {
 struct Registry {
     running: Option<(String, CancelToken)>,
     queued: Vec<(String, CancelToken)>,
+    announced: Vec<(String, CancelToken)>,
 }
 
 /// Serializes generations: the local model has one slot (`-np 1`).
@@ -74,6 +75,25 @@ impl Drop for GateGuard<'_> {
     }
 }
 
+/// A request known to [`GenerationGate::stop`] before it asks for the slot.
+pub struct Announced<'a> {
+    gate: &'a GenerationGate,
+    request_id: String,
+}
+
+impl Drop for Announced<'_> {
+    fn drop(&mut self) {
+        let mut registry = self.gate.registry();
+        if let Some(at) = registry
+            .announced
+            .iter()
+            .position(|(id, _)| *id == self.request_id)
+        {
+            registry.announced.remove(at);
+        }
+    }
+}
+
 impl GenerationGate {
     /// The process-wide gate used by the app's Ask, summaries and the MCP `ask` tool.
     pub fn global() -> &'static GenerationGate {
@@ -85,6 +105,18 @@ impl GenerationGate {
         self.registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Let a Stop reach a request whose passages are still being looked up: it is known here
+    /// until the returned value is dropped.
+    pub fn announce(&self, request_id: &str, cancel: &CancelToken) -> Announced<'_> {
+        self.registry()
+            .announced
+            .push((request_id.to_string(), cancel.clone()));
+        Announced {
+            gate: self,
+            request_id: request_id.to_string(),
+        }
     }
 
     /// Wait for the slot. `on_queued` runs once when another generation is still running.
@@ -134,7 +166,8 @@ impl GenerationGate {
         })
     }
 
-    /// Stop one request (running or queued), or the running one when `request_id` is `None`.
+    /// Stop one request (running, queued or announced), or the running one when `request_id` is
+    /// `None`.
     pub fn stop(&self, request_id: Option<&str>) -> bool {
         let registry = self.registry();
         let mut stopped = false;
@@ -145,7 +178,7 @@ impl GenerationGate {
             }
         }
         if let Some(wanted) = request_id {
-            for (id, token) in &registry.queued {
+            for (id, token) in registry.queued.iter().chain(&registry.announced) {
                 if id == wanted {
                     token.cancel();
                     stopped = true;
@@ -179,6 +212,20 @@ mod tests {
         token.cancel();
         assert!(copy.is_cancelled());
         assert!(copy.is_stopped());
+    }
+
+    #[test]
+    fn a_stop_reaches_a_request_that_has_not_asked_for_the_slot_yet() {
+        let gate = GenerationGate::default();
+        let cancel = CancelToken::new();
+        let known = gate.announce("a", &cancel);
+        assert!(!gate.stop(Some("b")));
+        assert!(!gate.stop(None), "nothing runs yet");
+        assert!(!cancel.is_cancelled());
+        assert!(gate.stop(Some("a")));
+        assert!(gate.enter("a", &cancel, &mut || {}).is_none());
+        drop(known);
+        assert!(!gate.stop(Some("a")), "forgotten once it is over");
     }
 
     #[test]

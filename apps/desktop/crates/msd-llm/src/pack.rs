@@ -1,6 +1,6 @@
 //! Packing sources into the token budget (ULTRAPLAN §4.5): passages in rank order; each whole
-//! window if it fits, else shrink back toward the hit lines; stop at the budget; never cut a
-//! sentence in the middle. Packed sources are renumbered 1..n.
+//! window if it fits, else shrink back toward the hit lines, then to the best hit's own; stop at
+//! the budget; never cut a sentence in the middle. Packed sources are renumbered 1..n.
 
 use msd_types::api::AnswerSource;
 
@@ -49,9 +49,10 @@ pub fn pack_sources(
         let n = packed.len() as u32 + 1;
         let remaining = budget_tokens.saturating_sub(used);
         let mut candidates = vec![source.text.clone()];
-        let quote = source.quote.trim();
-        if !quote.is_empty() && quote != source.text.trim() {
-            candidates.push(quote.to_string());
+        for smaller in [source.quote.trim(), source.best_quote.trim()] {
+            if !smaller.is_empty() && candidates.last().is_some_and(|c| c.trim() != smaller) {
+                candidates.push(smaller.to_string());
+            }
         }
         let mut chosen: Option<(AnswerSource, u32)> = None;
         for text in &candidates {
@@ -63,13 +64,8 @@ pub fn pack_sources(
             }
         }
         if chosen.is_none() {
-            // Keep whole leading sentences of the hit lines that still fit.
-            let base = if quote.is_empty() {
-                source.text.as_str()
-            } else {
-                quote
-            };
-            let sentences = split_sentences(base);
+            // Keep whole leading sentences of the smallest part that still fit.
+            let sentences = split_sentences(candidates.last().map_or("", String::as_str));
             let mut best: Option<(AnswerSource, u32)> = None;
             for take in 1..=sentences.len() {
                 let text = sentences[..take].join(" ");
@@ -146,6 +142,29 @@ mod tests {
         let packed = pack_sources(&sources, tight, 4, &estimate_tokens);
         assert_eq!(packed[0].text, "The hit sentence. And a second one.");
         assert!(packed[0].text.ends_with('.'));
+    }
+
+    #[test]
+    fn a_source_of_several_hits_shrinks_to_the_best_one_wherever_it_was_said() {
+        let best = "[24:10] The price went up to 3.20 euros. Nobody expected that.";
+        let quote = format!("{}\n{best}", "[23:00] Something about bread. ".repeat(30));
+        let source = AnswerSource {
+            best_quote: best.into(),
+            ..src(1, &format!("Before.\n{quote}\nAfter."), &quote)
+        };
+        let whole = estimate_tokens(&source_block(&with_text(&source, 1, &quote)));
+        let packed = pack_sources(std::slice::from_ref(&source), whole, 4, &estimate_tokens);
+        assert_eq!(packed[0].text, quote);
+        let packed = pack_sources(
+            std::slice::from_ref(&source),
+            whole - 1,
+            4,
+            &estimate_tokens,
+        );
+        assert_eq!(packed[0].text, best);
+        let tight = estimate_tokens(&source_block(&with_text(&source, 1, best))) - 1;
+        let packed = pack_sources(std::slice::from_ref(&source), tight, 4, &estimate_tokens);
+        assert_eq!(packed[0].text, "[24:10] The price went up to 3.20 euros.");
     }
 
     #[test]

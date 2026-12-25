@@ -1,13 +1,13 @@
 //! Citations, snippets and passages. Display text is always verbatim from the database; only
 //! labels (`[12:34]`, `Speaker N:`) are added.
 
-use msd_index::chunk::estimate_tokens;
+use msd_index::chunk::{estimate_tokens, long_segment_pieces};
 use msd_index::{ChunkRow, SqliteStore};
 use msd_retrieve::expand::{expand_window, merge_windows, RankedWindow, Window, WindowParams};
 use msd_retrieve::snippet::query_biased_snippet;
 use msd_retrieve::{citation_line, citation_link, in_app_seek, segment_label};
 use msd_types::api::{AnswerSource, Passage, SearchHit, Segment};
-use msd_types::CanonicalSegment;
+use msd_types::{CanonicalSegment, IndexedChunk, TimeQuality};
 
 use crate::engine::{Candidate, PassageWindow};
 
@@ -106,7 +106,7 @@ pub(crate) fn search_hit_from_candidate(
         open_url: in_app_seek(&chunk.transcript_id, start_ms),
         speakers: chunk.speakers.clone(),
         language: row.language.clone(),
-        score: candidate.ce.map(f64::from).unwrap_or(candidate.rrf),
+        score: candidate.score,
         term_coverage: candidate.coverage,
         bm25_rank: candidate.bm25_rank,
         dense_rank: candidate.dense_rank,
@@ -205,16 +205,218 @@ fn window_for(
     ))
 }
 
-/// Build the passage for `[from, to]` of one transcript; `hit_ranges` mark the quoted lines.
-fn passage_from_range(
-    store: &SqliteStore,
+/// One line of a passage: a segment, or the part of an over-long one that a hit is about.
+struct PassageLine {
+    segment: CanonicalSegment,
+    /// The hits' own words in this line, each with its own time (empty for context lines).
+    quotes: Vec<CanonicalSegment>,
+    /// The ranks of those hits.
+    hits: Vec<usize>,
+    /// The line holds the beginning of its segment, and the end of it.
+    starts: bool,
+    ends: bool,
+}
+
+/// The run of consecutive `pieces` of segment `idx` that `chunk` is made of: the longest one in
+/// its text, at the edge of the segment where the chunk goes on in the neighbouring one, and
+/// nearest to the chunk's own time when the same words are said twice.
+fn run_in_chunk(
+    pieces: &[String],
+    idx: u32,
+    chunk: &IndexedChunk,
+    time_at: &dyn Fn(usize) -> Option<u64>,
+) -> Option<(usize, usize)> {
+    let last = pieces.len().checked_sub(1)?;
+    let mut best: Option<(usize, usize, usize, u64)> = None;
+    for from in 0..=last {
+        if from > 0 && chunk.seg_from < idx {
+            break;
+        }
+        if !chunk.text.contains(pieces[from].as_str()) {
+            continue;
+        }
+        let mut text = pieces[from].clone();
+        let mut to = from;
+        while to < last {
+            let longer = format!("{text} {}", pieces[to + 1]);
+            if !chunk.text.contains(&longer) {
+                break;
+            }
+            text = longer;
+            to += 1;
+        }
+        if to < last && chunk.seg_to > idx {
+            continue;
+        }
+        let away = match (time_at(from), chunk.start_ms) {
+            (Some(at), Some(start)) if chunk.seg_from == idx => at.abs_diff(start),
+            _ => 0,
+        };
+        if best.is_none_or(|(_, _, len, off)| text.len() > len || (text.len() == len && away < off))
+        {
+            best = Some((from, to, text.len(), away));
+        }
+    }
+    best.map(|(from, to, _, _)| (from, to))
+}
+
+/// The lines of a passage around its `hits` (rank and row, best first). A segment longer than a
+/// chunk (a transcript pasted as one paragraph) is cut to one line per hit: the hit's sentences
+/// and, up to `token_budget` tokens, the ones around it that belong to none of the transcript's
+/// other hits (`all`). Without this the passage would be the whole talk.
+fn passage_lines(
+    segments: Vec<CanonicalSegment>,
+    hits: &[(usize, &ChunkRow)],
+    all: &[&ChunkRow],
+    language: Option<&str>,
+    token_budget: u32,
+) -> Vec<PassageLine> {
+    let holds = |row: &ChunkRow, idx: u32| idx >= row.chunk.seg_from && idx <= row.chunk.seg_to;
+    let mut out = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let here: Vec<(usize, &ChunkRow)> = hits
+            .iter()
+            .copied()
+            .filter(|(_, row)| holds(row, segment.idx))
+            .collect();
+        let Some(pieces) = long_segment_pieces(&segment.text, language) else {
+            let quotes = if here.is_empty() {
+                Vec::new()
+            } else {
+                vec![segment.clone()]
+            };
+            out.push(PassageLine {
+                segment,
+                quotes,
+                hits: here.iter().map(|(rank, _)| *rank).collect(),
+                starts: true,
+                ends: true,
+            });
+            continue;
+        };
+        let last = pieces.len() - 1;
+        let sizes: Vec<u32> = pieces
+            .iter()
+            .map(|p| estimate_tokens(p, language))
+            .collect();
+        let chars: Vec<usize> = pieces.iter().map(|p| p.chars().count()).collect();
+        let total: usize = chars.iter().sum::<usize>().max(1);
+        // The time of a sentence inside a long segment is its share of the segment, as in the
+        // chunker.
+        let time_at = |piece: usize| match (segment.start_ms, segment.end_ms) {
+            (Some(start), Some(end)) if end > start => {
+                let share = chars[..piece].iter().sum::<usize>() as f64 / total as f64;
+                Some(start + (share * (end - start) as f64).round() as u64)
+            }
+            _ => None,
+        };
+        let cut = |from: usize, to: usize| {
+            let text = pieces[from..=to].join(" ");
+            let timed = time_at(from);
+            CanonicalSegment {
+                idx: segment.idx,
+                start_ms: timed.or(segment.start_ms),
+                end_ms: time_at(to + 1).or(segment.end_ms),
+                speaker: segment.speaker.clone(),
+                time_quality: if timed.is_some() {
+                    TimeQuality::Interpolated
+                } else {
+                    segment.time_quality
+                },
+                uncertain: segment
+                    .uncertain
+                    .iter()
+                    .filter(|span| text.contains(&span.text))
+                    .cloned()
+                    .collect(),
+                text,
+            }
+        };
+
+        let mut taken = vec![false; pieces.len()];
+        for row in all.iter().filter(|row| holds(row, segment.idx)) {
+            if let Some((from, to)) = run_in_chunk(&pieces, segment.idx, &row.chunk, &time_at) {
+                taken[from..=to].fill(true);
+            }
+        }
+        // (the hit's sentences, the line around them, the ranks)
+        type Run = ((usize, usize), (usize, usize), Vec<usize>);
+        let mut runs: Vec<Run> = Vec::new();
+        for (rank, row) in &here {
+            if let Some(core) = run_in_chunk(&pieces, segment.idx, &row.chunk, &time_at) {
+                match runs.iter_mut().find(|(known, _, _)| *known == core) {
+                    Some((_, _, ranks)) => ranks.push(*rank),
+                    None => runs.push((core, core, vec![*rank])),
+                }
+            }
+        }
+        // Only context: its beginning is enough.
+        let context_only = runs.is_empty();
+        if context_only {
+            runs.push(((0, 0), (0, 0), Vec::new()));
+        }
+        for (_, (from, to), _) in &mut runs {
+            let mut used: u32 = sizes[*from..=*to].iter().sum();
+            loop {
+                let before = used;
+                if *to < last && !taken[*to + 1] && used + sizes[*to + 1] <= token_budget {
+                    *to += 1;
+                    taken[*to] = true;
+                    used += sizes[*to];
+                }
+                if *from > 0 && !taken[*from - 1] && used + sizes[*from - 1] <= token_budget {
+                    *from -= 1;
+                    taken[*from] = true;
+                    used += sizes[*from];
+                }
+                if used == before {
+                    break;
+                }
+            }
+        }
+        runs.sort_by_key(|(_, (from, _), _)| *from);
+        for (core, (from, to), ranks) in runs {
+            out.push(PassageLine {
+                segment: cut(from, to),
+                quotes: if context_only {
+                    Vec::new()
+                } else {
+                    vec![cut(core.0, core.1)]
+                },
+                hits: ranks,
+                starts: from == 0,
+                ends: to == last,
+            });
+        }
+    }
+    out
+}
+
+/// The lines in groups that read on without a gap, best hit first; each group is one passage.
+/// Ordinary segments always form one group. Groups that hold no hit are left out.
+fn without_gaps(lines: Vec<PassageLine>) -> Vec<Vec<PassageLine>> {
+    let mut groups: Vec<Vec<PassageLine>> = Vec::new();
+    for line in lines {
+        match groups.last_mut() {
+            Some(group) if line.starts && group.last().is_some_and(|l| l.ends) => group.push(line),
+            _ => groups.push(vec![line]),
+        }
+    }
+    let best = |group: &Vec<PassageLine>| group.iter().flat_map(|l| l.hits.iter().copied()).min();
+    groups.retain(|group| best(group).is_some());
+    groups.sort_by_key(best);
+    groups
+}
+
+/// The passage made of `lines`, from the transcript of `row`.
+fn passage_of(
+    lines: &[PassageLine],
     row: &ChunkRow,
+    ids: Vec<String>,
     range: Window,
-    ids: &[String],
-    hit_ranges: &[(u32, u32)],
     score: f64,
-) -> Result<Passage, String> {
-    let segments = store.segments_range(&row.chunk.transcript_id, Some((range.from, range.to)))?;
+) -> Passage {
+    let segments: Vec<&CanonicalSegment> = lines.iter().map(|l| &l.segment).collect();
     let last_end = segments.iter().rev().find_map(|s| s.end_ms.or(s.start_ms));
     let total = total_seconds(row.duration_s, last_end);
     let start_ms = segments.iter().find_map(|s| s.start_ms);
@@ -232,7 +434,6 @@ fn passage_from_range(
         &row.chunk.transcript_id,
         start_ms,
     );
-    let in_hit = |idx: u32| hit_ranges.iter().any(|(a, b)| idx >= *a && idx <= *b);
     let mut speakers: Vec<String> = Vec::new();
     for segment in &segments {
         if let Some(speaker) = &segment.speaker {
@@ -246,12 +447,17 @@ fn passage_from_range(
         .map(|s| segment_line(s, total))
         .collect::<Vec<_>>()
         .join("\n");
-    let quote = segments
-        .iter()
-        .filter(|s| in_hit(s.idx))
-        .map(|s| segment_line(s, total))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let quoted = |of: &dyn Fn(&PassageLine) -> bool| {
+        lines
+            .iter()
+            .filter(|line| of(line))
+            .flat_map(|line| line.quotes.iter().map(|q| segment_line(q, total)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let best = lines.iter().flat_map(|l| l.hits.iter().copied()).min();
+    let quote = quoted(&|_| true);
+    let best_quote = quoted(&|line| best.is_some_and(|rank| line.hits.contains(&rank)));
     let mut uncertain_words: Vec<String> = Vec::new();
     for span in segments.iter().flat_map(|s| s.uncertain.iter()) {
         if !uncertain_words.contains(&span.text) {
@@ -261,8 +467,8 @@ fn passage_from_range(
     let injection_flag = segments
         .iter()
         .any(|s| msd_index::injection::looks_like_injection(&s.text));
-    Ok(Passage {
-        ids: ids.to_vec(),
+    Passage {
+        ids,
         transcript_id: row.chunk.transcript_id.clone(),
         title: row.title.clone(),
         start_ms,
@@ -283,8 +489,9 @@ fn passage_from_range(
         segments: segments.iter().map(|s| api_segment(s, total)).collect(),
         text,
         quote,
+        best_quote,
         score,
-    })
+    }
 }
 
 /// Passage around one chunk (`get_passage`, closest passages, summaries).
@@ -296,17 +503,19 @@ pub(crate) fn build_passage(
     score: f64,
 ) -> Result<Passage, String> {
     let range = window_for(store, row, window)?;
-    passage_from_range(
-        store,
-        row,
-        range,
-        ids,
-        &[(row.chunk.seg_from, row.chunk.seg_to)],
-        score,
-    )
+    let lines = passage_lines(
+        store.segments_range(&row.chunk.transcript_id, Some((range.from, range.to)))?,
+        &[(0, row)],
+        &[row],
+        row.language.as_deref(),
+        window.token_budget,
+    );
+    let lines = without_gaps(lines).into_iter().next().unwrap_or_default();
+    Ok(passage_of(&lines, row, ids.to_vec(), range, score))
 }
 
-/// Windows for ranked hits, merged per transcript when they overlap or sit within 30 s.
+/// The sources for ranked hits, best first. Windows of one transcript merge when they overlap or
+/// sit within 30 s, except where a long paragraph lies between them.
 pub(crate) fn merged_passages(
     store: &SqliteStore,
     hits: &[&Candidate],
@@ -325,30 +534,41 @@ pub(crate) fn merged_passages(
             hits: vec![index],
         });
     }
-    let mut out = Vec::new();
+    let mut out: Vec<(usize, Passage)> = Vec::new();
     for merged in merge_windows(windows) {
-        let best = hits[merged.hits[0]];
-        let ids: Vec<String> = merged
-            .hits
+        let ranked: Vec<(usize, &ChunkRow)> =
+            merged.hits.iter().map(|i| (*i, &hits[*i].row)).collect();
+        let row = ranked[0].1;
+        let all: Vec<&ChunkRow> = hits
             .iter()
-            .map(|i| hits[*i].row.chunk.public_id.clone())
+            .map(|hit| &hit.row)
+            .filter(|other| other.chunk.transcript_id == row.chunk.transcript_id)
             .collect();
-        let ranges: Vec<(u32, u32)> = merged
-            .hits
-            .iter()
-            .map(|i| (hits[*i].row.chunk.seg_from, hits[*i].row.chunk.seg_to))
-            .collect();
-        let score = best.ce.map(f64::from).unwrap_or(best.rrf);
-        out.push(passage_from_range(
-            store,
-            &best.row,
-            merged.window,
-            &ids,
-            &ranges,
-            score,
-        )?);
+        let range = merged.window;
+        let lines = passage_lines(
+            store.segments_range(&row.chunk.transcript_id, Some((range.from, range.to)))?,
+            &ranked,
+            &all,
+            row.language.as_deref(),
+            window.token_budget,
+        );
+        for group in without_gaps(lines) {
+            let mut ranks: Vec<usize> = group.iter().flat_map(|l| l.hits.clone()).collect();
+            ranks.sort_unstable();
+            ranks.dedup();
+            let ids = ranks
+                .iter()
+                .map(|i| hits[*i].row.chunk.public_id.clone())
+                .collect();
+            let best = hits[ranks[0]];
+            out.push((
+                ranks[0],
+                passage_of(&group, &best.row, ids, range, best.score),
+            ));
+        }
     }
-    Ok(out)
+    out.sort_by_key(|(rank, _)| *rank);
+    Ok(out.into_iter().map(|(_, passage)| passage).collect())
 }
 
 /// L3's numbered source from a passage. `source_url` is the seek link only when the host has a
@@ -367,6 +587,7 @@ pub(crate) fn answer_source_from_passage(n: u32, passage: &Passage) -> AnswerSou
         language: passage.language.clone(),
         text: passage.text.clone(),
         quote: passage.quote.clone(),
+        best_quote: passage.best_quote.clone(),
         citation: passage.citation.clone(),
         source_url: (passage.link_kind == "source").then(|| passage.link.clone()),
         open_url: passage.open_url.clone(),

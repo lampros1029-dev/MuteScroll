@@ -667,7 +667,8 @@ impl ManagedServer {
     }
 
     fn guard_verdict(&self, device: &Device) -> Result<Device, Guard> {
-        if self.cfg.role != ServerRole::Chat {
+        // Search by meaning needs the embedding server; the others give way when memory is short.
+        if !matches!(self.cfg.role, ServerRole::Chat | ServerRole::Rerank) {
             return Ok(device.clone());
         }
         let available = self.available_ram_mb();

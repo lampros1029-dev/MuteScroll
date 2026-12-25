@@ -688,7 +688,7 @@ async fn check_sources(app: &AppHandle) -> Result<&'static str, &'static str> {
     state.save(&dir);
     let bucket = rollout_bucket(&install_id(&dir));
     let blocked = version_blocked();
-    let mut last_error = "network";
+    let mut unreachable = false;
     for source in state.sources(now) {
         let updater = builder_for(app, source).map_err(|_| "other")?;
         let checked = updater.check().await;
@@ -701,7 +701,7 @@ async fn check_sources(app: &AppHandle) -> Result<&'static str, &'static str> {
             Ok(None) => return Ok("up_to_date"),
             Err(err) => {
                 tracing::info!(source = ?source, "update feed did not answer: {err}");
-                last_error = "network";
+                unreachable |= !(refused_by_feed(&err) && nothing_published(app, source).await);
                 continue;
             }
         };
@@ -719,7 +719,44 @@ async fn check_sources(app: &AppHandle) -> Result<&'static str, &'static str> {
         }
         return download(app, update).await;
     }
-    Err(last_error)
+    no_release_outcome(unreachable)
+}
+
+/// The server answered, but not with a feed. The plugin says the same for a 404 and for a 503;
+/// a failed connection it reports differently.
+pub fn refused_by_feed(err: &tauri_plugin_updater::Error) -> bool {
+    matches!(err, tauri_plugin_updater::Error::ReleaseNotFound)
+}
+
+/// Ask the feed once more for its status: nothing is there before the first release, while a
+/// server in trouble, or a filter in between, answers something else and may hide an update.
+async fn nothing_published(app: &AppHandle, source: Source) -> bool {
+    let url = endpoint_for(app.config().plugins.0.get("updater"), source);
+    let net = crate::commands::components::net_config();
+    tauri::async_runtime::spawn_blocking(move || feed_status(&url, net))
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|status| matches!(status, 204 | 404 | 410))
+}
+
+/// HTTP status of `url`, or `None` when it cannot be reached.
+fn feed_status(url: &str, mut net: msd_components::NetConfig) -> Option<u16> {
+    // `endpoint_for` lets only a test feed on this PC through without https.
+    net.allow_loopback_http = url.starts_with("http://");
+    let client = msd_components::net::build_client(&net).ok()?;
+    let reply = client.get(url).send().ok()?;
+    Some(reply.status().as_u16())
+}
+
+/// What a check ends in when no feed offered a release: a feed that could not be reached is a
+/// network problem; feeds that answered with nothing to offer mean there is no update.
+pub fn no_release_outcome(unreachable: bool) -> Result<&'static str, &'static str> {
+    if unreachable {
+        Err("network")
+    } else {
+        Ok("up_to_date")
+    }
 }
 
 async fn download(
@@ -1050,6 +1087,47 @@ mod tests {
         assert_eq!(updater_configured(Some(&loopback)), cfg!(debug_assertions));
         assert!(checks_in_this_build(Some(&loopback), true));
         assert!(!endpoint_allowed("http://192.168.1.5:8765/latest.json"));
+    }
+
+    #[test]
+    fn a_feed_with_nothing_published_is_no_update_not_a_network_error() {
+        use tauri_plugin_updater::Error;
+        assert!(refused_by_feed(&Error::ReleaseNotFound));
+        assert!(!refused_by_feed(&Error::Network("timed out".into())));
+        assert_eq!(no_release_outcome(false), Ok("up_to_date"));
+        assert_eq!(no_release_outcome(true), Err("network"));
+    }
+
+    #[test]
+    fn a_server_in_trouble_is_told_apart_from_nothing_published() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/latest.json", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for status in ["404 Not Found", "503 Service Unavailable"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0u8; 1024]);
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let ask = || {
+            let url = url.clone();
+            let net = msd_components::NetConfig {
+                proxy: msd_components::ProxySetting::Off,
+                ..Default::default()
+            };
+            // The way the check asks: from a blocking thread of the async runtime.
+            tauri::async_runtime::block_on(tauri::async_runtime::spawn_blocking(move || {
+                feed_status(&url, net)
+            }))
+            .unwrap()
+        };
+        assert_eq!(ask(), Some(404));
+        assert_eq!(ask(), Some(503));
+        server.join().unwrap();
+        assert_eq!(ask(), None, "nobody answers any more");
     }
 
     #[test]

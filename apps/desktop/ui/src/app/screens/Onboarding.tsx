@@ -119,7 +119,7 @@ function AskStep({ onOpen }: AskStepProps) {
       return;
     }
     const timer = window.setTimeout(() => {
-      void invokeCommand<unknown>("search_query", { query: text, limit: FIRST_RESULTS })
+      void invokeCommand<unknown>("search_query", { query: text, limit: FIRST_RESULTS, rerank: false })
         .then((raw) => {
           if (current === ticket.current) {
             setResponse(toSearchResponse(raw));

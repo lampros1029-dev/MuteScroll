@@ -213,7 +213,7 @@ fn read_transcript(
     let header = text.chars().count();
     let mut used = header;
     let mut shortened_at: Option<String> = None;
-    for segment in &segments {
+    for (position, segment) in segments.iter().enumerate() {
         let start = segment.start_ms;
         if let (Some(from), Some(at)) = (start_ms, segment.end_ms.or(start)) {
             if at <= from {
@@ -229,8 +229,12 @@ fn read_transcript(
         let cost = line.chars().count() + 1;
         if used + cost > TRANSCRIPT_MAX_CHARS && used > header {
             shortened_at = Some(match start {
-                Some(ms) => crate::text::timestamp(ms, transcript.duration_seconds),
-                None => crate::text::untimed_label(segment.idx),
+                Some(ms) => {
+                    let at = crate::text::timestamp(ms, transcript.duration_seconds);
+                    format!("Shortened at {at}. Call read_transcript with this transcript_id and start {at} to continue.")
+                }
+                // Without timestamps only a cursor says where to go on.
+                None => format!("Shortened here. Call read_transcript with this transcript_id and cursor s{position} to continue."),
             });
             break;
         }
@@ -238,10 +242,8 @@ fn read_transcript(
         text.push_str(&line);
         text.push('\n');
     }
-    if let Some(at) = shortened_at {
-        text.push_str(&format!(
-            "\nShortened at {at}. Call read_transcript with this transcript_id and start {at} to continue.\n"
-        ));
+    if let Some(note) = shortened_at {
+        text.push_str(&format!("\n{note}\n"));
     }
     Ok(ResourceText {
         uri: uri.to_string(),

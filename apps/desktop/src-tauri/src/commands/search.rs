@@ -31,8 +31,15 @@ pub fn search_query(
         shared_only: false,
         rerank,
     };
-    let guard = engine()
-        .lock()
-        .map_err(|_| "Search is busy. Try again.".to_string())?;
-    guard.search_with(&request)
+    let lock = || {
+        engine()
+            .lock()
+            .map_err(|_| "Search is busy. Try again.".to_string())
+    };
+    // The reranker reads without the lock, so the rest of the app goes on meanwhile.
+    let job = lock()?.rerank_job(&request);
+    if let Some(job) = job {
+        job.run();
+    }
+    lock()?.search_with(&request)
 }

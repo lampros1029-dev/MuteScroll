@@ -12,7 +12,7 @@ Nothing in this file authorizes a purchase, a global install, a merge to `main`,
 |---|---|
 | D1–D36 recorded | Yes, this file |
 | D5 certificate order | Not placed. Free-option research finished 19 Dec 2026: no usable free Authenticode path. Purchase still needs a later YES. See `docs/desktop/signing-options-2026-12.md`. |
-| D10 DELETE OAuth scope fix | Approved to implement as its own mini-track. Merge and deploy still need a separate YES. 24 December 2026: YES given; merged to `main` as 35bafaf (PR 11). The deploy is blocked: Railway refuses it until the operator selects a plan. |
+| D10 DELETE OAuth scope fix | Approved to implement as its own mini-track. Merge and deploy still need a separate YES. 24 December 2026: YES given; merged to `main` as 35bafaf (PR 11) and deployed to Railway `mutescroll-api` the same evening, after the operator selected a plan. |
 | D18 eval corpus export | Approved as recommended. Export itself still needs the plan's D18 YES before transcripts leave the account into `D:\MuteScroll-eval\`. |
 | Product code | Not started in this recording step. |
 

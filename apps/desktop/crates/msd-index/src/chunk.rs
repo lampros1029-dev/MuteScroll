@@ -74,26 +74,31 @@ pub fn chunk_transcript(
     chunks
 }
 
+/// The pieces an over-long segment is chunked in, in order; `None` when it stays whole. A
+/// transcript pasted as one paragraph is one such segment holding many chunks, so whoever shows
+/// "the lines of a chunk" must not take the whole segment.
+pub fn long_segment_pieces(text: &str, language: Option<&str>) -> Option<Vec<String>> {
+    if estimate_tokens(text, language) <= SPLIT_OVER {
+        return None;
+    }
+    // Pieces still over the cap (no sentence ends, as in auto captions) split at words.
+    let pieces: Vec<String> = split_sentences(text)
+        .into_iter()
+        .flat_map(|sentence| split_words(&sentence, SPLIT_OVER, language))
+        .collect();
+    (pieces.len() > 1).then_some(pieces)
+}
+
 fn split_long_segments(
     segments: &[CanonicalSegment],
     language: Option<&str>,
 ) -> Vec<CanonicalSegment> {
     let mut out = Vec::new();
     for segment in segments {
-        if estimate_tokens(&segment.text, language) <= SPLIT_OVER {
+        let Some(sentences) = long_segment_pieces(&segment.text, language) else {
             out.push(segment.clone());
             continue;
-        }
-        let mut sentences = split_sentences(&segment.text);
-        // Pieces still over the cap (no sentence ends, as in auto captions) split at words.
-        sentences = sentences
-            .into_iter()
-            .flat_map(|sentence| split_words(&sentence, SPLIT_OVER, language))
-            .collect();
-        if sentences.len() <= 1 {
-            out.push(segment.clone());
-            continue;
-        }
+        };
         let total_chars: usize = sentences.iter().map(|item| item.chars().count()).sum();
         let start_ms = segment.start_ms;
         let end_ms = segment.end_ms;
@@ -127,6 +132,41 @@ fn split_long_segments(
         }
     }
     out
+}
+
+/// A segment as an assistant reads it: whole, or, when it is longer than a chunk, in parts of
+/// whole sentences, about `part_chars` characters each. A part's time is its share of the segment.
+pub fn reading_parts(
+    segment: &CanonicalSegment,
+    language: Option<&str>,
+    part_chars: usize,
+) -> Vec<CanonicalSegment> {
+    let mut parts: Vec<CanonicalSegment> = Vec::new();
+    let mut chars = 0usize;
+    for piece in split_long_segments(std::slice::from_ref(segment), language) {
+        let more = piece.text.chars().count() + 1;
+        match parts.last_mut() {
+            Some(part) if chars + more <= part_chars => {
+                part.text.push(' ');
+                part.text.push_str(&piece.text);
+                part.end_ms = piece.end_ms;
+                chars += more;
+            }
+            _ => {
+                parts.push(piece);
+                chars = more - 1;
+            }
+        }
+    }
+    if parts.len() > 1 {
+        for CanonicalSegment {
+            text, uncertain, ..
+        } in &mut parts
+        {
+            uncertain.retain(|span| text.contains(&span.text));
+        }
+    }
+    parts
 }
 
 /// Split `text` at word boundaries into pieces of at most `cap` estimated tokens.

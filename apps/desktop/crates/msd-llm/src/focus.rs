@@ -273,6 +273,7 @@ mod tests {
             language: Some("en".into()),
             text: text.into(),
             quote: text.into(),
+            best_quote: String::new(),
             citation: "Sourdough at home @ [00:00]–[04:15]".into(),
             source_url: Some("https://www.youtube.com/watch?v=abc&t=0s".into()),
             open_url: "mutescroll-desktop://open?transcript=tr_1&t=0".into(),

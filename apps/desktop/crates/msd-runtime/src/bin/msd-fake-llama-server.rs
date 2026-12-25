@@ -27,6 +27,7 @@ struct Opts {
     model: String,
     device: String,
     embeddings: bool,
+    rerank: bool,
     /// `-m` exactly as given.
     model_arg: String,
 }
@@ -50,6 +51,7 @@ fn parse() -> Opts {
         model_arg: value("-m"),
         device: value("-dev"),
         embeddings: args.iter().any(|a| a == "--embeddings"),
+        rerank: args.iter().any(|a| a == "--rerank"),
     }
 }
 
@@ -215,6 +217,37 @@ fn handle(
                 &mut out,
                 200,
                 &serde_json::json!({"object": "list", "data": data}).to_string(),
+            )
+        }
+        "/v1/rerank" if opts.rerank => {
+            if opts.model.contains("slowrerank") {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            // One point per word of the question in the passage, best first as the real server.
+            let query = json["query"].as_str().unwrap_or("").to_lowercase();
+            let mut results: Vec<(usize, f64)> = json["documents"]
+                .as_array()
+                .map(|docs| {
+                    docs.iter()
+                        .enumerate()
+                        .map(|(i, d)| {
+                            let text = d.as_str().unwrap_or("").to_lowercase();
+                            let hits = query.split_whitespace().filter(|w| text.contains(w));
+                            (i, hits.count() as f64 - 1.0)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            results.sort_by(|a, b| b.1.total_cmp(&a.1));
+            eprintln!("fake: reranked {}", results.len());
+            let results: Vec<serde_json::Value> = results
+                .into_iter()
+                .map(|(i, s)| serde_json::json!({"index": i, "relevance_score": s}))
+                .collect();
+            reply(
+                &mut out,
+                200,
+                &serde_json::json!({"object": "list", "results": results}).to_string(),
             )
         }
         "/v1/chat/completions" if !opts.embeddings => stream_chat(&mut out, opts, busy, &json),

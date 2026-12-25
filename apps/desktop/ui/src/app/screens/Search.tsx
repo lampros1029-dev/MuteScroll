@@ -26,6 +26,25 @@ type SearchProps = {
 
 const ALL = "all";
 
+/** Search while typing. */
+const SEARCH_AFTER_MS = 120;
+/** Once typing stops, let the reranker (a second or two on a processor) improve the order. */
+const REFINE_AFTER_MS = 700;
+/** How long to go without asking for a reranker after the app said it has none (it may still be starting). */
+const NO_RERANKER_REST_MS = 60_000;
+
+/**
+ * The results to show when the reranked ones arrive: they replace the quick ones only when the
+ * reranker really ran, and never under the hands of someone already using the list.
+ */
+export function refineResults(
+  quick: SearchResponse | null,
+  refined: SearchResponse,
+  inUse: boolean,
+): SearchResponse | null {
+  return refined.rerank_mode === "on" && !inUse ? refined : (quick ?? refined);
+}
+
 export function hitLine(hit: SearchHit, copy: Copy, title: string): string {
   const parts = [title, hit.speaker ?? null].filter(Boolean);
   return parts.join(" · ") || copy.readerTitle;
@@ -88,46 +107,108 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
   const [lab, setLab] = useState(false);
   const [response, setResponse] = useState<SearchResponse | null>(null);
   const [failed, setFailed] = useState(false);
-  const sequence = useRef(0);
+  const turn = useRef(0);
+  /** The pointer moved over the results, or the keyboard is in them, since they were shown. */
+  const listInUse = useRef(false);
+  /** The app said it has no reranker: do not ask again before this time. */
+  const refineAgainAt = useRef(0);
 
   const languages = [...new Set(transcripts.map((item) => item.language).filter((value): value is string => Boolean(value)))];
   const creators = creatorsOf(transcripts);
   const filtered = library !== ALL || language !== ALL || creator !== ALL;
 
-  async function runSearch(next: string, nextLibrary = library, nextLanguage = language, nextCreator = creator) {
-    const ticket = ++sequence.current;
-    if (!next.trim()) {
-      setResponse(null);
-      setFailed(false);
-      return;
-    }
-    try {
-      const raw = await invokeCommand<unknown>("search_query", {
-        query: next,
-        library: nextLibrary === ALL ? null : nextLibrary,
-        language: nextLanguage === ALL ? null : nextLanguage,
-        creator: nextCreator === ALL ? null : nextCreator,
-        limit: 20,
-      });
-      if (ticket === sequence.current) {
-        setResponse(toSearchResponse(raw));
-        setFailed(false);
-      }
-    } catch {
-      if (ticket === sequence.current) {
-        setFailed(true);
-      }
-    }
-  }
-
   useEffect(() => {
-    const timer = setTimeout(() => {
-      void runSearch(query);
-    }, 120);
-    return () => clearTimeout(timer);
-    // runSearch reads the latest filters through its arguments.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Answers to an earlier query or filter are dropped.
+    const mine = ++turn.current;
+    const search = async (rerank: boolean) =>
+      toSearchResponse(
+        await invokeCommand<unknown>("search_query", {
+          query,
+          library: library === ALL ? null : library,
+          language: language === ALL ? null : language,
+          creator: creator === ALL ? null : creator,
+          limit: 20,
+          rerank,
+        }),
+      );
+    let refined = false;
+    const quickTimer = setTimeout(() => {
+      if (!query.trim()) {
+        setResponse(null);
+        setFailed(false);
+        return;
+      }
+      search(false).then(
+        (quick) => {
+          if (mine === turn.current && !refined) {
+            listInUse.current = false;
+            setResponse(quick);
+            setFailed(false);
+          }
+        },
+        () => {
+          if (mine === turn.current && !refined) {
+            setFailed(true);
+          }
+        },
+      );
+    }, SEARCH_AFTER_MS);
+    const refineTimer = setTimeout(() => {
+      if (!query.trim() || Date.now() < refineAgainAt.current) {
+        return;
+      }
+      search(true).then(
+        (better) => {
+          if (better.rerank_mode === "none" && better.results.length > 0) {
+            refineAgainAt.current = Date.now() + NO_RERANKER_REST_MS;
+          }
+          if (mine === turn.current && better.rerank_mode === "on") {
+            refined = true;
+            setResponse((quick) => refineResults(quick, better, listInUse.current));
+            setFailed(false);
+          }
+        },
+        // The quick results stay.
+        () => undefined,
+      );
+    }, REFINE_AFTER_MS);
+    return () => {
+      clearTimeout(quickTimer);
+      clearTimeout(refineTimer);
+    };
   }, [query, library, language, creator]);
+
+  // Results never change under someone already using a list, the closest passages included.
+  const markInUse = () => {
+    listInUse.current = true;
+  };
+  const hitList = (hits: SearchHit[]) => (
+    <List hasDividers>
+      {hits.map((hit) => {
+        const title = hit.title ?? titleOf(hit.transcript_id);
+        const link = sourceLink(hit);
+        const timed = hit.start_ms != null || /^\d/.test(hit.timestamp);
+        return (
+          <ListItem
+            key={hit.id}
+            label={<Text>{hit.text}</Text>}
+            description={lab ? `${hitLine(hit, copy, title)} · ${labDetails(hit, copy)}` : hitLine(hit, copy, title)}
+            endContent={
+              <HStack gap={2} wrap="wrap">
+                <Button
+                  label={timed ? `${copy.openAt} ${hit.timestamp}` : copy.readerShowLine}
+                  variant="secondary"
+                  onClick={() => onOpen(hit.transcript_id, hit.timestamp)}
+                />
+                <CopyButton label={copy.copyPassage} text={citedPassage(hit, title, copy)} />
+                {link ? <OpenSourceButton label={copy.openSource} url={link} /> : null}
+              </HStack>
+            }
+          />
+        );
+      })}
+    </List>
+  );
 
   const libraryOptions = [
     { value: ALL, label: copy.searchAllLibraries },
@@ -186,27 +267,37 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
       ) : response === null ? (
         <EmptyState title={copy.searchIdle} description={copy.searchBody} headingLevel={2} />
       ) : response.results.length === 0 ? (
-        <EmptyState
-          title={copy.searchEmpty}
-          description={copy.searchEmptyHint}
-          headingLevel={2}
-          actions={
-            filtered ? (
-              <Button
-                label={copy.searchAll}
-                variant="secondary"
-                size="lg"
-                onClick={() => {
-                  setLibrary(ALL);
-                  setLanguage(ALL);
-                  setCreator(ALL);
-                }}
-              />
-            ) : undefined
-          }
-        />
+        <VStack gap={4}>
+          <EmptyState
+            title={copy.searchEmpty}
+            description={copy.searchEmptyHint}
+            headingLevel={2}
+            actions={
+              filtered ? (
+                <Button
+                  label={copy.searchAll}
+                  variant="secondary"
+                  size="lg"
+                  onClick={() => {
+                    setLibrary(ALL);
+                    setLanguage(ALL);
+                    setCreator(ALL);
+                  }}
+                />
+              ) : undefined
+            }
+          />
+          {response.closest?.length ? (
+            <VStack gap={2} onPointerMove={markInUse} onFocus={markInUse}>
+              <Text as="p" color="secondary">
+                {copy.askClosest}
+              </Text>
+              {hitList(response.closest)}
+            </VStack>
+          ) : null}
+        </VStack>
       ) : (
-        <VStack gap={3}>
+        <VStack gap={3} onPointerMove={markInUse} onFocus={markInUse}>
           {response.confidence === "low" ? <Banner status="warning" title={copy.askLow} /> : null}
           <Text as="p" color="secondary">
             {plural(response.results.length, copy.searchSummaryOne, copy.searchSummary, {
@@ -214,31 +305,7 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
               confidence: confidenceLabel(response.confidence, copy),
             })}
           </Text>
-          <List hasDividers>
-            {response.results.map((hit) => {
-              const title = hit.title ?? titleOf(hit.transcript_id);
-              const link = sourceLink(hit);
-              const timed = hit.start_ms != null || /^\d/.test(hit.timestamp);
-              return (
-                <ListItem
-                  key={hit.id}
-                  label={<Text>{hit.text}</Text>}
-                  description={lab ? `${hitLine(hit, copy, title)} · ${labDetails(hit, copy)}` : hitLine(hit, copy, title)}
-                  endContent={
-                    <HStack gap={2} wrap="wrap">
-                      <Button
-                        label={timed ? `${copy.openAt} ${hit.timestamp}` : copy.readerShowLine}
-                        variant="secondary"
-                        onClick={() => onOpen(hit.transcript_id, hit.timestamp)}
-                      />
-                      <CopyButton label={copy.copyPassage} text={citedPassage(hit, title, copy)} />
-                      {link ? <OpenSourceButton label={copy.openSource} url={link} /> : null}
-                    </HStack>
-                  }
-                />
-              );
-            })}
-          </List>
+          {hitList(response.results)}
         </VStack>
       )}
     </VStack>

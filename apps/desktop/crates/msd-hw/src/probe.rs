@@ -34,6 +34,12 @@ impl HardwareProfile {
     pub fn embed_threads(&self) -> u32 {
         (self.physical_cores / 2).max(2)
     }
+
+    /// Threads for the reranker, which only runs while a search waits: all physical cores but
+    /// one, so the PC stays usable, and at least 2.
+    pub fn rerank_threads(&self) -> u32 {
+        self.physical_cores.saturating_sub(1).clamp(2, 8)
+    }
 }
 
 pub fn probe() -> HardwareProfile {

@@ -9,10 +9,11 @@ pub mod http_embedder;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use msd_engine::{Engine, EngineOptions, FloorParams};
-use msd_types::api::SearchQuery;
+use msd_engine::{Engine, EngineOptions, EvalSwitches, FloorParams};
+use msd_types::api::{SearchQuery, SearchResponse};
 use msd_types::Embedder;
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +50,56 @@ pub fn load_gold(root: &Path) -> Result<GoldSet, String> {
     let path = root.join("gold.json");
     let raw = std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))?;
     serde_json::from_slice(&raw).map_err(|err| format!("gold.json: {err}"))
+}
+
+/// Questions from any file with the layout of `gold.json` (`--gold`).
+pub fn load_gold_file(path: &Path) -> Result<GoldSet, String> {
+    let raw = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    serde_json::from_slice(&raw).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+/// What `msd-eval run` reads and which stages it switches. The default is the app's behaviour
+/// over `<fixtures>\gold.json`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunOptions {
+    /// Questions from this file instead of `<fixtures>\gold.json` (`--gold FILE`). Keep it
+    /// outside the fixture folder: every other `.json` there is read as a transcript.
+    pub gold: Option<PathBuf>,
+    /// Skip the MMR reordering (`--no-mmr`).
+    pub no_mmr: bool,
+    /// Passages kept per transcript instead of the app's 3 (`--cap N`).
+    pub cap: Option<u32>,
+}
+
+impl RunOptions {
+    pub fn load_gold(&self, root: &Path) -> Result<GoldSet, String> {
+        match &self.gold {
+            Some(path) => load_gold_file(path),
+            None => load_gold(root),
+        }
+    }
+
+    pub fn switches(&self) -> EvalSwitches {
+        EvalSwitches {
+            mmr: !self.no_mmr,
+            ..EvalSwitches::default()
+        }
+    }
+
+    /// `, MMR off, cap 5` for a report line; empty for the app's behaviour.
+    pub fn label(&self) -> String {
+        let mut out = String::new();
+        if self.no_mmr {
+            out.push_str(", MMR off");
+        }
+        if let Some(cap) = self.cap {
+            out.push_str(&format!(", cap {cap} per transcript"));
+        }
+        if msd_types::models().reranker().is_some() {
+            out.push_str(", reranked");
+        }
+        out
+    }
 }
 
 /// Transcript files in the fixture folder (`*.txt`, `*.md`, `*.srt`, `*.vtt`, `*.json` except
@@ -244,6 +295,17 @@ pub fn report(
 pub struct FixtureEngine {
     pub engine: Engine,
     pub files: BTreeMap<String, String>,
+    /// Evaluation switches [`FixtureEngine::answer`] searches with (default: the app's).
+    pub switches: EvalSwitches,
+    /// Per-transcript cap [`FixtureEngine::answer`] asks for (default: the app's 3).
+    pub cap: Option<u32>,
+    /// Answers in fused order because the reranker failed: their scores are not the reranker's.
+    pub unranked: AtomicU32,
+}
+
+/// The engine kept the fused order because the reranker did not answer.
+fn not_reranked(response: &SearchResponse) -> bool {
+    response.rerank_mode == "fast mode"
 }
 
 impl FixtureEngine {
@@ -257,7 +319,8 @@ impl FixtureEngine {
                 Some(e) => Arc::new(move || Some(e.clone())),
                 None => Arc::new(|| None),
             },
-            reranker: Arc::new(|| None),
+            // `--rerank-url` publishes one the way the app's runtime does.
+            reranker: Arc::new(|| msd_types::models().reranker()),
             embed_worker: false,
             floor,
         };
@@ -272,7 +335,20 @@ impl FixtureEngine {
                 .ok_or_else(|| format!("{name}: {}", item.reason.unwrap_or_default()))?;
             files.insert(transcript.id, name);
         }
-        Ok(Self { engine, files })
+        Ok(Self {
+            engine,
+            files,
+            switches: EvalSwitches::default(),
+            cap: None,
+            unranked: AtomicU32::new(0),
+        })
+    }
+
+    /// The same engine answering with the run's switches (`--no-mmr`, `--cap`).
+    pub fn with(mut self, options: &RunOptions) -> Self {
+        self.switches = options.switches();
+        self.cap = options.cap;
+        self
     }
 
     /// [`FixtureEngine::build`] plus a near copy of every fixture (one line dropped, another
@@ -340,9 +416,14 @@ impl FixtureEngine {
         let request = SearchQuery {
             query: question.query.clone(),
             limit: Some(10),
+            max_per_transcript: self.cap,
             ..Default::default()
         };
-        match self.engine.search_with(&request) {
+        let response = self.engine.eval_search(&request, &self.switches);
+        if response.as_ref().is_ok_and(not_reranked) {
+            self.unranked.fetch_add(1, Ordering::Relaxed);
+        }
+        match response {
             Ok(response) => Answer {
                 refused: response.confidence == "none",
                 dup5: self.duplicate_in_top5(
@@ -391,8 +472,9 @@ pub struct FeatureRow {
 pub fn features(
     root: &Path,
     embedder: Option<Arc<dyn Embedder>>,
+    options: &RunOptions,
 ) -> Result<Vec<FeatureRow>, String> {
-    let gold = load_gold(root)?;
+    let gold = options.load_gold(root)?;
     let has_dense = embedder.is_some();
     let engine = FixtureEngine::build(root, embedder, no_floor())?;
     if has_dense {
@@ -402,12 +484,15 @@ pub fn features(
     for q in &gold.questions {
         let response = engine
             .engine
-            .search_with(&SearchQuery {
-                query: q.query.clone(),
-                limit: Some(50),
-                max_per_transcript: Some(50),
-                ..Default::default()
-            })
+            .eval_search(
+                &SearchQuery {
+                    query: q.query.clone(),
+                    limit: Some(50),
+                    max_per_transcript: Some(options.cap.unwrap_or(50)),
+                    ..Default::default()
+                },
+                &options.switches(),
+            )
             .map_err(|e| e.to_string())?;
         let mut cos: Vec<f32> = response
             .results
@@ -466,7 +551,6 @@ pub fn no_floor() -> FloorParams {
     FloorParams {
         tau: 0.0,
         tau_cos: -1.0,
-        tau_ce: -1.0,
         kw_bias: 50.0,
         bias: 50.0,
         ..FloorParams::default()
@@ -477,55 +561,73 @@ pub fn no_floor() -> FloorParams {
 pub fn run_all(
     root: &Path,
     embedder: Option<Arc<dyn Embedder>>,
+    options: &RunOptions,
 ) -> Result<Vec<SystemReport>, String> {
-    let gold = load_gold(root)?;
+    let gold = options.load_gold(root)?;
+    let switched = options.label();
     let mut reports = Vec::new();
-    let s1 = FixtureEngine::build(root, None, FloorParams::default())?;
+    // A table that says "reranked" holds reranked answers only.
+    let reranked = |engine: &FixtureEngine| match engine.unranked.load(Ordering::Relaxed) {
+        0 => Ok(()),
+        n => Err(format!(
+            "The reranker did not answer {n} searches; nothing was scored."
+        )),
+    };
+    let s1 = FixtureEngine::build(root, None, FloorParams::default())?.with(options);
     reports.push(report(
         "S1",
-        "BM25 only (word FTS5, normalized + stemmed), calibrated floor on",
+        &format!("BM25 only (word FTS5, normalized + stemmed), calibrated floor on{switched}"),
         &gold,
         &mut |q| s1.answer(q),
     ));
-    let s1_raw = FixtureEngine::build(root, None, no_floor())?;
+    reranked(&s1)?;
+    let s1_raw = FixtureEngine::build(root, None, no_floor())?.with(options);
     reports.push(report(
         "S1-raw",
-        "BM25 only, floor off (ranking only)",
+        &format!("BM25 only, floor off (ranking only){switched}"),
         &gold,
         &mut |q| s1_raw.answer(q),
     ));
+    reranked(&s1_raw)?;
     if let Some(embedder) = embedder {
         let model = embedder.model_id();
         for (name, floor, label) in [
             ("S3", FloorParams::default(), "floor on"),
             ("S3-raw", no_floor(), "floor off (ranking only)"),
         ] {
-            let s3 = FixtureEngine::build(root, Some(embedder.clone()), floor)?;
+            let s3 = FixtureEngine::build(root, Some(embedder.clone()), floor)?.with(options);
             let embedded = s3.engine.embed_pending()?;
             let description =
-                format!("Hybrid: BM25 + dense ({model}, {embedded} chunks) via coverage-weighted RRF k=20, {label}");
+                format!("Hybrid: BM25 + dense ({model}, {embedded} chunks) via coverage-weighted RRF k=20, {label}{switched}");
             reports.push(report(name, &description, &gold, &mut |q| s3.answer(q)));
+            reranked(&s3)?;
         }
         let dup = FixtureEngine::build_with_near_copies(
             root,
             Some(embedder.clone()),
             FloorParams::default(),
-        )?;
+        )?
+        .with(options);
         let embedded = dup.engine.embed_pending()?;
         reports.push(report(
             "S3-dup",
-            &format!("S3 over the fixtures plus a near copy of each (one line dropped, pasted as text; {embedded} chunks): the Dup@5 check"),
+            &format!("S3 over the fixtures plus a near copy of each (one line dropped, pasted as text; {embedded} chunks): the Dup@5 check{switched}"),
             &gold,
             &mut |q| dup.answer(q),
         ));
+        reranked(&dup)?;
     }
-    let s1_dup = FixtureEngine::build_with_near_copies(root, None, FloorParams::default())?;
+    let s1_dup =
+        FixtureEngine::build_with_near_copies(root, None, FloorParams::default())?.with(options);
     reports.push(report(
         "S1-dup",
-        "S1 over the fixtures plus a near copy of each: the Dup@5 check without vectors",
+        &format!(
+            "S1 over the fixtures plus a near copy of each: the Dup@5 check without vectors{switched}"
+        ),
         &gold,
         &mut |q| s1_dup.answer(q),
     ));
+    reranked(&s1_dup)?;
     let b0 = baseline::TrigramBaseline::build(root)?;
     reports.push(report(
         "B0-lite",
@@ -548,6 +650,8 @@ pub struct PooledQuestion {
 /// One hybrid hit with its rank in each list, for studying the fusion outside the engine.
 #[derive(Debug, Clone, Serialize)]
 pub struct RankedHit {
+    /// Chunk public id (joins with `--dump-chunks`).
+    pub id: String,
     pub file: String,
     pub start_s: f64,
     pub end_s: f64,
@@ -563,24 +667,36 @@ pub struct RankedQuestion {
     pub hits: Vec<RankedHit>,
 }
 
-/// The 50 best hybrid hits per question (floor off) with their keyword and dense ranks.
-pub fn ranks(root: &Path, embedder: Arc<dyn Embedder>) -> Result<Vec<RankedQuestion>, String> {
+/// The 50 best hybrid hits per question (floor off) with their keyword and dense ranks. These
+/// are final results: de-duplicated, reordered by MMR (unless `--no-mmr`) and capped at 50 per
+/// transcript (or `--cap`). [`candidates`] has the lists before those stages.
+pub fn ranks(
+    root: &Path,
+    embedder: Arc<dyn Embedder>,
+    options: &RunOptions,
+) -> Result<Vec<RankedQuestion>, String> {
     let built = FixtureEngine::build(root, Some(embedder), no_floor())?;
     built.engine.embed_pending()?;
-    load_gold(root)?
+    let switches = options.switches();
+    options
+        .load_gold(root)?
         .questions
         .into_iter()
         .map(|question| {
-            let response = built.engine.search_with(&SearchQuery {
-                query: question.query.clone(),
-                limit: Some(50),
-                max_per_transcript: Some(50),
-                ..Default::default()
-            })?;
+            let response = built.engine.eval_search(
+                &SearchQuery {
+                    query: question.query.clone(),
+                    limit: Some(50),
+                    max_per_transcript: Some(options.cap.unwrap_or(50)),
+                    ..Default::default()
+                },
+                &switches,
+            )?;
             let hits = response
                 .results
                 .iter()
                 .map(|hit| RankedHit {
+                    id: hit.id.clone(),
                     file: built
                         .files
                         .get(&hit.transcript_id)
@@ -603,12 +719,13 @@ pub fn ranks(root: &Path, embedder: Arc<dyn Embedder>) -> Result<Vec<RankedQuest
 pub fn pool(
     root: &Path,
     embedder: Option<Arc<dyn Embedder>>,
+    options: &RunOptions,
 ) -> Result<Vec<PooledQuestion>, String> {
-    let gold = load_gold(root)?;
-    let s1 = FixtureEngine::build(root, None, no_floor())?;
+    let gold = options.load_gold(root)?;
+    let s1 = FixtureEngine::build(root, None, no_floor())?.with(options);
     let s3 = match embedder {
         Some(embedder) => {
-            let built = FixtureEngine::build(root, Some(embedder), no_floor())?;
+            let built = FixtureEngine::build(root, Some(embedder), no_floor())?.with(options);
             built.engine.embed_pending()?;
             Some(built)
         }
@@ -633,6 +750,222 @@ pub fn pool(
             }
         })
         .collect())
+}
+
+/// One keyword hit of [`CandidateQuestion`].
+#[derive(Debug, Clone, Serialize)]
+pub struct KeywordEntry {
+    /// Passage public id (joins with `--dump-chunks`).
+    pub id: String,
+    pub file: String,
+    pub transcript_id: String,
+    /// 1-based place in the keyword list.
+    pub rank: u32,
+    /// SQLite FTS5 `bm25()` with the sign turned: higher is better.
+    pub bm25: f64,
+    /// Share of the query's content stems in the passage or its title (0 to 1).
+    pub coverage: f64,
+}
+
+/// One dense hit of [`CandidateQuestion`].
+#[derive(Debug, Clone, Serialize)]
+pub struct DenseEntry {
+    pub id: String,
+    pub file: String,
+    pub transcript_id: String,
+    /// 1-based place in the dense list.
+    pub rank: u32,
+    pub cos: f32,
+}
+
+/// One fused candidate of [`CandidateQuestion`].
+#[derive(Debug, Clone, Serialize)]
+pub struct FusedEntry {
+    pub id: String,
+    pub file: String,
+    pub transcript_id: String,
+    pub keyword_rank: Option<u32>,
+    pub dense_rank: Option<u32>,
+    pub cos: Option<f32>,
+    pub coverage: f64,
+    /// The fused score the list is ordered by.
+    pub score: f64,
+}
+
+/// The floor's features as the engine computed them.
+#[derive(Debug, Clone, Serialize)]
+pub struct FeatureEntry {
+    pub max_cos: Option<f32>,
+    pub cos_gap: f32,
+    pub coverage_top1: f64,
+    pub agree5: u32,
+    pub query_tokens: u32,
+    /// The question is in another language than its closest passage.
+    pub foreign: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FinalHit {
+    pub id: String,
+    pub file: String,
+}
+
+/// What the engine answered after every stage: at most 10 passages, best first.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FinalAnswer {
+    /// Empty when `refused`.
+    pub top: Vec<FinalHit>,
+    /// `high`, `medium`, `low` or `none`.
+    pub confidence: String,
+    pub answerability: f64,
+    /// `confidence` is `none`: the app says it found no confident match.
+    pub refused: bool,
+}
+
+/// One question with the engine's candidate lists and final answers (`--candidates`).
+#[derive(Debug, Clone, Serialize)]
+pub struct CandidateQuestion {
+    pub qid: String,
+    pub query: String,
+    pub category: String,
+    pub answerable: bool,
+    /// Query language as the engine detected it.
+    pub language: Option<String>,
+    /// The query's distinct content stems (what term coverage counts).
+    pub stems: Vec<String>,
+    pub features: FeatureEntry,
+    /// `hybrid`, `partial_hybrid` or `keyword_only`.
+    pub search_mode: String,
+    /// The keyword search hit its deadline, so the keyword list is incomplete.
+    pub keyword_partial: bool,
+    /// Keyword list, best first (at most 100).
+    pub keyword: Vec<KeywordEntry>,
+    /// Dense list, best first (at most 100).
+    pub dense: Vec<DenseEntry>,
+    /// Fused list in fused order (at most 100), before reranking, the floors, de-duplication,
+    /// MMR and the per-transcript cap.
+    pub fused: Vec<FusedEntry>,
+    /// The app's answer: calibrated floor on.
+    pub final_floor_on: FinalAnswer,
+    /// Floor off (ranking only): what the report's `S3-raw` line scores.
+    pub final_floor_off: FinalAnswer,
+    /// Floor off and MMR off.
+    pub final_mmr_off: FinalAnswer,
+}
+
+/// Every question of the gold file with the engine's keyword, dense and fused lists, the floor
+/// features and three final answers. One engine answers all of it: the floor is switched per
+/// search, which is the same as building the engine with that floor.
+pub fn candidates(
+    root: &Path,
+    embedder: Option<Arc<dyn Embedder>>,
+    options: &RunOptions,
+) -> Result<Vec<CandidateQuestion>, String> {
+    let gold = options.load_gold(root)?;
+    let has_dense = embedder.is_some();
+    let built = FixtureEngine::build(root, embedder, FloorParams::default())?;
+    if has_dense {
+        built.engine.embed_pending()?;
+    }
+    let file = |transcript_id: &str| built.files.get(transcript_id).cloned().unwrap_or_default();
+    let floor_on = options.switches();
+    let floor_off = EvalSwitches {
+        floor: Some(no_floor()),
+        ..floor_on
+    };
+    let mmr_off = EvalSwitches {
+        mmr: false,
+        floor: Some(no_floor()),
+    };
+    gold.questions
+        .iter()
+        .map(|question| {
+            let request = SearchQuery {
+                query: question.query.clone(),
+                limit: Some(10),
+                max_per_transcript: options.cap,
+                ..Default::default()
+            };
+            let lists = built.engine.eval_candidates(&request)?;
+            let answer = |switches: &EvalSwitches| -> Result<FinalAnswer, String> {
+                let response = built.engine.eval_search(&request, switches)?;
+                if not_reranked(&response) {
+                    return Err(format!("{}: the reranker did not answer", question.qid));
+                }
+                Ok(FinalAnswer {
+                    top: response
+                        .results
+                        .iter()
+                        .map(|hit| FinalHit {
+                            id: hit.id.clone(),
+                            file: file(&hit.transcript_id),
+                        })
+                        .collect(),
+                    refused: response.confidence == "none",
+                    confidence: response.confidence,
+                    answerability: response.answerability,
+                })
+            };
+            Ok(CandidateQuestion {
+                qid: question.qid.clone(),
+                query: question.query.clone(),
+                category: question.category.clone(),
+                answerable: question.answerable,
+                language: lists.language,
+                stems: lists.content_stems,
+                features: FeatureEntry {
+                    max_cos: lists.features.max_cos,
+                    cos_gap: lists.features.cos_gap,
+                    coverage_top1: lists.features.coverage_top1,
+                    agree5: lists.features.agree5,
+                    query_tokens: lists.features.query_tokens,
+                    foreign: lists.features.foreign,
+                },
+                search_mode: lists.search_mode,
+                keyword_partial: lists.keyword_partial,
+                keyword: lists
+                    .keyword
+                    .into_iter()
+                    .map(|hit| KeywordEntry {
+                        file: file(&hit.transcript_id),
+                        id: hit.id,
+                        transcript_id: hit.transcript_id,
+                        rank: hit.rank,
+                        bm25: hit.bm25,
+                        coverage: hit.coverage,
+                    })
+                    .collect(),
+                dense: lists
+                    .dense
+                    .into_iter()
+                    .map(|hit| DenseEntry {
+                        file: file(&hit.transcript_id),
+                        id: hit.id,
+                        transcript_id: hit.transcript_id,
+                        rank: hit.rank,
+                        cos: hit.cos,
+                    })
+                    .collect(),
+                fused: lists
+                    .fused
+                    .into_iter()
+                    .map(|hit| FusedEntry {
+                        file: file(&hit.transcript_id),
+                        id: hit.id,
+                        transcript_id: hit.transcript_id,
+                        keyword_rank: hit.keyword_rank,
+                        dense_rank: hit.dense_rank,
+                        cos: hit.cos,
+                        coverage: hit.coverage,
+                        score: hit.score,
+                    })
+                    .collect(),
+                final_floor_on: answer(&floor_on)?,
+                final_floor_off: answer(&floor_off)?,
+                final_mmr_off: answer(&mmr_off)?,
+            })
+        })
+        .collect()
 }
 
 /// Markdown table for the results document.
@@ -840,5 +1173,167 @@ mod tests {
 
     fn report_for(gold: &GoldSet, b0: &baseline::TrigramBaseline) -> SystemReport {
         report("B0", "", gold, &mut |q| b0.answer(q))
+    }
+
+    /// Bag-of-words embedder, so the hybrid path runs without a model.
+    struct WordBag;
+
+    fn bag(text: &str) -> Vec<f32> {
+        let mut values = vec![0.0f32; 96];
+        for word in text
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| word.chars().count() > 2)
+        {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for b in word.to_lowercase().as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            values[(h % 96) as usize] += 1.0;
+        }
+        values
+    }
+
+    impl Embedder for WordBag {
+        fn model_id(&self) -> String {
+            "word-bag-96".into()
+        }
+        fn dim(&self) -> usize {
+            96
+        }
+        fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+            Ok(texts.iter().map(|text| bag(text)).collect())
+        }
+        fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+            Ok(bag(text))
+        }
+    }
+
+    fn files_of(answer: &FinalAnswer) -> Vec<String> {
+        answer.top.iter().map(|hit| hit.file.clone()).collect()
+    }
+
+    fn hit_files(answer: &Answer) -> Vec<String> {
+        answer.hits.iter().map(|hit| hit.file.clone()).collect()
+    }
+
+    #[test]
+    fn candidates_hold_the_lists_and_the_answers_the_report_scores() {
+        let root = default_fixture_root();
+        let gold = load_gold(&root).unwrap();
+        let embedder: Arc<dyn Embedder> = Arc::new(WordBag);
+        let rows = candidates(&root, Some(embedder.clone()), &RunOptions::default()).unwrap();
+        assert_eq!(rows.len(), gold.questions.len());
+        // The report's systems: S3 (floor on) and S3-raw (an engine built with the floor off).
+        let s3 =
+            FixtureEngine::build(&root, Some(embedder.clone()), FloorParams::default()).unwrap();
+        s3.engine.embed_pending().unwrap();
+        let s3_raw = FixtureEngine::build(&root, Some(embedder), no_floor()).unwrap();
+        s3_raw.engine.embed_pending().unwrap();
+        let no_mmr = RunOptions {
+            no_mmr: true,
+            ..Default::default()
+        };
+        let mut mmr_moved = 0;
+        for (row, question) in rows.iter().zip(&gold.questions) {
+            assert_eq!(row.qid, question.qid);
+            assert_eq!(row.answerable, question.answerable);
+            assert_eq!(row.search_mode, "hybrid", "{}", row.qid);
+            assert!(!row.keyword_partial, "{}", row.qid);
+            assert!(!row.dense.is_empty(), "{}", row.qid);
+            assert!(row.fused.len() <= 100 && row.keyword.len() <= 100 && row.dense.len() <= 100);
+            assert_eq!(row.features.query_tokens as usize, row.stems.len());
+            // Every fused candidate comes from one of the two lists, with that list's numbers.
+            for fused in &row.fused {
+                assert!(!fused.file.is_empty(), "{}", row.qid);
+                if let Some(rank) = fused.keyword_rank {
+                    assert_eq!(row.keyword[rank as usize - 1].id, fused.id);
+                }
+                if let Some(rank) = fused.dense_rank {
+                    assert_eq!(row.dense[rank as usize - 1].id, fused.id);
+                }
+                assert!(fused.keyword_rank.is_some() || fused.dense_rank.is_some());
+            }
+            for pair in row.fused.windows(2) {
+                assert!(pair[0].score >= pair[1].score, "{}", row.qid);
+            }
+            // The final answers are the ones the report scores.
+            let on = s3.answer(question);
+            assert_eq!(row.final_floor_on.refused, on.refused, "{}", row.qid);
+            assert_eq!(files_of(&row.final_floor_on), hit_files(&on), "{}", row.qid);
+            let off = s3_raw.answer(question);
+            assert!(!row.final_floor_off.refused || row.fused.is_empty());
+            assert_eq!(
+                files_of(&row.final_floor_off),
+                hit_files(&off),
+                "{}",
+                row.qid
+            );
+            // MMR off: the fused order, less duplicates and the fourth passage of a transcript.
+            let mut expected = Vec::new();
+            for fused in &row.fused {
+                if row.final_mmr_off.top.iter().any(|hit| hit.id == fused.id) {
+                    expected.push(fused.id.clone());
+                }
+            }
+            let got: Vec<String> = row.final_mmr_off.top.iter().map(|h| h.id.clone()).collect();
+            assert_eq!(got, expected, "{}", row.qid);
+            if row.final_mmr_off.top != row.final_floor_off.top {
+                mmr_moved += 1;
+            }
+        }
+        assert!(
+            mmr_moved > 0,
+            "MMR changes at least one top 10 of the public set"
+        );
+        // `--no-mmr` moves the two switched answers onto the MMR-off one.
+        let again: Arc<dyn Embedder> = Arc::new(WordBag);
+        let switched = candidates(&root, Some(again), &no_mmr).unwrap();
+        for (row, plain) in switched.iter().zip(&rows) {
+            assert_eq!(row.final_floor_off, plain.final_mmr_off, "{}", row.qid);
+            assert_eq!(row.final_mmr_off, plain.final_mmr_off, "{}", row.qid);
+        }
+    }
+
+    #[test]
+    fn another_gold_file_and_another_cap() {
+        let root = default_fixture_root();
+        let gold = load_gold(&root).unwrap();
+        let dir = std::env::temp_dir().join(format!("msd-eval-gold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("two-questions.json");
+        let first_two: Vec<&Question> = gold
+            .questions
+            .iter()
+            .filter(|q| q.answerable)
+            .take(2)
+            .collect();
+        let two = serde_json::json!({ "version": gold.version, "questions": first_two });
+        std::fs::write(&path, two.to_string()).unwrap();
+        let options = RunOptions {
+            gold: Some(path),
+            cap: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(options.label(), ", cap 1 per transcript");
+        assert_eq!(RunOptions::default().label(), "");
+        let rows = candidates(&root, None, &options).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.search_mode, "keyword_only");
+            assert!(row.dense.is_empty());
+            // Keyword only: the fused list is the keyword list.
+            let keyword: Vec<&str> = row.keyword.iter().map(|k| k.id.as_str()).collect();
+            let fused: Vec<&str> = row.fused.iter().map(|f| f.id.as_str()).collect();
+            assert_eq!(keyword, fused);
+            // Cap 1: no file twice.
+            let mut seen = std::collections::HashSet::new();
+            assert!(row.final_floor_off.top.iter().all(|h| seen.insert(&h.file)));
+        }
+        let reports = run_all(&root, None, &options).unwrap();
+        assert_eq!(reports[0].overall.answerable, 2);
+        assert!(reports[0].description.ends_with(", cap 1 per transcript"));
+        assert!(load_gold_file(&dir.join("missing.json")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

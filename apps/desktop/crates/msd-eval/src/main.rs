@@ -5,6 +5,15 @@
 //!                [--model-id NAME] [--md OUT.md] [--json OUT.json]
 //! msd-eval run   ... --pool POOL.json   (top-5 files of every system per question, for judging)
 //! msd-eval run   ... --ranks RANKS.json (keyword and dense ranks of each hybrid hit)
+//! msd-eval run   ... --dump-chunks CHUNKS.json (every passage as the app chunks it)
+//! msd-eval run   ... --candidates OUT.json (per question: the engine's keyword, dense and fused
+//!                    lists before reranking, the floors, de-duplication, MMR and the cap; the
+//!                    floor features; the final answers with the floor on, off, and MMR off)
+//! msd-eval run   ... --gold FILE   (questions from FILE instead of <fixtures>\gold.json; keep
+//!                    FILE outside the fixture folder)
+//! msd-eval run   ... --rerank-url http://127.0.0.1:PORT   (rerank with a llama-server in rerank mode)
+//! msd-eval run   ... --no-mmr      (skip the MMR reordering)
+//! msd-eval run   ... --cap N       (N passages per transcript instead of the app's 3)
 //! msd-eval bench [--dir DIR] [--chunks 100000] [--queries 300] [--json OUT.json]
 //! ```
 
@@ -12,8 +21,8 @@ use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 
-use msd_eval::http_embedder::{HttpEmbedder, LocalServer};
-use msd_eval::{bench, default_fixture_root, load_gold, markdown, run_all};
+use msd_eval::http_embedder::{HttpEmbedder, HttpReranker, LocalServer};
+use msd_eval::{bench, default_fixture_root, markdown, run_all, RunOptions};
 use msd_types::Embedder;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -42,6 +51,34 @@ fn run(args: &[String]) -> Result<(), String> {
         .map(PathBuf::from)
         .unwrap_or_else(default_fixture_root);
     let model_id = arg(args, "--model-id").unwrap_or_else(|| "embeddinggemma-2-Q8_0".to_string());
+    let options = RunOptions {
+        gold: arg(args, "--gold").map(PathBuf::from),
+        no_mmr: args.iter().any(|a| a == "--no-mmr"),
+        cap: match arg(args, "--cap") {
+            Some(value) => Some(
+                value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|cap| *cap >= 1)
+                    .ok_or("--cap needs a whole number, 1 or more")?,
+            ),
+            None => None,
+        },
+    };
+    if let Some(gold) = &options.gold {
+        let name = gold.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let inside =
+            gold.parent()
+                .is_some_and(|dir| match (dir.canonicalize(), root.canonicalize()) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => dir == root,
+                });
+        if inside && name != "gold.json" && name != "questions.json" {
+            return Err(format!(
+                "Keep {name} outside the fixture folder: every other .json there is read as a transcript."
+            ));
+        }
+    }
     let mut _server: Option<LocalServer> = None;
     let mut url = arg(args, "--embed-url");
     if url.is_none() {
@@ -56,6 +93,9 @@ fn run(args: &[String]) -> Result<(), String> {
         Some(url) => Some(Arc::new(HttpEmbedder::connect(&url, &model_id)?)),
         None => None,
     };
+    if let Some(url) = arg(args, "--rerank-url") {
+        msd_types::models().set_reranker(Some(Arc::new(HttpReranker::connect(&url)?)));
+    }
     if let Some(file) = arg(args, "--chunks") {
         let engine = msd_eval::FixtureEngine::build(&root, None, msd_eval::no_floor())?;
         let id = engine
@@ -90,11 +130,15 @@ fn run(args: &[String]) -> Result<(), String> {
         if embedder.is_some() {
             engine.engine.embed_pending()?;
         }
-        let response = engine.engine.search_with(&msd_types::api::SearchQuery {
-            query,
-            limit: Some(10),
-            ..Default::default()
-        })?;
+        let response = engine.engine.eval_search(
+            &msd_types::api::SearchQuery {
+                query,
+                limit: Some(10),
+                max_per_transcript: options.cap,
+                ..Default::default()
+            },
+            &options.switches(),
+        )?;
         println!(
             "confidence={} mode={} p={:.3}",
             response.confidence, response.search_mode, response.answerability
@@ -120,7 +164,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--dump") {
-        for row in msd_eval::features(&root, embedder.clone())? {
+        for row in msd_eval::features(&root, embedder.clone(), &options)? {
             println!(
                 "{:<16} {:<16} ans={} cos={} gap={:.3} cov={:.2} agree={} hits={}",
                 row.qid,
@@ -137,14 +181,52 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
+    if let Some(out) = arg(args, "--dump-chunks") {
+        // Every passage as the app chunks it, for experiments outside the engine.
+        let built = msd_eval::FixtureEngine::build(&root, None, msd_eval::no_floor())?;
+        let mut rows = Vec::new();
+        for (id, file) in &built.files {
+            for (ord, passage) in built.engine.all_chunks(id)?.into_iter().enumerate() {
+                rows.push(serde_json::json!({
+                    "file": file,
+                    "ord": ord,
+                    "id": passage.ids.first().cloned().unwrap_or_default(),
+                    "tokens": passage.est_tokens,
+                    // The passage's own words, without the reader's time and speaker labels.
+                    "text": passage.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" "),
+                }));
+            }
+        }
+        println!("{} passages", rows.len());
+        let json = serde_json::to_string(&rows).map_err(|e| e.to_string())?;
+        return std::fs::write(&out, json).map_err(|e| e.to_string());
+    }
+    if let Some(out) = arg(args, "--candidates") {
+        // The engine's own candidate lists and final answers, for experiments outside the engine.
+        let rows = msd_eval::candidates(&root, embedder, &options)?;
+        let count = |pred: &dyn Fn(&msd_eval::CandidateQuestion) -> bool| {
+            rows.iter().filter(|row| pred(row)).count()
+        };
+        println!(
+            "{} questions ({} answerable): {} hybrid, {} keyword only, {} with a keyword list cut short by its deadline{}",
+            rows.len(),
+            count(&|row| row.answerable),
+            count(&|row| row.search_mode == "hybrid"),
+            count(&|row| row.search_mode == "keyword_only"),
+            count(&|row| row.keyword_partial),
+            options.label()
+        );
+        let json = serde_json::to_string(&rows).map_err(|e| e.to_string())?;
+        return std::fs::write(&out, json).map_err(|e| e.to_string());
+    }
     if let Some(out) = arg(args, "--ranks") {
         let embedder = embedder.ok_or("--ranks needs an embedding model")?;
-        let json =
-            serde_json::to_string(&msd_eval::ranks(&root, embedder)?).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(&msd_eval::ranks(&root, embedder, &options)?)
+            .map_err(|e| e.to_string())?;
         return std::fs::write(&out, json).map_err(|e| e.to_string());
     }
     if let Some(out) = arg(args, "--pool") {
-        let pooled = msd_eval::pool(&root, embedder)?;
+        let pooled = msd_eval::pool(&root, embedder, &options)?;
         let files: usize = pooled.iter().map(|q| q.files.len()).sum();
         println!(
             "{} questions, {files} question-file pairs to judge",
@@ -153,8 +235,8 @@ fn run(args: &[String]) -> Result<(), String> {
         let json = serde_json::to_string_pretty(&pooled).map_err(|e| e.to_string())?;
         return std::fs::write(&out, json).map_err(|e| e.to_string());
     }
-    let gold = load_gold(&root)?;
-    let reports = run_all(&root, embedder)?;
+    let gold = options.load_gold(&root)?;
+    let reports = run_all(&root, embedder, &options)?;
     let md = markdown(&reports, &gold);
     println!("{md}");
     if let Some(out) = arg(args, "--md") {

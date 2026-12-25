@@ -12,6 +12,9 @@
 //!   other starts; a downloaded copy, which may live on another drive, is hashed at every start.
 //! - Before any server starts, the start check (plan 7.7, [`crate::startcheck`]) reads the
 //!   import tables and runs `llama-server --version`.
+//! - The reranker, when the manifest has one, runs on the CPU at below-normal priority. T2/T3 load
+//!   it after the embed server and keep it; T1 loads it on the first search and unloads it when
+//!   idle; T0 never uses it. Short memory keeps it off, and search never waits for it to load.
 //! - A host thread keeps background servers polite (plan 4.3, [`crate::host`]).
 //! - Search never waits for any of this: empty slots mean BM25-only search.
 
@@ -36,6 +39,7 @@ use crate::chat::LlamaChat;
 use crate::embed::LlamaEmbedder;
 use crate::host;
 use crate::launch::{Device, ServerRole};
+use crate::rerank::LlamaReranker;
 use crate::startcheck::{self, StartCheck};
 use crate::supervisor::{ManagedServer, ServerConfig, ServerStatus};
 
@@ -48,6 +52,7 @@ struct Runtime {
     benchmarking: AtomicBool,
     embed: Mutex<Option<Arc<ManagedServer>>>,
     chat: Mutex<Option<Arc<ManagedServer>>>,
+    rerank: Mutex<Option<Arc<ManagedServer>>>,
     tier: Mutex<Option<TierChoice>>,
     embed_model: Mutex<Option<String>>,
     chat_model: Mutex<Option<String>>,
@@ -132,6 +137,7 @@ pub fn start_models_with(
         benchmarking: AtomicBool::new(false),
         embed: Mutex::new(None),
         chat: Mutex::new(None),
+        rerank: Mutex::new(None),
         tier: Mutex::new(None),
         embed_model: Mutex::new(None),
         chat_model: Mutex::new(None),
@@ -159,9 +165,10 @@ fn host_loop(rt: Arc<Runtime>) {
     let mut tick = 0u32;
     while !stopped(&rt) {
         let priority = host::background_priority(host::since_last_input());
+        // Apply on a change, and every 30 s for a server that restarted meanwhile. The reranker
+        // keeps its start-time priority: it only runs while somebody waits for a search.
         let embed = rt.embed.lock().ok().and_then(|e| e.clone());
         if let Some(server) = embed {
-            // Apply on a change, and every 30 s for a server that restarted meanwhile.
             if last_priority != Some(priority) || tick.is_multiple_of(30) {
                 server.set_background_priority(priority);
                 last_priority = Some(priority);
@@ -187,7 +194,8 @@ fn stop_runtime(rt: &Runtime) {
     rt.stop.store(true, Ordering::SeqCst);
     models().set_chat(None);
     models().set_embedder(None);
-    for server in [rt.chat.lock(), rt.embed.lock()]
+    models().set_reranker(None);
+    for server in [rt.chat.lock(), rt.rerank.lock(), rt.embed.lock()]
         .into_iter()
         .filter_map(|g| g.ok().and_then(|mut s| s.take()))
     {
@@ -316,7 +324,7 @@ pub fn running_pids() -> Vec<u32> {
     let Some(rt) = guard.as_ref() else {
         return Vec::new();
     };
-    [&rt.embed, &rt.chat]
+    [&rt.embed, &rt.chat, &rt.rerank]
         .iter()
         .filter_map(|s| s.lock().ok().and_then(|g| g.clone()))
         .filter_map(|s| s.pid())
@@ -343,6 +351,10 @@ pub fn tier_choice() -> Option<TierChoice> {
 /// Stable embedding model id: the engine re-embeds when it changes.
 pub fn embed_model_id(c: &Component) -> String {
     format!("{}-{}", c.file.trim_end_matches(".gguf"), &c.sha256[..8])
+}
+
+pub fn rerank_model_id(c: &Component) -> String {
+    embed_model_id(c)
 }
 
 pub fn chat_model_id(c: &Component) -> String {
@@ -600,6 +612,11 @@ fn run(rt: Arc<Runtime>) {
         if chat_blocked && take_and_stop(&rt.chat) {
             models().set_chat(None);
         }
+        // A blocked reranker is no message: search works the same way without it.
+        let rerank_blocked = runtime_blocked || blocked(Role::Rerank);
+        if rerank_blocked && take_and_stop(&rt.rerank) {
+            models().set_reranker(None);
+        }
         let exe = manifest
             .by_role(Role::Runtime)
             .filter(|_| !runtime_blocked)
@@ -676,6 +693,39 @@ fn run(rt: Arc<Runtime>) {
                         embed_retry_at = Instant::now() + Duration::from_secs(60);
                     }
                 }
+            }
+        }
+
+        // The reranker, when there is one: published at once, loaded in the background.
+        let have_rerank = rt.rerank.lock().map(|r| r.is_some()).unwrap_or(true);
+        let rerank_c = manifest
+            .by_role(Role::Rerank)
+            .filter(|c| !rerank_blocked && choice.tier != Tier::T0 && quick_ready(c, &layout));
+        if let (Some(exe), Some(c), false, false) = (&exe, rerank_c, have_rerank, stopped(&rt)) {
+            let server = ManagedServer::new(ServerConfig {
+                role: ServerRole::Rerank,
+                exe: exe.clone(),
+                model: layout.file_path(c),
+                logs_dir: logs.clone(),
+                ctx: 2048,
+                threads: hw.rerank_threads(),
+                preferred: Device::Cpu,
+                gpu_name: None,
+                pooling: None,
+                model_mb: c.size / (1024 * 1024),
+                health_timeout: Duration::from_secs(120),
+                background: true,
+            });
+            models().set_reranker(Some(Arc::new(LlamaReranker::new(
+                Arc::clone(&server),
+                rerank_model_id(c),
+            ))));
+            if let Ok(mut slot) = rt.rerank.lock() {
+                *slot = Some(Arc::clone(&server));
+            }
+            if choice.tier.eager_rerank() {
+                // On its own thread; a failure shows up as "fast mode" and is tried again later.
+                let _ = server.ensure_running_until(&|| true);
             }
         }
 
@@ -757,6 +807,12 @@ fn run(rt: Arc<Runtime>) {
             }
         }
 
+        if let Some(server) = rt.rerank.lock().ok().and_then(|r| r.clone()) {
+            let idle = Duration::from_secs(choice.tier.chat_idle_unload_mins() * 60);
+            if !choice.tier.eager_rerank() && server.is_running() && server.idle_for() > idle {
+                server.stop();
+            }
+        }
         // Idle unload and remembering a forced CPU switch.
         if let Some(server) = rt.chat.lock().ok().and_then(|c| c.clone()) {
             let idle = Duration::from_secs(choice.tier.chat_idle_unload_mins() * 60);

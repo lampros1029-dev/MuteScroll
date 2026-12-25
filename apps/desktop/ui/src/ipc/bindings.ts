@@ -122,6 +122,10 @@ export type SearchResponse = {
   confidence: string;
   search_mode: string;
   note?: string | null;
+  /** `on` when the reranker ordered the results, `fast mode` when it could not, else `none`. */
+  rerank_mode?: string;
+  /** With confidence `none` only: up to 3 closest passages, for the person to judge. */
+  closest?: SearchHit[];
 };
 
 export type Citation = {

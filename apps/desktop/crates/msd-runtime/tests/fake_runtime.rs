@@ -13,8 +13,9 @@ use msd_runtime::chat::LlamaChat;
 use msd_runtime::embed::LlamaEmbedder;
 use msd_runtime::launch::{Device, ServerRole};
 use msd_runtime::memory::Guard;
+use msd_runtime::rerank::{LlamaReranker, MIN_PASSAGES};
 use msd_runtime::supervisor::{ManagedServer, ServerConfig, ServerStatus};
-use msd_types::backend::{ChatMessage, ChatModel, ChatRole, Embedder, GenParams};
+use msd_types::backend::{ChatMessage, ChatModel, ChatRole, Embedder, GenParams, Reranker};
 
 fn fake_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_msd-fake-llama-server"))
@@ -877,4 +878,111 @@ fn the_start_check_maps_exit_codes_to_kinds() {
         eprintln!("the fake links the VC++ runtime statically: {imports:?}");
     }
     assert!(!check(&exe.with_file_name("missing.exe"), limit, &in_system_dir).is_ok());
+}
+
+fn passages(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|t| t.to_string()).collect()
+}
+
+/// Rerank calls the fake server has answered.
+fn reranks(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("logs").join("llama-rerank.log"))
+        .unwrap_or_default()
+        .matches("fake: reranked")
+        .count()
+}
+
+#[test]
+fn a_search_never_waits_for_the_reranker_to_load() {
+    let dir = scratch("rerank");
+    let server = ManagedServer::new(config(&dir, ServerRole::Rerank, "rr.gguf", Device::Cpu));
+    let reranker = LlamaReranker::new(Arc::clone(&server), "fake-rerank-1");
+    let texts = passages(&["the weather in May", "the price per seat is 20", "a price"]);
+
+    // Not running: an error at once, and the load goes on by itself.
+    let asked = Instant::now();
+    assert!(reranker.rerank("price per seat", &texts).is_err());
+    assert!(
+        asked.elapsed() < Duration::from_millis(250),
+        "{:?}",
+        asked.elapsed()
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !server.is_running() || server.status().0 != ServerStatus::Ready {
+        assert!(Instant::now() < deadline, "{:?}", server.status());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // A search holding the library gets what is remembered, and nothing is asked for it.
+    assert_eq!(
+        reranker.ready_scores("price per seat", &texts).unwrap(),
+        vec![None; 3]
+    );
+    assert_eq!(reranks(&dir), 0);
+
+    // Scores come back in the order of the passages, whatever order the server answers in.
+    let scores = reranker.rerank("price per seat", &texts).unwrap();
+    assert_eq!(scores, vec![-1.0, 2.0, 0.0]);
+    assert_eq!(reranks(&dir), 1);
+
+    // The same question again is remembered, one new passage is the only one read.
+    assert_eq!(reranker.rerank("price per seat", &texts).unwrap(), scores);
+    assert_eq!(reranks(&dir), 1);
+    let more = passages(&["the price per seat is 20", "price per month"]);
+    assert_eq!(
+        reranker.rerank("price per seat", &more).unwrap(),
+        vec![2.0, 1.0]
+    );
+    let known = passages(&["a price", "never read"]);
+    assert_eq!(
+        reranker.ready_scores(" price per seat ", &known).unwrap(),
+        vec![Some(0.0), None]
+    );
+    let log = std::fs::read_to_string(dir.join("logs").join("llama-rerank.log")).unwrap();
+    assert!(log.contains("fake: reranked 1"), "{log}");
+    assert!(reranker.max_passages() >= MIN_PASSAGES);
+    server.stop();
+}
+
+#[test]
+fn a_reranker_that_misses_the_deadline_rests() {
+    let dir = scratch("rerank-slow");
+    let server = ManagedServer::new(config(
+        &dir,
+        ServerRole::Rerank,
+        "slowrerank.gguf",
+        Device::Cpu,
+    ));
+    let reranker =
+        LlamaReranker::with_deadline(Arc::clone(&server), "fake", Duration::from_millis(400));
+    server.ensure_running().unwrap();
+    let texts = passages(&["one", "two"]);
+    let asked = Instant::now();
+    assert!(reranker.rerank("one", &texts).is_err());
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
+    // The next search does not wait at all, and later ones read fewer passages.
+    let asked = Instant::now();
+    assert!(reranker
+        .rerank("two", &texts)
+        .unwrap_err()
+        .contains("resting"));
+    assert!(asked.elapsed() < Duration::from_millis(100));
+    assert!(reranker.max_passages() < 20, "{}", reranker.max_passages());
+    server.stop();
+}
+
+#[test]
+fn the_reranker_stays_off_when_memory_is_short() {
+    let dir = scratch("rerank-ram");
+    let mut cfg = config(&dir, ServerRole::Rerank, "rr.gguf", Device::Cpu);
+    cfg.model_mb = 157;
+    let server = ManagedServer::new(cfg);
+    server.set_ram_probe(Some(Arc::new(|| Some(500))));
+    assert!(server.ensure_running().is_err());
+    assert!(matches!(server.last_guard(), Some(Guard::RamLow { .. })));
+    assert!(!server.is_running());
 }

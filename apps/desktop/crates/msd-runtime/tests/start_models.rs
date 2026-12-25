@@ -33,6 +33,7 @@ fn verified_model(models_dir: &Path, file: &str, bytes: &[u8]) {
 const RUNTIME_BYTES: &[u8] = b"fake runtime archive";
 const EMBED_BYTES: &[u8] = b"GGUF fake embedding model";
 const CHAT_BYTES: &[u8] = b"GGUF fake chat model";
+const RERANK_BYTES: &[u8] = b"GGUF fake rerank model";
 
 /// The manifest for the fake components (the URLs are never used: the files are placed on disk).
 fn fake_manifest() -> Manifest {
@@ -80,6 +81,18 @@ size = {chat_len}
 sha256 = "{chat_sha}"
 license = "Apache-2.0"
 urls = ["http://127.0.0.1:9/fake-chat.gguf"]
+
+[[component]]
+id = "rerank"
+role = "rerank"
+name = "Best match"
+version = "fake"
+file = "fake-rerank.gguf"
+kind = "model"
+size = {rerank_len}
+sha256 = "{rerank_sha}"
+license = "Apache-2.0"
+urls = ["http://127.0.0.1:9/fake-rerank.gguf"]
 "#,
         runtime_len = RUNTIME_BYTES.len(),
         runtime_sha = sha256_hex(RUNTIME_BYTES),
@@ -87,6 +100,8 @@ urls = ["http://127.0.0.1:9/fake-chat.gguf"]
         embed_sha = sha256_hex(EMBED_BYTES),
         chat_len = CHAT_BYTES.len(),
         chat_sha = sha256_hex(CHAT_BYTES),
+        rerank_len = RERANK_BYTES.len(),
+        rerank_sha = sha256_hex(RERANK_BYTES),
     );
     Manifest::parse_with(&text, true).unwrap()
 }
@@ -111,6 +126,7 @@ fn install_fake_components(components: &Path) {
     let models_dir = components.join("models");
     verified_model(&models_dir, "fake-embed.gguf", EMBED_BYTES);
     verified_model(&models_dir, "fake-chat.gguf", CHAT_BYTES);
+    verified_model(&models_dir, "fake-rerank.gguf", RERANK_BYTES);
 }
 
 #[cfg(windows)]
@@ -195,6 +211,23 @@ fn start_models_publishes_both_slots_and_shutdown_cleans_up() {
         Err(e) => panic!("chat failed: {e}"),
     }
 
+    // The reranker is published without waiting for its model; soon it answers.
+    let reranker = models().reranker().expect("published with the others");
+    assert!(reranker.model_id().starts_with("fake-rerank-"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let scores = loop {
+        match reranker.rerank("blue sky", &["grey".into(), "a blue sky".into()]) {
+            Ok(scores) => break Some(scores),
+            // The memory guard may refuse it on a starved PC, as above.
+            Err(_) if Instant::now() > deadline => break None,
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    match scores {
+        Some(scores) => assert_eq!(scores, vec![-1.0, 1.0]),
+        None => println!("the reranker did not load on this PC"),
+    }
+
     let status = msd_runtime::status();
     assert_eq!(status.embed, "ready", "{status:?}");
     assert_eq!(status.chat_model.as_deref(), Some("Fake-Chat"));
@@ -206,6 +239,7 @@ fn start_models_publishes_both_slots_and_shutdown_cleans_up() {
     assert!(!pids.is_empty());
     msd_runtime::shutdown();
     assert!(models().embedder().is_none() && models().chat().is_none());
+    assert!(models().reranker().is_none());
     assert_eq!(msd_runtime::status().chat, "stopped");
     std::thread::sleep(Duration::from_millis(500));
     for pid in pids {

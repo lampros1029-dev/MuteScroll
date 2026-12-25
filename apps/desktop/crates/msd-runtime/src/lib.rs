@@ -3,6 +3,8 @@
 //! - [`start_models`] / [`shutdown`]: the startup entry points the app calls (shared contract).
 //! - [`embed::LlamaEmbedder`] and [`chat::LlamaChat`] implement `msd_types::backend::{Embedder,
 //!   ChatModel}` and are published in `msd_types::backend::models()`.
+//! - [`rerank::LlamaReranker`]: optional; improves the order of the first results, never waited
+//!   for while it loads.
 //! - [`supervisor::ManagedServer`]: Job Object, random port and key, `/health` wait, restart
 //!   policy with GPU → CPU fallback, memory guard, idle unload, and a load that a Stop can leave
 //!   ([`supervisor::ManagedServer::ensure_running_until`]).
@@ -17,6 +19,7 @@ pub mod job;
 pub mod launch;
 pub mod memory;
 pub mod models;
+pub mod rerank;
 pub mod server;
 pub mod startcheck;
 pub mod supervisor;

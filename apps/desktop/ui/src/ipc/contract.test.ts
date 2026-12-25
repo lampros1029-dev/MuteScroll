@@ -105,7 +105,7 @@ const READ_FIELDS: Record<string, string[]> = {
   Transcript: ["id", "title", "language", "creator", "duration_s", "source_url", "job_id", "method", "status", "chunk_count", "added_at", "libraries", "injection_flag"],
   Segment: ["idx", "start_ms", "end_ms", "speaker", "text", "uncertain_words"],
   SearchHit: ["id", "transcript_id", "timestamp", "text", "title", "start_ms", "end_ms", "link", "link_kind", "speakers", "language", "score", "bm25_rank", "dense_rank", "rerank_score"],
-  SearchResponse: ["results", "confidence", "search_mode", "note"],
+  SearchResponse: ["results", "confidence", "search_mode", "note", "rerank_mode", "closest"],
   ImportItem: ["file", "verdict", "transcript", "reason", "chunks"],
   ImportProgress: ["done", "total", "file", "verdict"],
   DownloadsScan: ["files"],

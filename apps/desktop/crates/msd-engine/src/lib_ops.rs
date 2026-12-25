@@ -2,6 +2,7 @@
 //! and delete transcripts. A transcript delete removes it from every index, the vector matrix and
 //! `sources\`.
 
+use msd_index::chunk::reading_parts;
 use msd_index::{LibraryRow, SqliteStore, TranscriptRow, DEFAULT_LIBRARY_ID};
 use msd_types::api::{Library, ReadRange, Segment, Transcript, TranscriptText};
 
@@ -178,6 +179,32 @@ impl Engine {
     pub fn transcript(&self, id: &str) -> Result<Option<Transcript>, String> {
         let store = self.store()?;
         transcript_info(&store, id)
+    }
+
+    /// Every segment of a transcript in order, with over-long ones (a transcript pasted as one
+    /// paragraph) in parts of about `part_chars` characters that share the segment's `idx`.
+    /// `None` when the transcript does not exist.
+    pub fn reading_segments(
+        &self,
+        id: &str,
+        part_chars: usize,
+    ) -> Result<Option<Vec<Segment>>, String> {
+        let store = self.store()?;
+        let Some(transcript) = transcript_info(&store, id)? else {
+            return Ok(None);
+        };
+        let segments = store.segments_range(id, None)?;
+        let total = total_seconds(
+            transcript.duration_s,
+            segments.iter().rev().find_map(|s| s.end_ms.or(s.start_ms)),
+        );
+        Ok(Some(
+            segments
+                .iter()
+                .flat_map(|s| reading_parts(s, transcript.language.as_deref(), part_chars))
+                .map(|part| api_segment(&part, total))
+                .collect(),
+        ))
     }
 
     /// Read a transcript (whole, by time, or by segment index), as verbatim lines.

@@ -364,15 +364,17 @@ export function toSearchHit(raw: unknown, index = 0): SearchHit | null {
 }
 
 export function toSearchResponse(raw: unknown): SearchResponse {
-  const results = listOf(raw, "results", "hits")
-    .map((row, index) => toSearchHit(row, index))
-    .filter((item): item is SearchHit => item !== null);
+  const toHits = (rows: unknown[]) =>
+    rows.map((row, index) => toSearchHit(row, index)).filter((item): item is SearchHit => item !== null);
+  const results = toHits(listOf(raw, "results", "hits"));
   const record = isRecord(raw) ? raw : {};
   return {
     results,
     confidence: str(record.confidence) || (results.length === 0 ? "none" : "medium"),
     search_mode: str(pick(record, "search_mode", "mode")) || "keyword",
     note: str(record.note),
+    rerank_mode: str(record.rerank_mode) || "none",
+    closest: toHits(Array.isArray(record.closest) ? record.closest : []),
   };
 }
 

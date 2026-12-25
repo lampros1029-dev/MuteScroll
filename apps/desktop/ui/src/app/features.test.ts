@@ -28,7 +28,7 @@ import {
 import { articlesFor, filterArticles, shortcuts } from "./screens/Help";
 import { hoursText, librarySummary, statusText } from "./screens/Libraries";
 import { citedPassage, focusFromStamp, focusIndex, markUncertain, segmentAt } from "./screens/Reader";
-import { confidenceLabel, creatorsOf, labDetails, modeLabel } from "./screens/Search";
+import { confidenceLabel, creatorsOf, labDetails, modeLabel, refineResults } from "./screens/Search";
 
 const segments: Segment[] = [
   { idx: 0, start_ms: 0, end_ms: 4000, speaker: "Speaker 1", text: "a" },
@@ -357,5 +357,19 @@ describe("Real IPC details (23 Dec)", () => {
     expect(acceptsEvent("k1", "k1", undefined)).toBe(true);
     expect(acceptsEvent("k1", "k1", "k2")).toBe(false);
     expect(acceptsEvent(null, "k1", "k1")).toBe(false);
+  });
+});
+
+describe("search refines its first results", () => {
+  const answer = (rerank_mode: string) => ({ results: [], confidence: "high", search_mode: "hybrid", rerank_mode });
+
+  it("shows the reranked order unless the list is in use or the reranker did not run", () => {
+    const quick = answer("none");
+    const better = answer("on");
+    expect(refineResults(quick, better, false)).toBe(better);
+    expect(refineResults(quick, better, true)).toBe(quick);
+    expect(refineResults(quick, answer("fast mode"), false)).toBe(quick);
+    // The quick search failed or was slower: anything is better than nothing.
+    expect(refineResults(null, better, true)).toBe(better);
   });
 });

@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use msd_engine::Engine;
-use msd_types::api::{ReadRange, SearchHit, SearchQuery, Transcript};
+use msd_types::api::{SearchHit, SearchQuery, Transcript};
 use msd_types::backend::{models, ChatMessage, ChatRole, GenParams};
 
 use crate::backend::{
@@ -22,6 +22,10 @@ use crate::backend::{
     Passage, SearchOutcome, SearchRequest, SegmentInfo, TranscriptInfo,
 };
 use crate::text::{sanitize, sanitize_line};
+
+/// Characters of one part of a long paragraph (a transcript pasted without line breaks): about
+/// ten of them fit in one `fetch`.
+const PART_CHARS: usize = 600;
 
 /// `msd_index::DEFAULT_LIBRARY_ID`.
 pub const DEFAULT_LIBRARY_ID: &str = "lib_all";
@@ -223,7 +227,6 @@ impl LibraryBackend for EngineBackend {
     }
 
     fn search(&self, request: &SearchRequest) -> Result<SearchOutcome, BackendError> {
-        let engine = self.engine.lock()?;
         let query = SearchQuery {
             query: request.query.clone(),
             library: None,
@@ -242,6 +245,12 @@ impl LibraryBackend for EngineBackend {
             shared_only: true,
             rerank: None,
         };
+        // The reranker reads without the lock, so the app goes on meanwhile.
+        let job = self.engine.lock()?.rerank_job(&query);
+        if let Some(job) = job {
+            job.run();
+        }
+        let engine = self.engine.lock()?;
         let response = engine.search_with(&query).map_err(unavailable)?;
         Ok(SearchOutcome {
             passages: response.results.iter().map(passage_from_hit).collect(),
@@ -268,18 +277,11 @@ impl LibraryBackend for EngineBackend {
 
     fn segments(&self, transcript_id: &str) -> Result<Option<Vec<SegmentInfo>>, BackendError> {
         let engine = self.engine.lock()?;
-        if engine
-            .transcript(transcript_id)
-            .map_err(unavailable)?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let text = engine
-            .read_transcript_range(transcript_id, &ReadRange::default())
+        let segments = engine
+            .reading_segments(transcript_id, PART_CHARS)
             .map_err(unavailable)?;
-        Ok(Some(
-            text.segments
+        Ok(segments.map(|segments| {
+            segments
                 .into_iter()
                 .map(|segment| SegmentInfo {
                     idx: segment.idx,
@@ -289,8 +291,8 @@ impl LibraryBackend for EngineBackend {
                     text: segment.text,
                     uncertain_words: segment.uncertain_words,
                 })
-                .collect(),
-        ))
+                .collect()
+        }))
     }
 
     fn chatbot(&self, id_or_name: &str) -> Result<Option<ChatbotInfo>, BackendError> {
@@ -329,13 +331,24 @@ impl EngineBackend {
             return Err(BackendError::ModelUnavailable);
         };
         let context = {
-            let engine = self.engine.lock()?;
             let libraries = if request.libraries.iter().any(|id| id == DEFAULT_LIBRARY_ID) {
                 None
             } else {
                 Some(request.libraries.clone())
             };
-            engine
+            let job = self.engine.lock()?.answer_rerank_job(
+                &request.question,
+                None,
+                libraries.clone(),
+                request.transcript_id.as_deref(),
+                "t2",
+                true,
+            );
+            if let Some(job) = job {
+                job.run();
+            }
+            self.engine
+                .lock()?
                 .answer_context(
                     &request.question,
                     None,
