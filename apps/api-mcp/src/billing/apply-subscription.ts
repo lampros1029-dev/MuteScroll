@@ -5,6 +5,9 @@ import type { SubscriptionChange } from "./provider.js";
 
 export type ApplyResult = "applied" | "duplicate" | "ignored";
 
+type GrantChange = Extract<SubscriptionChange, { kind: "grant_pack" | "add_seat" | "remove_seat" }>;
+type PlanChange = Exclude<SubscriptionChange, GrantChange>;
+
 /**
  * Applies one verified notification. A repeated event id does not change the plan again.
  * A signature-valid event whose user does not match the checkout link is ignored and does not call setPlan.
@@ -17,6 +20,7 @@ export async function applySubscriptionChange(
   change: SubscriptionChange,
   now: number,
 ): Promise<ApplyResult> {
+  if (isGrant(change)) return applyGrant(users, events, links, eventId, change, now);
   const claimed = await events.claim(eventId, now);
   if (!claimed) return "duplicate";
   try {
@@ -40,7 +44,50 @@ export async function applyDueDowngrades(users: UserStore, events: BillingEventL
   }
 }
 
-async function applyChange(users: UserStore, events: BillingEventLog, change: SubscriptionChange, now: number): Promise<void> {
+function isGrant(change: SubscriptionChange): change is GrantChange {
+  return change.kind === "grant_pack" || change.kind === "add_seat" || change.kind === "remove_seat";
+}
+
+/**
+ * Packs and seats are recorded by their own Paddle id, so applying one twice changes nothing. The event id is
+ * therefore recorded last. If the process dies or the database goes away at any point, either the event is
+ * not recorded and Paddle's retry finishes the grant, or everything was already done.
+ */
+async function applyGrant(
+  users: UserStore,
+  events: BillingEventLog,
+  links: BillingLinkStore,
+  eventId: string,
+  change: GrantChange,
+  now: number,
+): Promise<ApplyResult> {
+  if (await events.has(eventId)) return "duplicate";
+  const authorized = (await authorizeBillingSubject(links, change.subject, change.userId)) === change.userId;
+  if (authorized) await writeGrant(users, change, now);
+  const first = await events.claim(eventId, now);
+  if (!authorized) return "ignored";
+  return first ? "applied" : "duplicate";
+}
+
+async function writeGrant(users: UserStore, change: GrantChange, now: number): Promise<void> {
+  switch (change.kind) {
+    case "grant_pack":
+      await users.grantPack(change.grantKey, change.userId, change.credits, now);
+      return;
+    case "add_seat":
+      await users.grantSeat(change.grantKey, change.userId, now);
+      return;
+    case "remove_seat":
+      await users.revokeSeat(change.grantKey, change.userId);
+      return;
+    default: {
+      const neverChange: never = change;
+      throw neverChange;
+    }
+  }
+}
+
+async function applyChange(users: UserStore, events: BillingEventLog, change: PlanChange, now: number): Promise<void> {
   switch (change.kind) {
     case "assign":
       await users.setPlan(change.userId, change.plan);
@@ -50,19 +97,6 @@ async function applyChange(users: UserStore, events: BillingEventLog, change: Su
       return;
     case "cancel":
       await applyCancel(users, events, change, now);
-      return;
-    case "grant_pack":
-      if (await users.claimGrant(change.grantKey, change.userId, "pack", now)) {
-        await users.addBonusCredits(change.userId, change.credits);
-      }
-      return;
-    case "add_seat":
-      if (await users.claimGrant(change.grantKey, change.userId, "seat", now)) {
-        await users.addExtraSeat(change.userId);
-      }
-      return;
-    case "remove_seat":
-      if (await users.releaseGrant(change.grantKey)) await users.removeExtraSeat(change.userId);
       return;
     default: {
       const neverChange: never = change;
