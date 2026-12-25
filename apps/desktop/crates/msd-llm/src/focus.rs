@@ -4,8 +4,9 @@
 //! sit well before the cited moment: "Open at 00:00" for a line said at 00:38. After the answer
 //! is written, each cited `[n]` is matched to the line in its passage that shares the most words
 //! and numbers with the sentences citing it. The quote becomes that line plus one line on each
-//! side, and the timestamp, reader link and source link move to it. The window the model read
-//! (`text`) is kept, so the rest can still be shown.
+//! side, and the timestamp, reader link and source link move to it. A number of the answer that
+//! was said elsewhere in the passage brings its own line along. The window the model read (`text`)
+//! is kept, so the rest can still be shown.
 
 use msd_normalize::noise::is_stopword;
 use msd_normalize::{normalize_text, stem_token, tokens};
@@ -15,6 +16,8 @@ use crate::verify::citation_numbers;
 
 /// Lines on each side of the cited line that stay in the quote.
 const CONTEXT_LINES: usize = 1;
+/// Lines from elsewhere in the passage that join the quote for the numbers they hold.
+const NUMBER_LINES: usize = 3;
 
 /// Focus every cited source on its best-matching line. Sources the answer does not cite, and
 /// sources where no line shares a word with the citing sentences, are left as they are.
@@ -197,16 +200,14 @@ fn focus_source(source: &mut AnswerSource, claim: &str, question: &str) {
     }
     let mut asked = words(question, language.as_deref());
     asked.dedup();
-    let weight = |w: &String| {
-        if w.chars().any(|c| c.is_ascii_digit()) {
-            3
-        } else {
-            1
-        }
-    };
+    let is_number = |w: &String| w.chars().any(|c| c.is_ascii_digit());
+    let weight = |w: &String| if is_number(w) { 3 } else { 1 };
+    let said: Vec<Vec<String>> = lines
+        .iter()
+        .map(|line| words(spoken(line), language.as_deref()))
+        .collect();
     let mut best: Option<(usize, usize)> = None;
-    for (index, line) in lines.iter().enumerate() {
-        let have = words(spoken(line), language.as_deref());
+    for (index, have) in said.iter().enumerate() {
         let score: usize = wanted
             .iter()
             .filter(|w| have.contains(w))
@@ -226,7 +227,30 @@ fn focus_source(source: &mut AnswerSource, claim: &str, question: &str) {
     };
     let from = index.saturating_sub(CONTEXT_LINES);
     let to = (index + CONTEXT_LINES).min(lines.len() - 1);
-    source.quote = lines[from..=to].join("\n");
+    let mut quoted: Vec<usize> = (from..=to).collect();
+    let most = quoted.len() + NUMBER_LINES;
+    for number in wanted.iter().filter(|w| is_number(w)) {
+        if quoted.len() == most {
+            break;
+        }
+        if quoted.iter().any(|&i| said[i].contains(number)) {
+            continue;
+        }
+        // The line must share a word with the claim too: "14" alone may count something else.
+        let shared = |i: usize| wanted.iter().filter(|w| said[i].contains(w)).count();
+        let line = (0..lines.len())
+            .filter(|&i| said[i].contains(number))
+            .filter(|&i| wanted.iter().any(|w| !is_number(w) && said[i].contains(w)))
+            .max_by_key(|&i| (shared(i), std::cmp::Reverse(i)));
+        quoted.extend(line);
+    }
+    quoted.sort_unstable();
+    source.quote = quoted
+        .iter()
+        .map(|&i| lines[i])
+        .collect::<Vec<_>>()
+        .join("\n");
+    let to = quoted.last().copied().unwrap_or(to);
     let (Some(label), Some(seconds)) = (line_label(lines[index]), line_seconds(lines[index]))
     else {
         // Untimed paragraphs: the quote is focused, the paragraph label stays.
@@ -363,6 +387,35 @@ mod tests {
             &[1],
         );
         assert_eq!(s[0].timestamp, "[00:41]");
+    }
+
+    #[test]
+    fn every_number_of_the_answer_is_among_the_quoted_lines() {
+        let text = "[00:00] Welcome back to the show.\n\
+[00:04] Today we talk about pricing and the 3.5% fee.\n\
+[00:12] We kept the words as they were said.\n\
+[00:20] Every answer shows where it was said.\n\
+[00:31] Costs went from 1,000 to 1,250 dollars.\n\
+[00:40] There are 14 people here today.\n\
+[00:47] Thanks for listening.";
+        let answer = "They talk about a 3.5% fee, and costs went up to 1,250 dollars [1]. \
+                      Nobody else said 14 [2].";
+        let mut s = vec![source(1, text)];
+        focus_cited_for("What fee do they talk about?", answer, &mut s, &[1]);
+        let quoted: Vec<&str> = s[0].quote.lines().collect();
+        assert_eq!(s[0].timestamp, "[00:04]");
+        assert_eq!(quoted.len(), 4, "{}", s[0].quote);
+        assert_eq!(
+            quoted[1],
+            "[00:04] Today we talk about pricing and the 3.5% fee."
+        );
+        assert_eq!(quoted[3], "[00:31] Costs went from 1,000 to 1,250 dollars.");
+        assert_eq!(s[0].end_timestamp, "[00:31]");
+
+        // A number that only happens to stand in an unrelated line brings nothing in.
+        let mut s = vec![source(1, text)];
+        focus_cited("The 3.5% fee and 14 other things [1].", &mut s, &[1]);
+        assert_eq!(s[0].quote.lines().count(), 3, "{}", s[0].quote);
     }
 
     #[test]

@@ -101,7 +101,10 @@ fn a_real_reranker_reads_passages_through_the_app() {
         assert_eq!(ready, scores.iter().copied().map(Some).collect::<Vec<_>>());
         assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
     }
-    eprintln!("passages this PC reads in time: {}", reranker.max_passages());
+    eprintln!(
+        "passages this PC reads in time: {}",
+        reranker.max_passages()
+    );
 
     server.stop();
     assert!(!server.is_running());
