@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { payerIdOf, type Caller } from "../caller.js";
 import type { CreditQuota } from "../quota/credit-quota.js";
-import type { CreditLedger } from "./credit-ledger.js";
+import { creditsLeft, type CreditLedger } from "./credit-ledger.js";
 import { nextPeriodStart, periodKey, unlimitedPeriodKey } from "./period.js";
 import { planDefinition, type PlanId } from "./plans.js";
 
@@ -28,22 +28,10 @@ export interface Hold {
 
 export type HoldOutcome = { readonly ok: true; readonly hold: Hold } | { readonly ok: false; readonly resetAt: number };
 
-/** Pack balance for one account. Missing users read as zero. */
-export interface BonusBalance {
-  get(userId: string): Promise<number>;
-  consume(userId: string, credits: number): Promise<void>;
-}
-
-const NO_BONUS: BonusBalance = {
-  get: async () => 0,
-  consume: async () => undefined,
-};
-
 export interface BillingDeps {
   readonly quota: CreditQuota;
   readonly ledger: CreditLedger;
   readonly now: () => number;
-  readonly bonus?: BonusBalance;
 }
 
 export interface AccountCreditSnapshot {
@@ -56,11 +44,7 @@ export interface AccountCreditSnapshot {
 
 /** Anonymous runs pay from the sliding-window quota; account runs pay from the plan's monthly credits. */
 export class Billing {
-  private readonly bonus: BonusBalance;
-
-  constructor(private readonly deps: BillingDeps) {
-    this.bonus = deps.bonus ?? NO_BONUS;
-  }
+  constructor(private readonly deps: BillingDeps) {}
 
   async hold(caller: Caller, jobId: string): Promise<HoldOutcome> {
     if (caller.kind === "anonymous") return this.holdAnonymous(caller.clientKey);
@@ -75,22 +59,22 @@ export class Billing {
 
   /**
    * Monthly allowance, period usage, and pack credits for a signed-in account. An unlimited account
-   * reports `UNLIMITED_ALLOWANCE_CREDITS` in place of the plan's allowance; its usage is the real figure,
-   * free runs included. Once it is not unlimited any more, only its paid usage is reported.
+   * reports `UNLIMITED_ALLOWANCE_CREDITS` in place of the plan's allowance; its usage counts
+   * free runs too. Once it is not unlimited any more, only its plan usage is reported. Credits a pack paid
+   * are never in the usage: they come off `bonus`.
    */
   async accountSnapshot(userId: string, plan: PlanId, unlimited = false): Promise<AccountCreditSnapshot> {
     const now = this.deps.now();
-    const paid = await this.deps.ledger.used(userId, periodKey(now));
-    const used = unlimited ? paid + (await this.deps.ledger.used(userId, unlimitedPeriodKey(now))) : paid;
-    const allowance = unlimited ? UNLIMITED_ALLOWANCE_CREDITS : planDefinition(plan).monthlyCredits;
-    const bonus = Math.max(0, await this.bonus.get(userId));
-    return {
-      remaining: Math.max(0, allowance - used) + bonus,
-      allowance,
-      used,
-      bonus,
-      resetsAt: nextPeriodStart(now),
-    };
+    const balance = await this.deps.ledger.balance(userId, periodKey(now));
+    const paid = balance.charged + balance.held;
+    const common = { bonus: balance.pack, resetsAt: nextPeriodStart(now) };
+    if (unlimited) {
+      const allowance = UNLIMITED_ALLOWANCE_CREDITS;
+      const used = paid + (await this.deps.ledger.used(userId, unlimitedPeriodKey(now)));
+      return { ...common, remaining: Math.max(0, allowance - used) + balance.pack, allowance, used };
+    }
+    const allowance = planDefinition(plan).monthlyCredits;
+    return { ...common, remaining: creditsLeft(allowance, balance), allowance, used: paid };
   }
 
   resetAt(caller: Caller): number {
@@ -109,37 +93,29 @@ export class Billing {
     const runKey = randomUUID();
     if (unlimited) return this.holdUnlimited(userId, jobId, runKey, now);
     const period = periodKey(now);
-    const monthly = planDefinition(plan).monthlyCredits;
-    const bonus = Math.max(0, await this.bonus.get(userId));
-    const budget = monthly + bonus;
+    const allowance = planDefinition(plan).monthlyCredits;
     const reserved = await this.deps.ledger.reserve({
       userId,
       jobId,
       runKey,
       period,
       credits: RUN_HOLD_CREDITS,
-      allowance: budget,
+      allowance,
       now,
     });
     if (!reserved.ok) return { ok: false, resetAt: nextPeriodStart(now) };
     const hold: Hold = {
       settle: async (creditsCharged) => {
-        const usedBefore = await this.deps.ledger.used(userId, period);
-        const committedBefore = Math.max(0, usedBefore - RUN_HOLD_CREDITS);
-        const room = Math.max(0, budget - committedBefore);
-        const charged = Math.max(0, Math.min(creditsCharged, room));
         await this.deps.ledger.settle({
           userId,
           jobId,
           runKey,
           period,
           reserved: RUN_HOLD_CREDITS,
-          charged,
+          charged: creditsCharged,
+          allowance,
           now: this.deps.now(),
         });
-        const monthlyRoom = Math.max(0, monthly - committedBefore);
-        const fromBonus = Math.max(0, charged - monthlyRoom);
-        if (fromBonus > 0) await this.bonus.consume(userId, fromBonus);
       },
     };
     return { ok: true, hold };

@@ -113,11 +113,6 @@ export class PgUserStore implements UserStore {
     return (result.rowCount ?? 0) > 0;
   }
 
-  async consumeBonus(id: string, credits: number): Promise<void> {
-    if (credits <= 0) return;
-    await this.pool.query("UPDATE users SET bonus_credits = GREATEST(0, bonus_credits - $2) WHERE id = $1", [id, credits]);
-  }
-
   async addExtraSeat(id: string): Promise<boolean> {
     const result = await this.pool.query("UPDATE users SET extra_seats = extra_seats + 1 WHERE id = $1", [id]);
     return (result.rowCount ?? 0) > 0;

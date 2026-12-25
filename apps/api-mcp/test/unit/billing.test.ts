@@ -6,6 +6,7 @@ import { MemoryCreditLedger } from "../../src/billing/memory-credit-ledger.js";
 import { nextPeriodStart, periodKey } from "../../src/billing/period.js";
 import { listPlans, parsePlanId, planDefinition } from "../../src/billing/plans.js";
 import { CreditQuota } from "../../src/quota/credit-quota.js";
+import { packOf } from "../helpers/packs.js";
 
 const OCT_15 = Date.UTC(2026, 9, 15, 12);
 const DAY = 86_400_000;
@@ -138,18 +139,12 @@ describe("Billing", () => {
   });
 
   it("does not let one bonus credit reserve extra jobs once the monthly allowance is spent", async () => {
-    let bonus = 1;
-    const ledger = new MemoryCreditLedger();
+    const packs = packOf(1);
+    const ledger = new MemoryCreditLedger(packs);
     const billing = new Billing({
       quota: new CreditQuota({ allowance: 5, windowMs: DAY, now: () => OCT_15 }),
       ledger,
       now: () => OCT_15,
-      bonus: {
-        get: async () => bonus,
-        consume: async (_userId, credits) => {
-          bonus = Math.max(0, bonus - credits);
-        },
-      },
     });
     const monthly = planDefinition(ACCOUNT.plan).monthlyCredits;
     const period = periodKey(OCT_15);
@@ -165,26 +160,25 @@ describe("Billing", () => {
     const hold = accepted[0];
     if (hold === undefined) throw new Error("expected one hold");
     await hold.hold.settle(monthly);
-    expect(await ledger.used(ACCOUNT.userId, period)).toBe(monthly + 1);
-    expect(bonus).toBe(0);
+    expect(await ledger.used(ACCOUNT.userId, period)).toBe(monthly);
+    expect(packs.packCredits()).toBe(0);
   });
 
   describe("free unlimited runs never use up paid credits", () => {
     async function withPack(pack: number) {
-      let left = pack;
-      const ledger = new MemoryCreditLedger();
+      const packs = packOf(pack);
+      const ledger = new MemoryCreditLedger(packs);
       const billing = new Billing({
         quota: new CreditQuota({ allowance: 5, windowMs: DAY, now: () => OCT_15 }),
         ledger,
         now: () => OCT_15,
-        bonus: { get: async () => left, consume: async (_userId, credits) => void (left = Math.max(0, left - credits)) },
       });
       const run = async (caller: Caller, credits: number): Promise<boolean> => {
         const outcome = await billing.hold(caller, "job");
         if (outcome.ok) await outcome.hold.settle(credits);
         return outcome.ok;
       };
-      return { billing, run, pack: () => left };
+      return { billing, run, pack: () => packs.packCredits() };
     }
 
     it("leaves a team's pool and pack to the members when the owner is unlimited", async () => {

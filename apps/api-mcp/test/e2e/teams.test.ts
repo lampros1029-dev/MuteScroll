@@ -470,9 +470,9 @@ describe.each(STORE_MODES)("teams on $name stores", (mode) => {
       expect((await transcribe(server, member, "pool0000002")).status).toBe(200);
 
       // The team's month is used up too, so the owner's pack credits pay.
-      await server.ctx.stores.ledger.reserve({
-        userId: ownerId, jobId: "job_fill", runKey: "run_fill", period: periodKey(now), credits: TEAM.monthlyCredits - 1, allowance: TEAM.monthlyCredits, now,
-      });
+      const fill = { userId: ownerId, jobId: "job_fill", runKey: "run_fill", period: periodKey(now), now };
+      await server.ctx.stores.ledger.reserve({ ...fill, credits: 1, allowance: TEAM.monthlyCredits });
+      await server.ctx.stores.ledger.settle({ ...fill, reserved: 1, charged: TEAM.monthlyCredits - 1 });
       await eventually(async () => (await usedBy(server, owner)) === TEAM.monthlyCredits);
       const empty = await transcribe(server, member, "pool0000003");
       expect(empty.status).toBe(402);

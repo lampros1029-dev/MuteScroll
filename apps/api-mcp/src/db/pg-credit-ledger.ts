@@ -2,37 +2,46 @@ import type { Pool, PoolClient } from "pg";
 
 import {
   chargeKey,
+  creditsLeft,
+  packKey,
+  PACK_PERIOD,
   releaseKey,
   reserveKey,
+  splitCharge,
+  type CreditBalance,
   type CreditLedger,
   type ReserveInput,
   type SettleInput,
 } from "../billing/credit-ledger.js";
 import { withTransaction } from "./pool.js";
 
-const USAGE_SQL = `SELECT COALESCE(SUM(CASE WHEN kind = 'release' THEN -credits ELSE credits END), 0) AS total
-                     FROM credit_ledger
-                    WHERE user_id = $1 AND period = $2`;
+const BALANCE_SQL = `SELECT COALESCE(SUM(credits) FILTER (WHERE kind = 'charge'), 0) AS charged,
+                            COALESCE(SUM(CASE kind WHEN 'reserve' THEN credits WHEN 'release' THEN -credits END), 0) AS held,
+                            (SELECT bonus_credits FROM users WHERE id = $1) AS pack
+                       FROM credit_ledger
+                      WHERE user_id = $1 AND period = $2`;
 
-interface UsageRow {
-  readonly total: string;
+interface BalanceRow {
+  readonly charged: string;
+  readonly held: string;
+  /** Null once the account is deleted. */
+  readonly pack: number | string | null;
 }
 
 /**
- * Postgres credit ledger. A reservation locks the user's row, so two concurrent reservations for one
- * account cannot both pass the allowance check. Every write is `ON CONFLICT DO NOTHING` on its key.
+ * Postgres credit ledger. Reserving and settling lock the user's row, so for one account they happen one
+ * after the other, and the pack balance on that row changes together with the ledger. Every ledger write
+ * is `ON CONFLICT DO NOTHING` on its key.
  */
 export class PgCreditLedger implements CreditLedger {
   constructor(private readonly pool: Pool) {}
 
   async reserve(input: ReserveInput): Promise<{ readonly ok: boolean }> {
     return withTransaction(this.pool, async (client) => {
-      const locked = await client.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [input.userId]);
-      if ((locked.rowCount ?? 0) === 0) throw new Error("reserve: unknown user");
+      if (!(await lockUser(client, input.userId))) throw new Error("reserve: unknown user");
       const existing = await client.query("SELECT 1 FROM credit_ledger WHERE idempotency_key = $1", [reserveKey(input.runKey)]);
       if ((existing.rowCount ?? 0) > 0) return { ok: true };
-      const used = await usageIn(client, input.userId, input.period);
-      if (used + input.credits > input.allowance) return { ok: false };
+      if (input.credits > creditsLeft(input.allowance, await balanceIn(client, input.userId, input.period))) return { ok: false };
       await insertEntry(client, {
         key: reserveKey(input.runKey),
         userId: input.userId,
@@ -47,26 +56,21 @@ export class PgCreditLedger implements CreditLedger {
   }
 
   async settle(input: SettleInput): Promise<void> {
+    const run = { userId: input.userId, jobId: input.jobId, period: input.period, now: input.now };
     await withTransaction(this.pool, async (client) => {
-      await insertEntry(client, {
-        key: releaseKey(input.runKey),
-        userId: input.userId,
-        jobId: input.jobId,
-        period: input.period,
-        kind: "release",
-        credits: input.reserved,
-        now: input.now,
-      });
-      if (input.charged > 0) {
-        await insertEntry(client, {
-          key: chargeKey(input.runKey),
-          userId: input.userId,
-          jobId: input.jobId,
-          period: input.period,
-          kind: "charge",
-          credits: input.charged,
-          now: input.now,
-        });
+      // A deleted account has no row to lock and no pack; its run is still released and recorded.
+      await lockUser(client, input.userId);
+      await insertEntry(client, { ...run, key: releaseKey(input.runKey), kind: "release", credits: input.reserved });
+      const settled = await client.query("SELECT 1 FROM credit_ledger WHERE idempotency_key IN ($1, $2)", [chargeKey(input.runKey), packKey(input.runKey)]);
+      if ((settled.rowCount ?? 0) > 0) return;
+      const { plan, pack } =
+        input.allowance === undefined
+          ? { plan: input.charged, pack: 0 }
+          : splitCharge(input.charged, input.allowance, await balanceIn(client, input.userId, input.period));
+      if (plan > 0) await insertEntry(client, { ...run, key: chargeKey(input.runKey), kind: "charge", credits: plan });
+      if (pack > 0) {
+        await insertEntry(client, { ...run, key: packKey(input.runKey), period: PACK_PERIOD, kind: "charge", credits: pack });
+        await client.query("UPDATE users SET bonus_credits = bonus_credits - $2 WHERE id = $1", [input.userId, pack]);
       }
     });
   }
@@ -90,8 +94,12 @@ export class PgCreditLedger implements CreditLedger {
   }
 
   async used(userId: string, period: string): Promise<number> {
-    const result = await this.pool.query<UsageRow>(USAGE_SQL, [userId, period]);
-    return Number(result.rows[0]?.total ?? 0);
+    const { charged, held } = await balanceIn(this.pool, userId, period);
+    return charged + held;
+  }
+
+  balance(userId: string, period: string): Promise<CreditBalance> {
+    return balanceIn(this.pool, userId, period);
   }
 }
 
@@ -105,9 +113,15 @@ interface EntryInput {
   readonly now: number;
 }
 
-async function usageIn(client: PoolClient, userId: string, period: string): Promise<number> {
-  const result = await client.query<UsageRow>(USAGE_SQL, [userId, period]);
-  return Number(result.rows[0]?.total ?? 0);
+async function lockUser(client: PoolClient, userId: string): Promise<boolean> {
+  const locked = await client.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [userId]);
+  return (locked.rowCount ?? 0) > 0;
+}
+
+async function balanceIn(db: Pool | PoolClient, userId: string, period: string): Promise<CreditBalance> {
+  const result = await db.query<BalanceRow>(BALANCE_SQL, [userId, period]);
+  const row = result.rows[0];
+  return { charged: Number(row?.charged ?? 0), held: Number(row?.held ?? 0), pack: Math.max(0, Number(row?.pack ?? 0)) };
 }
 
 async function insertEntry(client: PoolClient, entry: EntryInput): Promise<void> {

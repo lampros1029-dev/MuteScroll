@@ -1,4 +1,16 @@
-import { chargeKey, releaseKey, reserveKey, type CreditLedger, type ReserveInput, type SettleInput } from "./credit-ledger.js";
+import {
+  chargeKey,
+  creditsLeft,
+  packKey,
+  PACK_PERIOD,
+  releaseKey,
+  reserveKey,
+  splitCharge,
+  type CreditBalance,
+  type CreditLedger,
+  type ReserveInput,
+  type SettleInput,
+} from "./credit-ledger.js";
 
 type EntryKind = "reserve" | "release" | "charge";
 
@@ -13,14 +25,24 @@ interface Entry {
   readonly createdAt: number;
 }
 
+/** Pack balances. Synchronous, so the ledger can read and spend them in one step with its own rows. */
+export interface MemoryPackCredits {
+  packCredits(userId: string): number;
+  takePackCredits(userId: string, credits: number): void;
+}
+
+const NO_PACKS: MemoryPackCredits = { packCredits: () => 0, takePackCredits: () => undefined };
+
 /** Single-process ledger with the same rules as the Postgres one. Methods do no I/O, so each check and write is atomic. */
 export class MemoryCreditLedger implements CreditLedger {
   private readonly entries: Entry[] = [];
   private readonly keys = new Set<string>();
 
+  constructor(private readonly packs: MemoryPackCredits = NO_PACKS) {}
+
   async reserve(input: ReserveInput): Promise<{ readonly ok: boolean }> {
     if (this.keys.has(reserveKey(input.runKey))) return { ok: true };
-    if (this.usage(input.userId, input.period) + input.credits > input.allowance) return { ok: false };
+    if (input.credits > creditsLeft(input.allowance, this.parts(input.userId, input.period))) return { ok: false };
     this.append({
       key: reserveKey(input.runKey),
       runKey: input.runKey,
@@ -37,7 +59,16 @@ export class MemoryCreditLedger implements CreditLedger {
   async settle(input: SettleInput): Promise<void> {
     const run = { runKey: input.runKey, userId: input.userId, jobId: input.jobId, period: input.period, createdAt: input.now };
     this.appendOnce({ ...run, key: releaseKey(input.runKey), kind: "release", credits: input.reserved });
-    if (input.charged > 0) this.appendOnce({ ...run, key: chargeKey(input.runKey), kind: "charge", credits: input.charged });
+    if (this.keys.has(chargeKey(input.runKey)) || this.keys.has(packKey(input.runKey))) return;
+    const { plan, pack } =
+      input.allowance === undefined
+        ? { plan: input.charged, pack: 0 }
+        : splitCharge(input.charged, input.allowance, this.parts(input.userId, input.period));
+    if (plan > 0) this.append({ ...run, key: chargeKey(input.runKey), kind: "charge", credits: plan });
+    if (pack > 0) {
+      this.append({ ...run, key: packKey(input.runKey), period: PACK_PERIOD, kind: "charge", credits: pack });
+      this.packs.takePackCredits(input.userId, pack);
+    }
   }
 
   async releaseStaleHolds(cutoff: number, now: number): Promise<number> {
@@ -52,7 +83,12 @@ export class MemoryCreditLedger implements CreditLedger {
   }
 
   async used(userId: string, period: string): Promise<number> {
-    return this.usage(userId, period);
+    const { charged, held } = this.parts(userId, period);
+    return charged + held;
+  }
+
+  async balance(userId: string, period: string): Promise<CreditBalance> {
+    return this.parts(userId, period);
   }
 
   /** When each account was first charged for a finished transcript. */
@@ -65,13 +101,15 @@ export class MemoryCreditLedger implements CreditLedger {
     return first;
   }
 
-  private usage(userId: string, period: string): number {
-    let total = 0;
+  private parts(userId: string, period: string): CreditBalance {
+    let charged = 0;
+    let held = 0;
     for (const entry of this.entries) {
       if (entry.userId !== userId || entry.period !== period) continue;
-      total += entry.kind === "release" ? -entry.credits : entry.credits;
+      if (entry.kind === "charge") charged += entry.credits;
+      else held += entry.kind === "release" ? -entry.credits : entry.credits;
     }
-    return total;
+    return { charged, held, pack: Math.max(0, this.packs.packCredits(userId)) };
   }
 
   private append(entry: Entry): void {
