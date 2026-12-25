@@ -1,4 +1,4 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 
 import {
   EmailTakenError,
@@ -12,7 +12,7 @@ import {
   type UserStore,
 } from "../accounts/types.js";
 import { parsePlanId } from "../billing/plans.js";
-import { isUniqueViolation } from "./pool.js";
+import { isUniqueViolation, withTransaction } from "./pool.js";
 
 interface UserRow {
   readonly id: string;
@@ -123,20 +123,50 @@ export class PgUserStore implements UserStore {
     return (result.rowCount ?? 0) > 0;
   }
 
-  async claimGrant(key: string, userId: string, kind: GrantKind, now: number): Promise<boolean> {
-    const result = await this.pool.query(
-      `INSERT INTO billing_grants (grant_key, user_id, kind, created_at)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (grant_key) DO NOTHING`,
-      [key, userId, kind, new Date(now)],
-    );
-    return (result.rowCount ?? 0) > 0;
+  async grantPack(key: string, userId: string, credits: number, now: number): Promise<boolean> {
+    if (credits <= 0) return false;
+    return withTransaction(this.pool, async (client) => {
+      await lockUser(client, userId);
+      if (!(await insertGrant(client, key, userId, "pack", now))) return false;
+      await client.query("UPDATE users SET bonus_credits = bonus_credits + $2 WHERE id = $1", [userId, credits]);
+      return true;
+    });
   }
 
-  async releaseGrant(key: string): Promise<boolean> {
-    const result = await this.pool.query("DELETE FROM billing_grants WHERE grant_key = $1 AND kind = 'seat'", [key]);
-    return (result.rowCount ?? 0) > 0;
+  async grantSeat(key: string, userId: string, now: number): Promise<boolean> {
+    return withTransaction(this.pool, async (client) => {
+      await lockUser(client, userId);
+      if (!(await insertGrant(client, key, userId, "seat", now))) return false;
+      await client.query("UPDATE users SET extra_seats = extra_seats + 1 WHERE id = $1", [userId]);
+      return true;
+    });
   }
+
+  async revokeSeat(key: string, userId: string): Promise<boolean> {
+    return withTransaction(this.pool, async (client) => {
+      await lockUser(client, userId);
+      const released = await client.query("DELETE FROM billing_grants WHERE grant_key = $1 AND user_id = $2 AND kind = 'seat'", [key, userId]);
+      if ((released.rowCount ?? 0) === 0) return false;
+      await client.query("UPDATE users SET extra_seats = GREATEST(0, extra_seats - 1) WHERE id = $1", [userId]);
+      return true;
+    });
+  }
+}
+
+/** Taken before anything else, so grants and other writers of the same user row queue up instead of deadlocking. */
+async function lockUser(client: PoolClient, userId: string): Promise<void> {
+  await client.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [userId]);
+}
+
+/** False when the id is already recorded. */
+async function insertGrant(client: PoolClient, key: string, userId: string, kind: GrantKind, now: number): Promise<boolean> {
+  const result = await client.query(
+    `INSERT INTO billing_grants (grant_key, user_id, kind, created_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (grant_key) DO NOTHING`,
+    [key, userId, kind, new Date(now)],
+  );
+  return (result.rowCount ?? 0) > 0;
 }
 
 export class PgSessionStore implements SessionStore {

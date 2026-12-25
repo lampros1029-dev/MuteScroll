@@ -137,16 +137,29 @@ export class MemoryUserStore implements UserStore, MemoryPackCredits {
     return true;
   }
 
-  async claimGrant(key: string, userId: string, kind: GrantKind, _now: number): Promise<boolean> {
-    if (key.length === 0 || this.grants.has(key) || this.byId.get(userId) === undefined) return false;
-    this.grants.set(key, { userId, kind });
+  // The grant methods do no I/O between their two writes, so each one is a single step.
+  async grantPack(key: string, userId: string, credits: number, _now: number): Promise<boolean> {
+    const user = this.byId.get(userId);
+    if (key.length === 0 || this.grants.has(key) || user === undefined || credits <= 0) return false;
+    this.grants.set(key, { userId, kind: "pack" });
+    this.byId.set(userId, { ...user, bonusCredits: user.bonusCredits + credits });
     return true;
   }
 
-  async releaseGrant(key: string): Promise<boolean> {
+  async grantSeat(key: string, userId: string, _now: number): Promise<boolean> {
+    const user = this.byId.get(userId);
+    if (key.length === 0 || this.grants.has(key) || user === undefined) return false;
+    this.grants.set(key, { userId, kind: "seat" });
+    this.byId.set(userId, { ...user, extraSeats: user.extraSeats + 1 });
+    return true;
+  }
+
+  async revokeSeat(key: string, userId: string): Promise<boolean> {
+    const user = this.byId.get(userId);
     const grant = this.grants.get(key);
-    if (grant === undefined || grant.kind !== "seat") return false;
+    if (user === undefined || grant === undefined || grant.kind !== "seat" || grant.userId !== userId) return false;
     this.grants.delete(key);
+    this.byId.set(userId, { ...user, extraSeats: Math.max(0, user.extraSeats - 1) });
     return true;
   }
 }

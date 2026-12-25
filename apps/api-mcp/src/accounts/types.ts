@@ -77,10 +77,15 @@ export interface UserStore {
   addExtraSeat(id: string): Promise<boolean>;
   /** Removes one extra seat, never below zero. */
   removeExtraSeat(id: string): Promise<boolean>;
-  /** True the first time this Paddle id is recorded for the user. */
-  claimGrant(key: string, userId: string, kind: GrantKind, now: number): Promise<boolean>;
-  /** True when a seat grant for this Paddle id was removed. */
-  releaseGrant(key: string): Promise<boolean>;
+  /**
+   * Records this Paddle id and adds its pack credits in one step: both happen or neither does.
+   * False, with nothing added, when the id was recorded before.
+   */
+  grantPack(key: string, userId: string, credits: number, now: number): Promise<boolean>;
+  /** Records this Paddle id and adds its extra seat in one step. False when the id was recorded before. */
+  grantSeat(key: string, userId: string, now: number): Promise<boolean>;
+  /** Drops the user's seat grant for this Paddle id and removes its seat in one step. False when there is no such grant. */
+  revokeSeat(key: string, userId: string): Promise<boolean>;
 }
 
 export interface SessionRecord {
