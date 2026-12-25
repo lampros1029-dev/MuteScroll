@@ -101,3 +101,24 @@ class TranscriptResult:
             "uncertain_spans": [asdict(u) for u in self.uncertain_spans],
             "on_screen_references": [asdict(r) for r in self.on_screen_references],
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TranscriptResult:
+        """The result behind `to_dict`. Extra keys, such as the ones the API adds, are ignored."""
+        source, reached = data["source"], data.get("transcribed_seconds")
+        return cls(
+            metadata=VideoMetadata(
+                platform=source["platform"],
+                title=source.get("title"),
+                author=source.get("author"),
+                duration_seconds=source.get("duration_seconds"),
+                content_type=source.get("content_type"),
+            ),
+            language=data.get("language"),
+            method=data["method"],
+            segments=[Segment(float(s["start"]), float(s["end"]), s["text"], s.get("speaker")) for s in data["segments"]],
+            transcript_text=data["transcript_text"],
+            uncertain_spans=[UncertainSpan(u["start"], u["end"], u["text"], u["reason"]) for u in data["uncertain_spans"]],
+            on_screen_references=[OnScreenReference(r["at"], r["phrase"]) for r in data["on_screen_references"]],
+            transcribed_seconds=None if reached is None else float(reached),
+        )

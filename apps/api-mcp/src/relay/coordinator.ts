@@ -149,6 +149,7 @@ export class RelayCoordinator {
       // The hold, the limit, and the partial transcript a continued run started from all stay the same.
       ...original,
       target: { kind: "file", path: file.path },
+      fromStart: !sameLength(original.previous?.result.source.duration_seconds, metadata.durationSeconds),
       cleanup: async () => {
         await file.cleanup();
         if (original.cleanup !== undefined) await original.cleanup();
@@ -250,6 +251,14 @@ function withLinkMetadata(transcript: WorkerTranscript, metadata: RelayMetadata,
       duration_seconds: linkDuration(transcript, metadata.durationSeconds, maxSeconds),
     },
   };
+}
+
+/**
+ * Whether the link still has the length it had when a partial transcript was made. If not, it was edited or carries
+ * other advertisements, and the earlier times no longer fit. The worker checks links itself, but not files.
+ */
+function sameLength(before: number | null | undefined, now: number | null): boolean {
+  return typeof before === "number" && now !== null && Math.abs(before - now) <= LENGTH_TOLERANCE_SECONDS;
 }
 
 /**

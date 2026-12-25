@@ -13,6 +13,7 @@ from .asr import AsrError, GroqProvider, second_listener
 from .audio import MediaError, NoSpeechError
 from .cache import TranscriptCache
 from .config import load_dotenv
+from .models import TranscriptResult
 from .pipeline import DEFAULT_MAX_SECONDS, remove_stale_workspaces, transcribe_file, transcribe_url
 from .sources import DOWNLOAD_SECONDS, RetrievalError, YtDlpSource
 
@@ -34,6 +35,15 @@ def _fail(args: argparse.Namespace, code: str, exit_code: int, reason: str = "")
     return exit_code
 
 
+def _previous() -> TranscriptResult | None:
+    """The partial transcript on stdin. One that cannot be read only costs the saving: all of it is heard again."""
+    try:
+        return TranscriptResult.from_dict(json.loads(sys.stdin.buffer.read()))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        print("the earlier transcript could not be read; starting from the beginning", file=sys.stderr)
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     deadline = time.monotonic() + DOWNLOAD_SECONDS
     parser = argparse.ArgumentParser(prog="mutescroll-transcribe", description=__doc__)
@@ -47,6 +57,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-auto-captions", action="store_true", help="never fall back to auto-generated captions")
     parser.add_argument("--verbose", action="store_true", help="show raw upstream error details on failure")
     parser.add_argument("--no-cache", action="store_true", help="skip the 24 h transcript cache (URLs only)")
+    parser.add_argument(
+        "--continue-stdin", action="store_true",
+        help="go on from the partial transcript (the --json output of an earlier run) on stdin",
+    )  # fmt: skip
     args = parser.parse_args(argv)
 
     # Transcripts contain arbitrary Unicode; never let a legacy console codepage crash the run.
@@ -60,6 +74,8 @@ def main(argv: list[str] | None = None) -> int:
     asr = GroqProvider(api_key) if api_key else None
     second_listen = second_listener(api_key) if api_key and os.environ.get("SECOND_LISTEN", "on") != "off" else None
 
+    previous = _previous() if args.continue_stdin else None
+
     try:
         if Path(args.target).is_file():
             result = transcribe_file(
@@ -68,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
                 second_listen=second_listen,
                 language=args.language,
                 max_seconds=args.max_seconds,
+                previous=previous,
             )
         else:
             result = transcribe_url(
@@ -80,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
                 allow_auto_captions=not args.no_auto_captions,
                 cache=None if args.no_cache else TranscriptCache(_cache_dir()),
                 deadline=deadline,
+                previous=previous,
             )
     except RetrievalError as exc:
         # `reason` is a fixed token (which classification branch fired), never upstream text or the link.

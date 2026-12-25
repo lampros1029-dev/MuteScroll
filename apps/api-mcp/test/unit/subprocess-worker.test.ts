@@ -1,12 +1,12 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { MediaWorkerError } from "../../src/worker/errors.js";
-import { buildWorkerEnv, SubprocessMediaWorker } from "../../src/worker/subprocess-worker.js";
-import { transcriptFixture } from "../helpers/fixtures.js";
+import { buildCliArgs, buildWorkerEnv, SubprocessMediaWorker } from "../../src/worker/subprocess-worker.js";
+import { partialFixture, transcriptFixture } from "../helpers/fixtures.js";
 
 async function codeOf(promise: Promise<unknown>): Promise<string> {
   try {
@@ -33,6 +33,34 @@ describe("SubprocessMediaWorker process failures", () => {
   it("kills a slow worker and reports worker_timeout", async () => {
     const worker = new SubprocessMediaWorker({ python: process.execPath, timeoutMs: 1, env: {} });
     expect(await codeOf(worker.transcribe(request))).toBe("worker_timeout");
+  });
+});
+
+describe("SubprocessMediaWorker going on from a partial transcript", () => {
+  const previous = { ...partialFixture(600, 8043), transcript_text: "Στοιχίζει 1.250,50 €" };
+
+  it("asks for it only when there is one", () => {
+    expect(buildCliArgs(request)).not.toContain("--continue-stdin");
+    const args = buildCliArgs({ ...request, previous });
+    expect(args.indexOf("--continue-stdin")).toBeGreaterThan(0);
+    expect(args.indexOf("--continue-stdin")).toBeLessThan(args.indexOf("--"));
+  });
+
+  it.skipIf(process.platform === "win32")("hands it over on stdin, whole, and survives a worker that never reads it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mutescroll-stdin-"));
+    try {
+      const script = async (name: string, body: string): Promise<SubprocessMediaWorker> => {
+        const path = join(dir, name);
+        await writeFile(path, `#!/bin/sh\n${body}\n`);
+        await chmod(path, 0o755);
+        return new SubprocessMediaWorker({ python: path, timeoutMs: 10_000, env: buildWorkerEnv(process.env) });
+      };
+      const long = { ...previous, transcript_text: "ώ".repeat(500_000) };
+      expect(await (await script("echo", "cat")).transcribe({ ...request, previous: long })).toEqual(long);
+      expect(await codeOf((await script("deaf", "exit 1")).transcribe({ ...request, previous: long }))).toBe("worker_failed");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -294,6 +294,26 @@ describe("partial transcripts through the home relay", () => {
     expect((await read(server, jobId, account)).body.transcription.partial.transcribed_seconds).toBe(600);
   });
 
+  it.each([
+    ["the same length", LONG, true],
+    ["another length", LONG - 30, false],
+    ["no length", undefined, false],
+  ])("goes on from the partial after the relay only when the link still has its length: %s", async (_name, seconds, goesOn) => {
+    const state = { blocked: false };
+    const worker = relayWorker(3000, state);
+    const server = await start(RELAY_ENV, worker);
+    const account = await signUp(server);
+    await ask(server, "relay8", account);
+    await setPlan(server, account, "creator", 50);
+    state.blocked = true;
+    const { jobId } = await handOff(server, "relay8", account);
+    await send(server, jobId, seconds);
+    await read(server, jobId, account);
+    const last = worker.requests.at(-1);
+    expect(last?.target.kind).toBe("file");
+    expect(last?.previous?.transcribed_seconds).toBe(goesOn ? 600 : undefined);
+  });
+
   it("charges a continued relay run only for the difference", async () => {
     const state = { blocked: false };
     const server = await start(RELAY_ENV, relayWorker(3000, state));
