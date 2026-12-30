@@ -6,6 +6,7 @@
 //! first token, while llama-server still processes the prompt. After a cancel the supervisor
 //! checks `/slots`; if the slot is still busy after 2 s the process is restarted (plan 4.6).
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -120,6 +121,26 @@ pub struct LlamaChat {
     pub overrides: Mutex<Option<serde_json::Value>>,
     /// Measured prompt speed per device, for the slot-free window after a Stop.
     prompt_speed: Mutex<PromptSpeed>,
+    /// Questions that wait for the model or run on it now (warm-ups and benchmarks not counted).
+    asked: AtomicUsize,
+    /// The start-up benchmark holds the memory: a question waits until it has given way.
+    measuring: AtomicBool,
+}
+
+/// Counts one question from its arrival to its end.
+struct Asked<'a>(&'a AtomicUsize);
+
+impl<'a> Asked<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl LlamaChat {
@@ -133,7 +154,32 @@ impl LlamaChat {
             warm_generation: Mutex::new(0),
             overrides: Mutex::new(None),
             prompt_speed: Mutex::new(PromptSpeed::default()),
+            asked: AtomicUsize::new(0),
+            measuring: AtomicBool::new(false),
         }
+    }
+
+    /// Someone asked something and has no complete answer yet. The start-up benchmark ends then:
+    /// it loads the same model a second time, and both loads together took the first question
+    /// past its time limit on a PC with little free memory (30 Dec 2026).
+    pub fn is_asked(&self) -> bool {
+        self.asked.load(Ordering::SeqCst) > 0
+    }
+
+    /// While the start-up benchmark runs, a question waits before it loads the model.
+    pub fn set_measuring(&self, on: bool) {
+        self.measuring.store(on, Ordering::SeqCst);
+    }
+
+    /// Waits for the benchmark to give way; `false` when the question was stopped meanwhile.
+    fn wait_measured(&self, cancelled: &dyn Fn() -> bool) -> bool {
+        while self.measuring.load(Ordering::SeqCst) {
+            if cancelled() {
+                return false;
+            }
+            std::thread::sleep(http::CANCEL_POLL);
+        }
+        true
     }
 
     /// Start from a known prompt speed for `device` (for example the stored benchmark), until
@@ -172,6 +218,11 @@ impl LlamaChat {
     /// for Vulkan pipeline compilation (measured on the GTX 1660 SUPER: first answer after load
     /// 15 s to first token, the next one 0.4 s).
     pub fn warm_up(&self) -> Result<(), String> {
+        self.warm_up_until(&|| false).map(|_| ())
+    }
+
+    /// [`LlamaChat::warm_up`] that ends when `cancelled` says so: `Ok(false)`.
+    pub fn warm_up_until(&self, cancelled: &dyn Fn() -> bool) -> Result<bool, String> {
         let messages = [ChatMessage {
             role: msd_types::backend::ChatRole::User,
             content: "Hi".into(),
@@ -181,8 +232,8 @@ impl LlamaChat {
             temperature: 0.0,
             stop: Vec::new(),
         };
-        self.stream_measured(&messages, &params, &mut |_| true)
-            .map(|_| ())
+        self.stream_measured_until(&messages, &params, cancelled, &mut |_| true)
+            .map(|(outcome, _)| !outcome.cancelled)
     }
 
     /// True when the running server already produced a token since its last load.
@@ -245,17 +296,18 @@ impl LlamaChat {
         cancelled: &dyn Fn() -> bool,
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(GenOutcome, Timings), String> {
-        self.stream_measured_started(messages, params, cancelled, &mut || {}, on_delta)
+        self.stream_measured_started(messages, params, cancelled, &mut |_| {}, on_delta)
     }
 
     /// [`LlamaChat::stream_measured_until`] that calls `on_started` right before the request is
     /// sent: after the wait for an earlier generation (the start-up warm-up) and the model load.
+    /// It gets the extra first-token time of a freshly loaded model ([`Limits::cold`]).
     pub fn stream_measured_started(
         &self,
         messages: &[ChatMessage],
         params: &GenParams,
         cancelled: &dyn Fn() -> bool,
-        on_started: &mut dyn FnMut(),
+        on_started: &mut dyn FnMut(Duration),
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(GenOutcome, Timings), String> {
         let started = Instant::now();
@@ -274,14 +326,15 @@ impl LlamaChat {
             .lock()
             .map(|g| *g == ep.generation)
             .unwrap_or(false);
+        let usual = Limits::for_gpu(ep.device.is_gpu());
         let limits = if warm {
-            Limits::for_gpu(ep.device.is_gpu())
+            usual.clone()
         } else {
-            Limits::for_gpu(ep.device.is_gpu()).cold()
+            usual.clone().cold()
         };
         let body = self.body(messages, params);
         // The limits count from the request, not from a model load or a wait for the slot.
-        on_started();
+        on_started(limits.first_token.saturating_sub(usual.first_token));
         let started = Instant::now();
         let first_token_by = started + limits.first_token.min(limits.total);
         let total_by = started + limits.total;
@@ -601,8 +654,7 @@ impl ChatModel for LlamaChat {
         params: &GenParams,
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenOutcome, String> {
-        self.stream_measured(messages, params, on_delta)
-            .map(|(o, _)| o)
+        self.stream_until(messages, params, &|| false, on_delta)
     }
 
     fn stream_until(
@@ -612,8 +664,7 @@ impl ChatModel for LlamaChat {
         cancelled: &dyn Fn() -> bool,
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenOutcome, String> {
-        self.stream_measured_until(messages, params, cancelled, on_delta)
-            .map(|(o, _)| o)
+        self.stream_until_started(messages, params, cancelled, &mut |_| {}, on_delta)
     }
 
     fn stream_until_started(
@@ -621,9 +672,13 @@ impl ChatModel for LlamaChat {
         messages: &[ChatMessage],
         params: &GenParams,
         cancelled: &dyn Fn() -> bool,
-        on_started: &mut dyn FnMut(),
+        on_started: &mut dyn FnMut(Duration),
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenOutcome, String> {
+        let _asked = Asked::new(&self.asked);
+        if !self.wait_measured(cancelled) {
+            return Ok(self.finish_cancelled_early(Instant::now()).0);
+        }
         self.stream_measured_started(messages, params, cancelled, on_started, on_delta)
             .map(|(o, _)| o)
     }

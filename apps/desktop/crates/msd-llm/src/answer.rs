@@ -103,6 +103,10 @@ pub(crate) fn status_text(kind: &str, lang: Lang, count: usize) -> String {
         ("reading", Lang::El) => format!("Διαβάζω {count} αποσπάσματα"),
         ("slow", Lang::En) => "Still reading the sources on this PC".into(),
         ("slow", Lang::El) => "Διαβάζω ακόμη τις πηγές σε αυτόν τον υπολογιστή".into(),
+        ("loading", Lang::En) => "Starting the answer model. The first answer takes longer.".into(),
+        ("loading", Lang::El) => {
+            "Το μοντέλο απαντήσεων ξεκινά. Η πρώτη απάντηση αργεί περισσότερο.".into()
+        }
         ("queued", Lang::En) => "Waiting for the previous answer to finish.".into(),
         ("queued", Lang::El) => "Περιμένει να τελειώσει η προηγούμενη απάντηση.".into(),
         _ => String::new(),
@@ -130,6 +134,16 @@ pub(crate) fn timeout_text(lang: Lang) -> &'static str {
         Lang::En => "The answer took too long on this PC. Try the smaller model.",
         Lang::El => {
             "Η απάντηση άργησε πολύ σε αυτόν τον υπολογιστή. Δοκίμασε το μικρότερο μοντέλο."
+        }
+    }
+}
+
+/// The model did not finish loading in time. It goes on loading for the next question.
+pub(crate) fn load_timeout_text(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "The answer model is still starting on this PC. Ask again in a moment.",
+        Lang::El => {
+            "Το μοντέλο απαντήσεων ξεκινά ακόμη σε αυτόν τον υπολογιστή. Ρώτα ξανά σε λίγο."
         }
     }
 }
@@ -387,6 +401,7 @@ fn answer_inner(
         .limits
         .unwrap_or_else(|| Limits::for_seconds(budget.first_token_limit_s, budget.total_limit_s));
     let slow = status_text("slow", lang, 0);
+    let loading = status_text("loading", lang, 0);
     let model_id = model.model_id();
     let result = stream_cancellable(
         Arc::clone(&model),
@@ -394,14 +409,19 @@ fn answer_inner(
         params,
         cancel,
         &limits,
-        &mut |event| match event {
-            StreamEvent::Delta(text) => on_event(Event::Delta(text)),
-            StreamEvent::Slow => on_event(Event::Status {
-                kind: "slow",
-                text: &slow,
+        &mut |event| {
+            let (kind, text) = match event {
+                StreamEvent::Delta(text) => return on_event(Event::Delta(text)),
+                StreamEvent::Loading => ("loading", &loading),
+                StreamEvent::Reading => ("reading", &reading),
+                StreamEvent::Slow => ("slow", &slow),
+            };
+            on_event(Event::Status {
+                kind,
+                text,
                 done: None,
                 total: None,
-            }),
+            });
         },
     );
 
@@ -422,6 +442,10 @@ fn answer_inner(
                 StopReason::User => {
                     done.status = "stopped".into();
                     done.badges.push(badge("stopped", stopped_text(lang)));
+                }
+                StopReason::LoadTimeout => {
+                    done.status = "timeout".into();
+                    done.badges.push(badge("timeout", load_timeout_text(lang)));
                 }
                 StopReason::FirstTokenTimeout | StopReason::TotalTimeout => {
                     done.status = "timeout".into();

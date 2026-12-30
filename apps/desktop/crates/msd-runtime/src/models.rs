@@ -744,6 +744,7 @@ fn run(rt: Arc<Runtime>) {
                 seed_prompt_speeds(&chat, &rt.data_root, &chat_model_id(c));
                 if plan.benchmark.is_some() {
                     rt.benchmarking.store(true, Ordering::SeqCst);
+                    chat.set_measuring(true);
                 }
                 models().set_chat(Some(chat.clone()));
                 if let Ok(mut m) = rt.chat_model.lock() {
@@ -764,6 +765,9 @@ fn run(rt: Arc<Runtime>) {
                         &runtime_build(exe),
                         &logs,
                         Some(make_room),
+                        // A question comes first: the benchmark ends, nothing is stored, and the
+                        // next start measures again.
+                        &|| chat.is_asked() || stopped(&rt),
                     );
                     // When neither device could be measured (the memory guard, a busy PC), the
                     // planned device stays and the benchmark runs again at the next start.
@@ -777,6 +781,7 @@ fn run(rt: Arc<Runtime>) {
                     }
                 }
                 rt.benchmarking.store(false, Ordering::SeqCst);
+                chat.set_measuring(false);
                 if choice.tier.eager_chat() && !safe_mode && !stopped(&rt) {
                     if let Err(message) = chat.warm_up() {
                         set_message(&rt, Some(message));
@@ -1023,6 +1028,7 @@ pub fn run_benchmark(
     runtime: &str,
     logs: &Path,
     make_room: Option<MakeRoom>,
+    give_way: &dyn Fn() -> bool,
 ) -> BenchFile {
     let measure = |device: &Device, name: Option<String>| -> Option<(BenchResult, String)> {
         let server = ManagedServer::new(ServerConfig {
@@ -1056,11 +1062,19 @@ pub fn run_benchmark(
             stop: Vec::new(),
         };
         // The first generation after a load compiles GPU pipelines; measure the second.
-        chat.warm_up().ok()?;
-        let result = chat.stream_measured(&messages, &params, &mut |_| true);
+        let result = match chat.warm_up_until(give_way) {
+            Ok(true) => {
+                Some(chat.stream_measured_until(&messages, &params, give_way, &mut |_| true))
+            }
+            _ => None,
+        };
         let actual = server.status().1;
+        // Also after a load that was given up: it ends now and frees its memory.
         server.stop();
-        let (outcome, timings) = result.ok()?;
+        let (outcome, timings) = result?.ok()?;
+        if outcome.cancelled {
+            return None;
+        }
         if &actual != device {
             // The memory guard or a crash moved it; it is not a measurement of `device`.
             return None;
@@ -1079,7 +1093,18 @@ pub fn run_benchmark(
         ))
     };
     let gpu_run = measure(gpu, gpu_name);
-    let cpu_run = measure(&Device::Cpu, None);
+    let cpu_run = if give_way() {
+        None
+    } else {
+        measure(&Device::Cpu, None)
+    };
+    if give_way() {
+        // Half a comparison decides nothing.
+        return BenchFile {
+            results: Vec::new(),
+            chosen: String::new(),
+        };
+    }
     let gpu_sane = gpu_run.as_ref().is_some_and(|(_, text)| sane_output(text));
     let agrees = match (&gpu_run, &cpu_run) {
         (Some((_, g)), Some((_, c))) => prefix_agrees(g, c),

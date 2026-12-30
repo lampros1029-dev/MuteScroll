@@ -10,7 +10,8 @@ use msd_types::api::{AnswerSource, ChatDone};
 use msd_types::{ChatMessage, ChatModel, ChatRole, GenParams};
 
 use crate::answer::{
-    badge, failed_text, no_model_text, stopped_text, timeout_text, truncated_text, Event,
+    badge, failed_text, load_timeout_text, no_model_text, status_text, stopped_text, timeout_text,
+    truncated_text, Event,
 };
 use crate::budget::Tier;
 use crate::cancel::CancelToken;
@@ -232,6 +233,7 @@ fn summarize_inner(
     let model_id = model.model_id();
     done.model = Some(display_model_name(&model_id));
     done.sources = parts.clone();
+    let loading = status_text("loading", lang, 0);
 
     let call = |messages: Vec<ChatMessage>,
                 max_tokens: u32,
@@ -248,12 +250,16 @@ fn summarize_inner(
             params,
             cancel,
             &limits,
-            &mut |event| {
-                if let StreamEvent::Delta(text) = event {
-                    if stream_to_ui {
-                        on_event(Event::Delta(text));
-                    }
-                }
+            &mut |event| match event {
+                StreamEvent::Delta(text) if stream_to_ui => on_event(Event::Delta(text)),
+                // The step count comes back with the next progress event.
+                StreamEvent::Loading => on_event(Event::Status {
+                    kind: "loading",
+                    text: &loading,
+                    done: None,
+                    total: None,
+                }),
+                _ => {}
             },
         )
     };
@@ -263,6 +269,10 @@ fn summarize_inner(
             StopReason::User => {
                 done.status = "stopped".into();
                 done.badges.push(badge("stopped", stopped_text(lang)));
+            }
+            StopReason::LoadTimeout => {
+                done.status = "timeout".into();
+                done.badges.push(badge("timeout", load_timeout_text(lang)));
             }
             _ => {
                 done.status = "timeout".into();

@@ -1053,3 +1053,81 @@ fn the_reranker_stays_off_when_memory_is_short() {
     assert!(matches!(server.last_guard(), Some(Guard::RamLow { .. })));
     assert!(!server.is_running());
 }
+
+#[test]
+fn a_question_ends_the_start_up_benchmark_and_waits_until_it_has_given_way() {
+    let dir = scratch("bench-gives-way");
+    // The benchmark's own load takes 4 s ("lateready").
+    let bench_model = dir.join("models").join("lateready-bench.gguf");
+    std::fs::write(&bench_model, b"GGUF fake").unwrap();
+    let server = ManagedServer::new(config(&dir, ServerRole::Chat, "answers.gguf", Device::Cpu));
+    let chat = Arc::new(LlamaChat::new(Arc::clone(&server), "Fake-2B", 4096));
+    chat.set_measuring(true);
+    assert!(!chat.is_asked());
+
+    let asking = Arc::clone(&chat);
+    let question = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        asking.stream(&ask("Budget?"), &GenParams::default(), &mut |_| true)
+    });
+    let hw = msd_hw::probe();
+    let choice = msd_hw::tier::TierChoice {
+        tier: msd_hw::tier::Tier::T1,
+        reason: String::new(),
+        gpu: None,
+    };
+    let started = Instant::now();
+    let file = msd_runtime::models::run_benchmark(
+        &fake_exe(),
+        &bench_model,
+        &hw,
+        &choice,
+        &Device::Cpu,
+        None,
+        "Fake-2B",
+        "fake",
+        &dir.join("bench-logs"),
+        None,
+        &|| chat.is_asked(),
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the benchmark ended for the question: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        msd_runtime::models::bench_choice(&file),
+        None,
+        "nothing to store"
+    );
+    assert_eq!(
+        server.generation(),
+        0,
+        "the question loads nothing meanwhile"
+    );
+    chat.set_measuring(false);
+    let outcome = question.join().unwrap().unwrap();
+    assert!(outcome.text.contains("42,500"), "{}", outcome.text);
+    assert!(!chat.is_asked(), "answered");
+    server.stop();
+}
+
+#[test]
+fn a_question_that_waits_for_the_benchmark_can_be_stopped() {
+    let dir = scratch("bench-stop");
+    let server = ManagedServer::new(config(&dir, ServerRole::Chat, "answers.gguf", Device::Cpu));
+    let chat = LlamaChat::new(Arc::clone(&server), "Fake-2B", 4096);
+    chat.set_measuring(true);
+    let stop_at = Instant::now() + Duration::from_millis(300);
+    let outcome = chat
+        .stream_until(
+            &ask("Budget?"),
+            &GenParams::default(),
+            &|| Instant::now() >= stop_at,
+            &mut |_| true,
+        )
+        .unwrap();
+    assert!(outcome.cancelled);
+    assert!(stop_at.elapsed() < Duration::from_millis(600));
+    assert_eq!(server.generation(), 0, "nothing was loaded");
+}

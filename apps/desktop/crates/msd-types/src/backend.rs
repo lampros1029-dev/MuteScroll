@@ -7,6 +7,7 @@
 //! that the answer model is still downloading.
 
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -125,16 +126,18 @@ pub trait ChatModel: Send + Sync {
     /// [`ChatModel::stream_until`] that also calls `on_started` once, when the request reaches
     /// the model: after a model load and after any earlier generation it waited for. A caller
     /// counts its first-token limit from there, so a question asked while the model loads is not
-    /// timed out by the load. The default calls `on_started` at once.
+    /// timed out by the load. The value is the extra first-token time this request needs because
+    /// the model was just loaded (a GPU compiles its pipelines then); zero for a warm model. The
+    /// default calls `on_started(Duration::ZERO)` at once.
     fn stream_until_started(
         &self,
         messages: &[ChatMessage],
         params: &GenParams,
         cancelled: &dyn Fn() -> bool,
-        on_started: &mut dyn FnMut(),
+        on_started: &mut dyn FnMut(Duration),
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenOutcome, String> {
-        on_started();
+        on_started(Duration::ZERO);
         self.stream_until(messages, params, cancelled, on_delta)
     }
 }
