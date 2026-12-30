@@ -32,7 +32,12 @@ pub fn parse_timestamp_ms(raw: &str) -> Option<u64> {
     if seconds >= 60 {
         return None;
     }
-    Some(((hours * 3600) + (minutes * 60) + seconds) * 1000 + frac_ms)
+    // Checked: `[99999999999999999:00:00]` is no time, not an overflow.
+    let clock_s = hours
+        .checked_mul(3600)?
+        .checked_add(minutes.checked_mul(60)?)?
+        .checked_add(seconds)?;
+    clock_s.checked_mul(1000)?.checked_add(frac_ms)
 }
 
 fn split_fraction(clock: &str) -> (&str, u64) {
@@ -327,7 +332,7 @@ pub fn fill_end_times(segments: &mut [CanonicalSegment], duration_s: Option<f64>
         }
         if let Some(start) = segments[i].start_ms {
             let extra = ((segments[i].text.chars().count() as f64) / 15.0 * 1000.0).round() as u64;
-            segments[i].end_ms = Some(start + extra.max(1));
+            segments[i].end_ms = Some(start.saturating_add(extra.max(1)));
         }
     }
 }
@@ -436,6 +441,13 @@ mod tests {
             time_quality: TimeQuality::Exact,
             uncertain: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_clock_too_big_to_count_is_no_time() {
+        assert_eq!(parse_timestamp_ms("[75:12]"), Some(4_512_000));
+        assert_eq!(parse_timestamp_ms("99999999999999999:00:00"), None);
+        assert_eq!(parse_timestamp_ms("18446744073709551615:59"), None);
     }
 
     #[test]

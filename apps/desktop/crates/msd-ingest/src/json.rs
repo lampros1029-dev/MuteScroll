@@ -222,10 +222,8 @@ fn attach_uncertain(segments: &mut [CanonicalSegment], spans: &[UncertainSpan]) 
 }
 
 fn seconds_to_ms(value: Option<&Value>) -> Option<u64> {
-    let seconds = value.and_then(Value::as_f64)?;
-    if seconds < 0.0 {
-        return None;
-    }
+    // A negative or absurd time (the fuzzer sent 1e119) is no time, like an absurd duration.
+    let seconds = value.and_then(Value::as_f64).and_then(plausible_duration)?;
     Some((seconds * 1000.0).round() as u64)
 }
 
@@ -261,6 +259,21 @@ mod tests {
             assert_eq!(parsed.duration_s, None, "{huge}");
             // The last segment's end comes from its length, never from u64::MAX milliseconds.
             assert!(parsed.segments[0].end_ms.unwrap() < 60_000, "{huge}");
+        }
+    }
+
+    #[test]
+    fn an_absurd_time_is_no_time_and_never_panics() {
+        // The fuzzer's crash (desktop-linux, json): `start + extra` overflowed on its huge start.
+        for huge in ["144444444444444444444444444444444444444444", "1e308", "-3"] {
+            let raw = format!(
+                r#"{{"title":"T","segments":[{{"start":1,"end":2,"text":"First."}},{{"start":{huge},"text":"Second."}}]}}"#
+            );
+            let parsed = parse_json("t.json", &raw).expect("parses");
+            assert_eq!(parsed.segments[0].start_ms, Some(1000), "{huge}");
+            let last = parsed.segments.last().unwrap();
+            assert!(last.text.contains("Second."), "{huge}: the text is kept");
+            assert!(last.end_ms.unwrap_or(0) < 60_000, "{huge}");
         }
     }
 
