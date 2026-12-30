@@ -7,11 +7,13 @@ from ..models import AsrOutput
 
 
 class AsrError(RuntimeError):
-    """Provider failure. `retryable` tells the router whether to fail over or give up."""
+    """Provider failure. `retryable` tells the router whether to fail over or give up.
+    `reason` is a fixed token for the operator's logs, never upstream text."""
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, reason: str = "") -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.reason = reason
 
 
 class TranscriptionProvider(Protocol):

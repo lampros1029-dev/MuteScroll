@@ -1,20 +1,21 @@
-Required Notice: Copyright (c) 2026 MuteScroll (https://mutescroll.xyz)
+Required Notice: Copyright (c) 2026 Labros Aggelopoulos, trading as MuteScroll (https://mutescroll.xyz)
 
-MuteScroll Desktop is licensed under the PolyForm Noncommercial License 1.0.0.
-The official text is below and at
+MuteScroll Desktop is free for non-commercial use, under the PolyForm
+Noncommercial License 1.0.0. The full text is below and at
 https://polyformproject.org/licenses/noncommercial/1.0.0
 
-Trademark notice
-The MuteScroll name, the MuteScroll Desktop name, and the MuteScroll logo
-are trademarks of MuteScroll. This license does not grant any right to use
-the MuteScroll name or logo, except to identify the official MuteScroll
-Desktop application and to keep the Required Notice lines that this
-distribution provides.
+Who offers the app and how to reach us: https://mutescroll.xyz/legal
 
-Third-party components
-MuteScroll Desktop includes third-party software and model files under
-their own licenses. They are listed, with their license texts, in
-resources\legal\THIRD_PARTY_NOTICES.txt in the install folder.
+Good to know
+- Answers and summaries are written by an AI model on your PC and can be
+  wrong. Check the quoted lines before you rely on them.
+- Your transcripts, questions and answers are not sent to MuteScroll. What
+  the app does connect to is at https://mutescroll.xyz/privacy#desktop
+- The license covers the software, not the MuteScroll name or logo.
+- Third-party software and models keep their own licenses, listed in
+  resources\legal\THIRD_PARTY_NOTICES.txt in the install folder.
+- If you are a consumer, you keep the rights that the law of your country
+  gives you.
 
 # PolyForm Noncommercial License 1.0.0
 

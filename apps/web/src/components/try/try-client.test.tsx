@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { handLink } from "../../lib/handed-link";
 
 import { TryClient } from "./try-client";
 
@@ -22,13 +25,25 @@ function jsonResponse(status: number, body: unknown): Response {
   return { status, text: async () => JSON.stringify(body) } as unknown as Response;
 }
 
+/** Puts the page at an address, as a link, a reload or Back would. */
+function visit(params: Record<string, string> = {}): void {
+  window.history.replaceState(null, "", `/try?${new URLSearchParams(params).toString()}`);
+}
+
+/** Arrives from the homepage form, which starts the link without another click. */
+function visitFromForm(): void {
+  handLink(LINK);
+  visit({ url: LINK });
+}
+
 describe("TryClient", () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
+    window.sessionStorage.clear();
     fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    window.history.replaceState(null, "", "/try");
+    visit();
   });
 
   afterEach(() => {
@@ -41,6 +56,7 @@ describe("TryClient", () => {
       .mockResolvedValueOnce(jsonResponse(202, { status: "processing", job_id: "job-abcdef12" }))
       .mockResolvedValueOnce(jsonResponse(200, { status: "completed", job_id: "job-abcdef12", transcription }));
 
+    visitFromForm();
     render(<TryClient initialUrl={LINK} pollIntervalMs={1} maxWaitMs={60_000} />);
 
     expect(await screen.findByRole("heading", { level: 2, name: "Captions example" })).toBeTruthy();
@@ -52,7 +68,7 @@ describe("TryClient", () => {
     expect(JSON.parse(String((posted?.[1] as RequestInit).body))).toEqual({ url: LINK, language: "auto" });
     expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/v1/transcriptions/job-abcdef12");
     expect(window.location.search).toBe(`?url=${encodeURIComponent(LINK)}&job=job-abcdef12`);
-    expect(screen.getByRole("link", { name: "TXT" }).getAttribute("href")).toBe(
+    expect(screen.getByRole("link", { name: "Download TXT" }).getAttribute("href")).toBe(
       "/api/v1/transcriptions/job-abcdef12/export?format=txt",
     );
   });
@@ -126,6 +142,7 @@ describe("TryClient", () => {
       .mockResolvedValueOnce(jsonResponse(202, { status: "processing", job_id: "job-timeout1" }))
       .mockResolvedValue(jsonResponse(202, { status: "processing", job_id: "job-timeout1" }));
 
+    visitFromForm();
     render(<TryClient initialUrl={LINK} pollIntervalMs={1} maxWaitMs={0} />);
 
     expect(await screen.findByRole("heading", { level: 2, name: "Still working on it" })).toBeTruthy();
@@ -138,7 +155,8 @@ describe("TryClient", () => {
       jsonResponse(200, { status: "completed", job_id: "job-resume01", transcription }),
     );
 
-    render(<TryClient initialJobId="job-resume01" pollIntervalMs={1} maxWaitMs={60_000} />);
+    visit({ job: "job-resume01" });
+    render(<TryClient pollIntervalMs={1} maxWaitMs={60_000} />);
 
     expect(await screen.findByRole("heading", { level: 2, name: "Captions example" })).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -148,7 +166,8 @@ describe("TryClient", () => {
   it("resumes a production job id with one GET and no POST", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { status: "completed", job_id: REAL_JOB_ID, transcription }));
 
-    render(<TryClient initialJobId={REAL_JOB_ID} pollIntervalMs={1} maxWaitMs={60_000} />);
+    visit({ job: REAL_JOB_ID });
+    render(<TryClient pollIntervalMs={1} maxWaitMs={60_000} />);
 
     expect(await screen.findByRole("heading", { level: 2, name: "Captions example" })).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -160,19 +179,289 @@ describe("TryClient", () => {
   it("does not post when the address has both a link and a production job id", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { status: "completed", job_id: REAL_JOB_ID, transcription }));
 
-    render(<TryClient initialUrl={LINK} initialJobId={REAL_JOB_ID} pollIntervalMs={1} maxWaitMs={60_000} />);
+    visit({ url: LINK, job: REAL_JOB_ID });
+    render(<TryClient initialUrl={LINK} pollIntervalMs={1} maxWaitMs={60_000} />);
 
     expect(await screen.findByRole("heading", { level: 2, name: "Captions example" })).toBeTruthy();
     expect(fetchMock.mock.calls.some((call) => (call[1] as RequestInit | undefined)?.method === "POST")).toBe(false);
     expect(fetchMock.mock.calls[0]?.[0]).toBe(`/api/v1/transcriptions/${REAL_JOB_ID}`);
   });
 
+  it("fills in a link that came from another site, and starts it only on a click", async () => {
+    visit({ url: LINK });
+    render(<TryClient pollIntervalMs={1} />);
+    expect(await screen.findByDisplayValue(LINK)).toBeTruthy();
+    expect(fetchMock).not.toHaveBeenCalled();
+    fetchMock.mockResolvedValue(jsonResponse(200, { status: "completed", job_id: "job-abcdef12", transcription }));
+    fireEvent.click(screen.getByRole("button", { name: "Transcribe" }));
+    expect(await screen.findByText("Transcript ready.")).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("does not start a request for an unusable address-bar link", async () => {
+    visit({ url: "javascript:alert(1)" });
     render(<TryClient initialUrl="javascript:alert(1)" />);
     await act(async () => {
       await Promise.resolve();
     });
     expect(fetchMock).not.toHaveBeenCalled();
     expect((screen.getByLabelText("Video link") as HTMLInputElement).value).toBe("javascript:alert(1)");
+  });
+
+  describe("coming back to the page", () => {
+    const methods = (): unknown[] => fetchMock.mock.calls.map((call) => (call[1] as RequestInit | undefined)?.method);
+    const completed = () => jsonResponse(200, { status: "completed", job_id: REAL_JOB_ID, transcription });
+
+    // The router restores the props the page was first opened with; the address has gained the job since.
+    it("reads the job in the address and starts nothing, whatever the restored props say", async () => {
+      for (const props of [{ initialUrl: LINK }, {}]) {
+        fetchMock.mockReset();
+        fetchMock.mockImplementation(async () => completed());
+        visit({ url: LINK, job: REAL_JOB_ID });
+        const view = render(
+          <StrictMode>
+            <TryClient {...props} pollIntervalMs={1} />
+          </StrictMode>,
+        );
+        expect(await screen.findByRole("heading", { level: 2, name: "Captions example" })).toBeTruthy();
+        expect(new Set(methods())).toEqual(new Set(["GET"]));
+        view.unmount();
+      }
+    });
+
+    it("starts nothing when the job in the address is damaged", async () => {
+      visit({ url: LINK, job: "job/../1" });
+      render(<TryClient initialUrl={LINK} />);
+      await act(async () => undefined);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect((screen.getByLabelText("Video link") as HTMLInputElement).value).toBe(LINK);
+    });
+
+    it("does not send an old link again when the address no longer has it", async () => {
+      render(<TryClient initialUrl={LINK} />);
+      await act(async () => undefined);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect((screen.getByLabelText("Video link") as HTMLInputElement).value).toBe("");
+    });
+
+    it("sends a link from the homepage form once, in strict mode too, and shows its result", async () => {
+      fetchMock.mockImplementation(async () => completed());
+      visitFromForm();
+      render(
+        <StrictMode>
+          <TryClient initialUrl={LINK} pollIntervalMs={1} />
+        </StrictMode>,
+      );
+      expect(await screen.findByRole("heading", { level: 2, name: "Captions example" })).toBeTruthy();
+      expect(methods()).toEqual(["POST"]);
+    });
+
+    it("leaves the address of the next page alone when an answer comes after the person has left", async () => {
+      let answer: (value: Response) => void = () => undefined;
+      fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => (answer = resolve)));
+      visitFromForm();
+      const view = render(<TryClient initialUrl={LINK} pollIntervalMs={1} />);
+      view.unmount();
+      window.history.replaceState(null, "", "/pricing");
+      await act(async () => answer(jsonResponse(202, { status: "processing", job_id: "job-late0001" })));
+      expect(window.location.pathname).toBe("/pricing");
+      expect(methods()).toEqual(["POST"]);
+    });
+  });
+
+  describe("a transcript that covers part of the recording", () => {
+    const partial = { transcribed_seconds: 600, total_seconds: 8043, limited_by: "credits", can_continue: true };
+    const partialJob = (changes: object = {}, sourceUrl: string | null = LINK) =>
+      jsonResponse(200, {
+        status: "completed",
+        job_id: "job-partial1",
+        transcription: { ...transcription, metadata: { ...transcription.metadata, source_url: sourceUrl }, partial: { ...partial, ...changes } },
+      });
+    const posts = (): unknown[] =>
+      fetchMock.mock.calls
+        .map((call) => call[1] as RequestInit | undefined)
+        .filter((init) => init?.method === "POST")
+        .map((init) => JSON.parse(String(init?.body)));
+    const continueButton = () => screen.findByRole("button", { name: "Continue this transcript" });
+
+    it("says so, without a continue button when nothing more can be had", async () => {
+      fetchMock.mockResolvedValueOnce(partialJob({ can_continue: false, limited_by: "length" }));
+      visit({ job: "job-partial1" });
+      render(<TryClient pollIntervalMs={1} />);
+      expect(await screen.findByRole("heading", { name: "This transcript covers the first 10:00 of 2:14:03." })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Continue this transcript" })).toBeNull();
+      expect(screen.getByRole("link", { name: "See plans and limits" })).toBeTruthy();
+    });
+
+    it("sends the same link again, shows the working state, then the longer transcript", async () => {
+      let finish: (value: Response) => void = () => undefined;
+      fetchMock
+        .mockResolvedValueOnce(partialJob())
+        .mockResolvedValueOnce(partialJob())
+        .mockResolvedValueOnce(jsonResponse(202, { status: "processing", job_id: "job-partial1" }))
+        .mockReturnValueOnce(new Promise<Response>((resolve) => (finish = resolve)));
+      visit({ job: "job-partial1" });
+      render(<TryClient pollIntervalMs={1} />);
+      fireEvent.click(await continueButton());
+      expect(await screen.findByRole("heading", { name: "Transcribing" })).toBeTruthy();
+      expect(posts()).toEqual([{ url: LINK, language: "auto" }]);
+      finish(jsonResponse(200, { status: "completed", job_id: "job-partial1", transcription: { ...transcription, partial: null } }));
+      expect(await screen.findByText("Transcript ready.")).toBeTruthy();
+      expect(screen.queryByText(/This transcript covers/)).toBeNull();
+    });
+
+    it("continues in the language the job was started with", async () => {
+      fetchMock.mockResolvedValueOnce(partialJob()).mockResolvedValue(partialJob());
+      visit({ url: LINK, lang: "el", job: "job-partial1" });
+      const view = render(<TryClient initialUrl={LINK} pollIntervalMs={1} />);
+      expect(await continueButton()).toBeTruthy();
+      expect(window.location.search).toBe(`?url=${encodeURIComponent(LINK)}&lang=el&job=job-partial1`);
+      fireEvent.click(await continueButton());
+      await waitFor(() => expect(posts()).toEqual([{ url: LINK, language: "el" }]));
+      view.unmount();
+
+      fetchMock.mockReset();
+      fetchMock.mockResolvedValue(partialJob({ language: "fr" }));
+      visit({ job: "job-partial1" });
+      render(<TryClient pollIntervalMs={1} />);
+      fireEvent.click(await continueButton());
+      await waitFor(() => expect(posts()).toEqual([{ url: LINK, language: "fr" }]));
+    });
+
+    it("keeps the transcript on the page when the request to continue is refused", async () => {
+      fetchMock
+        .mockResolvedValueOnce(partialJob())
+        .mockResolvedValueOnce(partialJob())
+        .mockResolvedValueOnce(jsonResponse(429, { error: { code: "rate_limited", message: "Too many requests in a short time." } }));
+      visit({ job: "job-partial1" });
+      render(<TryClient pollIntervalMs={1} />);
+      fireEvent.click(await continueButton());
+      expect((await screen.findByRole("alert")).textContent).toContain("Too many requests in a short time.");
+      expect(screen.getByText("Hello $10 world")).toBeTruthy();
+      expect(await continueButton()).toBeTruthy();
+    });
+
+    it("starts nothing when the transcript is no longer stored", async () => {
+      fetchMock
+        .mockResolvedValueOnce(partialJob())
+        .mockResolvedValueOnce(jsonResponse(404, { error: { code: "job_not_found", message: "No such job." } }));
+      visit({ job: "job-partial1" });
+      render(<TryClient pollIntervalMs={1} />);
+      fireEvent.click(await continueButton());
+      expect((await screen.findByRole("alert")).textContent).toContain("No credits were used.");
+      expect(posts()).toEqual([]);
+      expect(screen.getByText("Hello $10 world")).toBeTruthy();
+    });
+
+    it("says so when the run ended without adding anything", async () => {
+      fetchMock
+        .mockResolvedValueOnce(partialJob())
+        .mockResolvedValueOnce(partialJob())
+        .mockResolvedValueOnce(jsonResponse(202, { status: "processing", job_id: "job-partial1" }))
+        .mockResolvedValueOnce(partialJob());
+      visit({ job: "job-partial1" });
+      render(<TryClient pollIntervalMs={1} />);
+      fireEvent.click(await continueButton());
+      expect((await screen.findByRole("alert")).textContent).toBe(
+        "Nothing could be added this time. The transcript is as it was, and no credits were used.",
+      );
+    });
+
+    it("keeps the transcript, and knows it was continuing, when the run outlasts the wait", async () => {
+      const processing = () => jsonResponse(202, { status: "processing", job_id: "job-partial1" });
+      const notFound = () => jsonResponse(404, { error: { code: "job_not_found", message: "No such job." } });
+      for (const { after, says } of [
+        { after: partialJob, says: "Nothing could be added this time." },
+        { after: notFound, says: /./ },
+      ]) {
+        fetchMock.mockReset();
+        fetchMock.mockResolvedValueOnce(partialJob()).mockResolvedValueOnce(partialJob()).mockResolvedValueOnce(processing()).mockResolvedValueOnce(processing());
+        visit({ job: "job-partial1" });
+        const view = render(<TryClient pollIntervalMs={1} maxWaitMs={0} />);
+        fireEvent.click(await continueButton());
+        expect(await screen.findByRole("heading", { name: "Still working on it" })).toBeTruthy();
+        expect(screen.getByText("Hello $10 world")).toBeTruthy();
+
+        fetchMock.mockResolvedValueOnce(after());
+        fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+        expect((await screen.findByRole("alert")).textContent).toMatch(says);
+        expect(screen.getByText("Hello $10 world")).toBeTruthy();
+        expect(await continueButton()).toBeTruthy();
+        view.unmount();
+      }
+    });
+
+    it("keeps the transcript, its address and its language when the answer is another job", async () => {
+      for (const answer of [
+        jsonResponse(202, { status: "processing", job_id: "job-other001" }),
+        jsonResponse(200, { status: "completed", job_id: "job-other001", transcription: { ...transcription, segments: [] } }),
+      ]) {
+        fetchMock.mockReset();
+        fetchMock.mockResolvedValueOnce(partialJob({ language: "fr" })).mockResolvedValueOnce(partialJob()).mockResolvedValueOnce(answer);
+        visit({ url: LINK, lang: "el", job: "job-partial1" });
+        const address = window.location.search;
+        const view = render(<TryClient initialUrl={LINK} pollIntervalMs={1} />);
+        fireEvent.click(await continueButton());
+        expect((await screen.findByRole("alert")).textContent).toBe(
+          "This transcript could not be continued, so the link was started as a new one. This one may have expired, or it was made in another account. Open the new transcript",
+        );
+        const other = new URL((screen.getByRole("link", { name: "Open the new transcript" }) as HTMLAnchorElement).href);
+        expect(Object.fromEntries(other.searchParams)).toEqual({ url: LINK, lang: "fr", job: "job-other001" });
+        expect(screen.getByText("Hello $10 world")).toBeTruthy();
+        expect(window.location.search).toBe(address);
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+        expect(await continueButton()).toBeTruthy();
+        view.unmount();
+      }
+    });
+
+    describe("keyboard focus", () => {
+      const focused = (): string => document.activeElement?.textContent ?? "";
+      let finish: (value: Response) => void = () => undefined;
+
+      async function continueIt(): Promise<void> {
+        fetchMock
+          .mockResolvedValueOnce(partialJob())
+          .mockResolvedValueOnce(partialJob())
+          .mockResolvedValueOnce(jsonResponse(202, { status: "processing", job_id: "job-partial1" }))
+          .mockReturnValueOnce(new Promise<Response>((resolve) => (finish = resolve)));
+        visit({ job: "job-partial1" });
+        render(
+          <>
+            <a href="/pricing">Pricing</a>
+            <TryClient pollIntervalMs={1} />
+          </>,
+        );
+        const button = await continueButton();
+        expect(document.activeElement).toBe(document.body);
+        button.focus();
+        fireEvent.click(button);
+      }
+
+      it("moves to the working panel, then to the result", async () => {
+        await continueIt();
+        expect(focused()).toBe("Starting your transcript");
+        await waitFor(() => expect(focused()).toBe("Transcribing"));
+        finish(jsonResponse(200, { status: "completed", job_id: "job-partial1", transcription: { ...transcription, partial: null } }));
+        await waitFor(() => expect(focused()).toBe("Transcript ready."));
+      });
+
+      it("is not taken from a person who has moved on", async () => {
+        await continueIt();
+        await screen.findByRole("heading", { name: "Transcribing" });
+        screen.getByRole("link", { name: "Pricing" }).focus();
+        finish(jsonResponse(200, { status: "completed", job_id: "job-partial1", transcription: { ...transcription, partial: null } }));
+        expect(await screen.findByText("Transcript ready.")).toBeTruthy();
+        expect(focused()).toBe("Pricing");
+      });
+    });
+
+    it("has no continue button when the link is not known", async () => {
+      fetchMock.mockResolvedValueOnce(partialJob({}, null));
+      visit({ job: "job-partial1" });
+      render(<TryClient pollIntervalMs={1} />);
+      expect(await screen.findByRole("link", { name: "See plans and limits" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Continue this transcript" })).toBeNull();
+    });
   });
 });

@@ -17,6 +17,9 @@ from .models import Method, OnScreenReference, Segment, TranscriptResult, Uncert
 
 DEFAULT_TTL_SECONDS = 24 * 3600
 _SCHEMA = 1
+# Partial transcripts carry their own number, so a worker that does not know them drops the entry
+# instead of serving it as complete.
+_PARTIAL_SCHEMA = 2
 
 
 def cache_key(canonical_url: str, language: str) -> str:
@@ -43,7 +46,7 @@ class TranscriptCache:
         if not isinstance(document, dict):
             path.unlink(missing_ok=True)
             return None
-        if document.get("schema") != _SCHEMA or self._clock() - float(document.get("stored_at", 0)) > self._ttl:
+        if document.get("schema") not in (_SCHEMA, _PARTIAL_SCHEMA) or self._clock() - float(document.get("stored_at", 0)) > self._ttl:
             path.unlink(missing_ok=True)
             return None
         try:
@@ -56,8 +59,9 @@ class TranscriptCache:
         self._dir.mkdir(parents=True, exist_ok=True)
         path = self._path(canonical_url, language)
         temp = path.with_suffix(".tmp")
+        schema = _SCHEMA if result.transcribed_seconds is None else _PARTIAL_SCHEMA
         temp.write_text(
-            json.dumps({"schema": _SCHEMA, "stored_at": self._clock(), "result": _encode(result)}, ensure_ascii=False),
+            json.dumps({"schema": schema, "stored_at": self._clock(), "result": _encode(result)}, ensure_ascii=False),
             encoding="utf-8",
         )
         temp.replace(path)  # atomic: readers never see a half-written file
@@ -82,6 +86,8 @@ def _encode(result: TranscriptResult) -> dict[str, Any]:
         },  # fmt: skip
         "language": result.language,
         "method": result.method,
+        "transcribed_seconds": result.transcribed_seconds,
+        "heard_seconds": result.heard_seconds,
         "transcript_text": result.transcript_text,
         "segments": [
             {
@@ -97,6 +103,8 @@ def _encode(result: TranscriptResult) -> dict[str, Any]:
 
 def _decode(data: dict[str, Any]) -> TranscriptResult:
     method: Method = data["method"]
+    # Both are absent in entries from before partial transcripts.
+    reached, heard = data.get("transcribed_seconds"), data.get("heard_seconds")
     return TranscriptResult(
         metadata=VideoMetadata(**data["metadata"]),
         language=data["language"],
@@ -111,4 +119,6 @@ def _decode(data: dict[str, Any]) -> TranscriptResult:
         ],  # fmt: skip
         uncertain_spans=[UncertainSpan(*u) for u in data["uncertain_spans"]],
         on_screen_references=[OnScreenReference(*r) for r in data["on_screen_references"]],
+        transcribed_seconds=None if reached is None else float(reached),
+        heard_seconds=None if heard is None else float(heard),
     )

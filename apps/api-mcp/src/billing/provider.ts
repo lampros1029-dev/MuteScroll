@@ -91,6 +91,8 @@ export type WebhookVerification =
       readonly ok: true;
       readonly eventId: string;
       readonly eventType: string;
+      /** When the event happened at the merchant. Null when it does not say. */
+      readonly occurredAt: number | null;
       readonly change: SubscriptionChange | null;
       readonly subject: PaddleSubject | null;
       /** Account named in custom_data. Null when the event does not name one. Not trusted on its own. */

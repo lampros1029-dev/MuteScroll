@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { LiveJobConflictError } from "../../src/jobs/job-store.js";
 import { MemoryJobStore } from "../../src/jobs/memory-job-store.js";
-import { transcriptFixture } from "../helpers/fixtures.js";
+import { partialFixture, transcriptFixture } from "../helpers/fixtures.js";
 
 const TTL = { activeMs: 1000, succeededMs: 5000, accountSucceededMs: 50_000, failedMs: 2000 };
 
@@ -180,5 +180,79 @@ describe("MemoryJobStore snapshots", () => {
     const { job } = await store.createOrReuse(input("job_1"));
     (job as { status: string }).status = "succeeded";
     expect((await store.get("job_1"))?.status).toBe("queued");
+  });
+});
+
+describe("MemoryJobStore partial transcripts", () => {
+  const partial = partialFixture(600, 3000);
+
+  async function withPartial() {
+    const fixture = makeStore();
+    await fixture.store.createOrReuse(input("job_1", "k1", "usr_1"));
+    await fixture.store.update("job_1", { status: "succeeded", result: partial, creditsCharged: 1 });
+    return fixture;
+  }
+
+  it("moves a partial back to queued, once, and keeps its result and charge", async () => {
+    const { store } = await withPartial();
+    const [first, second] = await Promise.all([store.requeuePartial("job_1"), store.requeuePartial("job_1")]);
+    expect(first).toMatchObject({ id: "job_1", status: "queued", result: partial, creditsCharged: 1 });
+    expect(second).toBeUndefined();
+    expect((await store.findReusable("k1"))?.id).toBe("job_1");
+  });
+
+  it("leaves complete, running and unknown jobs alone, and a partial that has changed since it was read", async () => {
+    const { store } = await withPartial();
+    expect(await store.requeuePartial("job_1", 300)).toBeUndefined();
+    expect((await store.get("job_1"))?.status).toBe("succeeded");
+    await store.createOrReuse(input("job_2", "k2"));
+    expect(await store.requeuePartial("job_2")).toBeUndefined();
+    await store.update("job_2", { status: "succeeded", result: transcriptFixture() });
+    expect(await store.requeuePartial("job_2")).toBeUndefined();
+    expect(await store.requeuePartial("job_missing")).toBeUndefined();
+  });
+
+  it("gives the partial back when its continued run died with the process", async () => {
+    const { store, advance } = await withPartial();
+    await store.requeuePartial("job_1");
+    await store.update("job_1", { status: "running" });
+    advance(TTL.activeMs + 1);
+    expect(await store.pruneExpired()).toBe(0);
+    expect(await store.get("job_1")).toMatchObject({ status: "succeeded", result: partial, creditsCharged: 1 });
+    advance(TTL.accountSucceededMs + 1);
+    expect(await store.pruneExpired()).toBe(1);
+  });
+
+  it("gives it back to the first reader too, before maintenance has run", async () => {
+    const back = { id: "job_1", status: "succeeded", creditsCharged: 1 };
+    const readers: Record<string, (store: MemoryJobStore) => Promise<unknown>> = {
+      get: (store) => store.get("job_1"),
+      findReusable: (store) => store.findReusable("k1"),
+      createOrReuse: async (store) => (await store.createOrReuse(input("job_2", "k1", "usr_1"))).job,
+      requeueAndRead: async (store) => (await store.requeuePartial("job_1")) && { ...(await store.get("job_1")), status: "succeeded" },
+    };
+    for (const read of Object.values(readers)) {
+      const { store, advance } = await withPartial();
+      await store.requeuePartial("job_1");
+      advance(TTL.activeMs + 1);
+      expect(await read(store)).toMatchObject(back);
+    }
+    const { store, advance } = await withPartial();
+    await store.requeuePartial("job_1");
+    advance(TTL.activeMs + 1);
+    expect(await store.listForUser("usr_1", { limit: 10, offset: 0 })).toMatchObject([{ id: "job_1", status: "succeeded" }]);
+  });
+
+  it("neither hands back nor removes a job whose run is still under way", async () => {
+    const { store, advance } = await withPartial();
+    await store.requeuePartial("job_1");
+    await store.createOrReuse(input("job_2", "k2"));
+    advance(TTL.activeMs + 1);
+    expect(await store.pruneExpired(["job_1", "job_2", "job_gone"])).toBe(0);
+    expect((await store.get("job_1"))?.status).toBe("queued");
+    expect((await store.get("job_2"))?.status).toBe("queued");
+    advance(TTL.activeMs + 1);
+    expect(await store.pruneExpired()).toBe(1);
+    expect((await store.get("job_1"))?.status).toBe("succeeded");
   });
 });

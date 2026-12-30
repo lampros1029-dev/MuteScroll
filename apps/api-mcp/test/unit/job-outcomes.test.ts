@@ -24,7 +24,7 @@ async function waitUntil(check: () => Promise<boolean> | boolean, timeoutMs = 20
 }
 
 function source(): JobSource {
-  return { target: { kind: "url", url: "https://example.com/video/sample" }, language: "auto", maxSeconds: 3600, settle: async () => undefined };
+  return { target: { kind: "url", url: "https://example.com/video/sample" }, language: "auto", maxSeconds: 3600, settle: async (credits) => credits };
 }
 
 describe("MemoryJobOutcomeStore", () => {
@@ -118,7 +118,10 @@ describe("JobRunner outcome counting", () => {
       },
     });
     const job = (await store.createOrReuse({ id: "job_1", key: "a", language: "auto", platform: null, ownerUserId: null })).job;
-    runner.submit(job, { ...source(), settle: async (credits) => void settled.push(credits) });
+    runner.submit(job, { ...source(), settle: async (credits) => {
+      settled.push(credits);
+      return credits;
+    } });
     await waitUntil(() => settled.length > 0);
     await waitUntil(() => lines.some((line) => line.includes("job.outcome_record_failed")));
     expect((await store.get("job_1"))?.status).toBe("succeeded");

@@ -1,6 +1,6 @@
 import type { WorkerTranscript } from "../../src/worker/transcript-schema.js";
 import type { MediaWorker, WorkerRequest } from "../../src/worker/types.js";
-import { transcriptFixture } from "./fixtures.js";
+import { partialFixture, transcriptFixture } from "./fixtures.js";
 
 export type WorkerBehaviour = (request: WorkerRequest, call: number) => Promise<WorkerTranscript>;
 
@@ -18,6 +18,16 @@ export class FakeWorker implements MediaWorker {
     this.requests.push(request);
     return this.behaviour(request, this.requests.length - 1);
   }
+}
+
+/** Answers like the real worker for a recording of this length: all of it, or its start up to the run's limit. */
+export function recordingOf(totalSeconds: number, waitMs = 0): WorkerBehaviour {
+  return async (request) => {
+    if (waitMs > 0) await delay(waitMs, undefined);
+    return totalSeconds > request.maxSeconds + 1
+      ? { ...partialFixture(request.maxSeconds, totalSeconds), transcript_text: `first ${request.maxSeconds}` }
+      : { ...transcriptFixture(totalSeconds), transcribed_seconds: null };
+  };
 }
 
 export function delay<T>(ms: number, value: T): Promise<T> {

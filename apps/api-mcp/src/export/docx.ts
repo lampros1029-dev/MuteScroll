@@ -1,8 +1,10 @@
 import { crc32, deflateRawSync } from "node:zlib";
 
-import { formatTimestamp } from "@mutescroll/shared";
-
-import type { Transcription, TranscriptionSegment } from "./model.js";
+import { blocksOf, factsOf, lastEnd, stampOf, titleOf } from "./content.js";
+import { collapseWhitespace } from "./cues.js";
+import type { Transcription } from "./model.js";
+import type { ExportOptions } from "./options.js";
+import type { TextBlock } from "./paragraphs.js";
 
 const CONTENT_TYPES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -30,21 +32,20 @@ interface ZipFile {
 }
 
 /** Office Open XML package. `body` is the ZIP bytes as a Latin-1 string (one char per byte). */
-export function renderDocx(transcription: Transcription): { readonly body: string; readonly contentType: string } {
+export function renderDocx(transcription: Transcription, options: ExportOptions): { readonly body: string; readonly contentType: string } {
   const zip = zipFiles([
     { name: "[Content_Types].xml", data: Buffer.from(CONTENT_TYPES, "utf8") },
     { name: "_rels/.rels", data: Buffer.from(PACKAGE_RELS, "utf8") },
-    { name: "word/document.xml", data: Buffer.from(documentXml(transcription), "utf8") },
+    { name: "word/document.xml", data: Buffer.from(documentXml(transcription, options), "utf8") },
   ]);
   return { body: zip.toString("latin1"), contentType: DOCX_CONTENT_TYPE };
 }
 
-function documentXml(transcription: Transcription): string {
-  const title = transcription.metadata.title?.trim() ?? "";
+function documentXml(transcription: Transcription, options: ExportOptions): string {
   const total = totalSeconds(transcription);
   const paragraphs = [
-    ...(title === "" ? [] : [titleParagraph(title)]),
-    ...transcription.segments.map((segment) => segmentParagraph(segment, total)),
+    ...detailParagraphs(transcription, options),
+    ...blocksOf(transcription.segments, options).map((block) => blockParagraph(block, options.timestamps ? total : null)),
   ];
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -59,32 +60,53 @@ function documentXml(transcription: Transcription): string {
 `;
 }
 
+/** By itself a Word file carries only the title, and only when there is one. */
+function detailParagraphs(transcription: Transcription, { details }: ExportOptions): readonly string[] {
+  switch (details) {
+    case "default": {
+      const title = transcription.metadata.title?.trim() ?? "";
+      return title === "" ? [] : [titleParagraph(title)];
+    }
+    case "on":
+      return [titleParagraph(titleOf(transcription)), textParagraph(collapseWhitespace(factsOf(transcription)))];
+    case "off":
+      return [];
+    default: {
+      const unreachable: never = details;
+      throw new Error(`Unhandled export details: ${String(unreachable)}`);
+    }
+  }
+}
+
 function titleParagraph(title: string): string {
   return `<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${escapeXml(title)}</w:t></w:r></w:p>`;
 }
 
-/** Timestamp in a monospace run, then the segment text unchanged (speaker prefix only when one was supplied). */
-function segmentParagraph(segment: TranscriptionSegment, totalSeconds: number): string {
-  const start = Number.isFinite(segment.start) ? Math.max(0, segment.start) : 0;
-  const stamp = formatTimestamp(start, totalSeconds);
-  const speaker = segment.speaker !== null && segment.speaker.trim() !== "" ? `${segment.speaker}: ` : "";
-  return `<w:p><w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/></w:rPr><w:t xml:space="preserve">${escapeXml(stamp)}</w:t></w:r><w:r><w:t xml:space="preserve">${escapeXml(` ${speaker}${segment.text}`)}</w:t></w:r></w:p>`;
+/** A paragraph in the document's own font. */
+function textParagraph(text: string): string {
+  return `<w:p><w:r><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r></w:p>`;
+}
+
+/**
+ * Timestamp in a monospace run, then the text (speaker prefix only when one was supplied). A null total means
+ * no timestamps.
+ */
+function blockParagraph(block: TextBlock, totalSeconds: number | null): string {
+  const speaker = block.speaker !== null && block.speaker.trim() !== "" ? `${block.speaker}: ` : "";
+  if (totalSeconds === null) return textParagraph(`${speaker}${block.text.trim()}`);
+  const stamp = stampOf(block.start, totalSeconds);
+  return `<w:p><w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/></w:rPr><w:t xml:space="preserve">${escapeXml(stamp)}</w:t></w:r><w:r><w:t xml:space="preserve">${escapeXml(` ${speaker}${block.text}`)}</w:t></w:r></w:p>`;
 }
 
 function totalSeconds(transcription: Transcription): number {
-  const declared = transcription.metadata.duration_seconds;
-  const fallback = transcription.segments.reduce(
-    (latest, segment) => Math.max(latest, Number.isFinite(segment.end) ? segment.end : 0),
-    0,
-  );
-  const chosen = declared ?? fallback;
+  const chosen = transcription.metadata.duration_seconds ?? lastEnd(transcription.segments);
   return Number.isFinite(chosen) ? Math.max(0, chosen) : 0;
 }
 
 /** Escape XML text. Illegal XML 1.0 controls are dropped; words and digits stay. */
 function escapeXml(text: string): string {
   return text
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");

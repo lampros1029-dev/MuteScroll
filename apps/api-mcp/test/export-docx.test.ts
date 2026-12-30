@@ -1,9 +1,11 @@
-import { crc32, inflateRawSync } from "node:zlib";
+import { crc32 } from "node:zlib";
 
 import { describe, expect, it } from "vitest";
 
 import { EXPORT_FORMATS, parseExportFormat, renderExport } from "../src/export/formatters.js";
+import { DEFAULT_EXPORT_OPTIONS, type ExportOptions } from "../src/export/options.js";
 import type { Transcription } from "../src/export/model.js";
+import { unzip } from "./helpers/unzip.js";
 
 function transcription(overrides: Partial<Transcription> = {}): Transcription {
   return {
@@ -18,38 +20,9 @@ function transcription(overrides: Partial<Transcription> = {}): Transcription {
     uncertain_spans: [],
     on_screen_references: [],
     credits_charged: 1,
+    partial: null,
     ...overrides,
   };
-}
-
-function unzip(body: string): Map<string, Buffer> {
-  const zip = Buffer.from(body, "latin1");
-  const eocd = zip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
-  expect(eocd).toBeGreaterThanOrEqual(0);
-  const count = zip.readUInt16LE(eocd + 10);
-  let central = zip.readUInt32LE(eocd + 16);
-  const files = new Map<string, Buffer>();
-  for (let index = 0; index < count; index += 1) {
-    expect(zip.readUInt32LE(central)).toBe(0x02014b50);
-    const method = zip.readUInt16LE(central + 10);
-    const checksum = zip.readUInt32LE(central + 16);
-    const compressedSize = zip.readUInt32LE(central + 20);
-    const nameLength = zip.readUInt16LE(central + 28);
-    const extraLength = zip.readUInt16LE(central + 30);
-    const commentLength = zip.readUInt16LE(central + 32);
-    const localOffset = zip.readUInt32LE(central + 42);
-    const name = zip.subarray(central + 46, central + 46 + nameLength).toString("utf8");
-    expect(zip.readUInt32LE(localOffset)).toBe(0x04034b50);
-    const localNameLength = zip.readUInt16LE(localOffset + 26);
-    const localExtraLength = zip.readUInt16LE(localOffset + 28);
-    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
-    const compressed = zip.subarray(dataStart, dataStart + compressedSize);
-    const raw = method === 0 ? Buffer.from(compressed) : inflateRawSync(compressed);
-    expect(crc32(raw) >>> 0).toBe(checksum);
-    files.set(name, raw);
-    central += 46 + nameLength + extraLength + commentLength;
-  }
-  return files;
 }
 
 describe("docx export", () => {
@@ -113,4 +86,64 @@ describe("docx export", () => {
     expect(xml).toContain("[00:01:01]");
     expect(xml).toContain("still 42 words here");
   });
+
+  describe("with export options", () => {
+    const MONO = '<w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/></w:rPr>';
+
+    function bodyOf(options: Partial<ExportOptions>, overrides: Partial<Transcription> = {}): string[] {
+      const files = unzip(renderExport("docx", transcription(overrides), { ...DEFAULT_EXPORT_OPTIONS, ...options }).body);
+      expect([...files.keys()]).toEqual(["[Content_Types].xml", "_rels/.rels", "word/document.xml"]);
+      const xml = files.get("word/document.xml")?.toString("utf8") ?? "";
+      expectWellFormed(xml);
+      return xml.match(/<w:p>.*?<\/w:p>/gs) ?? [];
+    }
+
+    it("leaves out the monospace time run when timestamps are off", () => {
+      const paragraphs = bodyOf({ timestamps: false });
+      expect(paragraphs).toHaveLength(3);
+      expect(paragraphs.join("")).not.toContain("Courier New");
+      expect(paragraphs[1]).toBe('<w:p><w:r><w:t xml:space="preserve">Hello there</w:t></w:r></w:p>');
+    });
+
+    it("writes the title in bold and the facts as a paragraph when details are on", () => {
+      const paragraphs = bodyOf({ details: "on" }, { metadata: { platform: "public", content_type: "video", title: "A <b> & c", author: "R&D\nteam", duration_seconds: 9 } });
+      expect(paragraphs).toHaveLength(4);
+      expect(paragraphs[0]).toBe('<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">A &lt;b&gt; &amp; c</w:t></w:r></w:p>');
+      expect(paragraphs[1]).toBe('<w:p><w:r><w:t xml:space="preserve">public video · by R&amp;D team · language en · method asr · duration 00:00:09</w:t></w:r></w:p>');
+    });
+
+    it("leaves out the title too when details are off", () => {
+      const paragraphs = bodyOf({ details: "off" });
+      expect(paragraphs).toHaveLength(2);
+      expect(paragraphs.join("")).not.toContain("Demo video");
+    });
+
+    it("joins lines into paragraphs that carry the first line's time", () => {
+      expect(bodyOf({ layout: "paragraphs", details: "off" })).toEqual([
+        `<w:p><w:r>${MONO}<w:t xml:space="preserve">[00:00]</w:t></w:r><w:r><w:t xml:space="preserve"> Hello there Second line</w:t></w:r></w:p>`,
+      ]);
+    });
+
+    it("leaves out speaker labels when they are off", () => {
+      const spoken = { segments: [{ start: 0, end: 4, speaker: "Speaker 1", text: "Hi" }] };
+      expect(bodyOf({ details: "off" }, spoken)[0]).toContain(" Speaker 1: Hi<");
+      expect(bodyOf({ details: "off", speakers: false }, spoken)[0]).toContain('<w:t xml:space="preserve"> Hi<');
+    });
+
+    it("is still a valid package when nothing is left to print", () => {
+      expect(bodyOf({ details: "off", timestamps: false }, { segments: [] })).toEqual([]);
+    });
+  });
 });
+
+/** Every tag is closed in order and no bare ampersand is left. Enough to catch a broken document.xml. */
+function expectWellFormed(xml: string): void {
+  expect(xml.startsWith('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:document ')).toBe(true);
+  expect(xml).not.toMatch(/&(?!(?:amp|lt|gt);)/);
+  const open: string[] = [];
+  for (const [, closing, name, selfClosing] of xml.matchAll(/<(\/?)(w:[A-Za-z]+)[^<>]*?(\/?)>/g)) {
+    if (closing === "/") expect(open.pop()).toBe(name);
+    else if (selfClosing !== "/") open.push(name ?? "");
+  }
+  expect(open).toEqual([]);
+}

@@ -2,6 +2,8 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { takeHandedLink } from "../lib/handed-link";
+
 import { PasteLinkForm } from "./paste-link-form";
 
 const { push } = vi.hoisted(() => ({ push: vi.fn() }));
@@ -13,6 +15,7 @@ vi.mock("next/navigation", () => ({
 describe("PasteLinkForm", () => {
   beforeEach(() => {
     push.mockReset();
+    window.sessionStorage.clear();
   });
 
   it("names the platform as the visitor types", () => {
@@ -30,6 +33,8 @@ describe("PasteLinkForm", () => {
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "example.com/video/abcdefghijk" } });
     fireEvent.click(screen.getByRole("button", { name: "Transcribe" }));
     expect(push).toHaveBeenCalledWith("/try?url=https%3A%2F%2Fexample.com%2Fvideo%2Fabcdefghijk");
+    expect(takeHandedLink()).toBe("https://example.com/video/abcdefghijk");
+    expect(takeHandedLink()).toBeNull();
   });
 
   it("explains an invalid link instead of navigating", () => {

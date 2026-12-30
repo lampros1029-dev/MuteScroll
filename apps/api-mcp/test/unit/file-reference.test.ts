@@ -26,6 +26,13 @@ describe("isFileReference", () => {
     "uploads/talk.FLAC",
     "interview.mkv",
     "  memo.amr  ",
+    "chat_upload",
+    "user-upload",
+    "attachment",
+    "<attached audio>",
+    "Uploaded file",
+    "Voice note 12",
+    "New Recording 7",
   ])("takes %j as a file", (input) => {
     expect(isFileReference(input)).toBe(true);
   });
@@ -44,6 +51,10 @@ describe("isFileReference", () => {
     "example.com:8443/clip.mp4",
     "not a link",
     "note.txt",
+    "upload.example.com",
+    "audio.example.com/clip",
+    "upload:clip",
+    "uploading",
     ".mp3",
     "file",
     "",

@@ -18,6 +18,8 @@ describe("plans page", () => {
     expect(screen.getByText(/public video link, or an audio or video file you upload/)).toBeTruthy();
     expect(screen.getByText(/Audio: MP3, M4A, WAV, OGG, OPUS, FLAC, AAC, AMR/)).toBeTruthy();
 
+    expect(screen.getByText(/A longer recording is not refused/)).toBeTruthy();
+
     expect(screen.queryAllByRole("link")).toHaveLength(0);
     expect(screen.queryByRole("button")).toBeNull();
 

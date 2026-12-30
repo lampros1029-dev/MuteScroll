@@ -17,6 +17,7 @@ function transcription(overrides: Partial<Transcription> = {}): Transcription {
     uncertain_spans: [],
     on_screen_references: [],
     credits_charged: 1,
+    partial: null,
     ...overrides,
   };
 }

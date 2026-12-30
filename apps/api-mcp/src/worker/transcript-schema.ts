@@ -35,6 +35,11 @@ export const workerTranscriptSchema = z.object({
   segments: z.array(segmentSchema),
   uncertain_spans: z.array(uncertainSpanSchema),
   on_screen_references: z.array(onScreenReferenceSchema),
+  /** How far from the start a partial transcript goes. Null or absent when it covers the whole recording. */
+  transcribed_seconds: z.number().nullish(),
+  /** Filled in by the job runner on a partial transcript: which limit ended the run, and where that limit was. */
+  limited_by: z.enum(["length", "credits"]).nullish(),
+  limit_seconds: z.number().nullish(),
 });
 
 export type WorkerTranscript = z.infer<typeof workerTranscriptSchema>;

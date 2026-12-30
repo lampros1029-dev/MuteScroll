@@ -19,7 +19,7 @@ export function WorkingPanel({ title, detail, elapsed, progress, progressLabel, 
   const percent = progress === undefined ? null : Math.round(progress * 100);
   return (
     <section className="panel panel-working" aria-labelledby="working-title">
-      <h2 id="working-title" className="panel-title">
+      <h2 id="working-title" className="panel-title" tabIndex={-1}>
         {title}
       </h2>
       <p className="panel-lede" role="status">
@@ -79,13 +79,15 @@ export function FailurePanel({ view, onRetry }: FailurePanelProps) {
 }
 
 interface TimeoutPanelProps {
+  /** A partial transcript was being continued and stays below the panel. */
+  readonly hasTranscript: boolean;
   readonly onCheckAgain: () => void;
 }
 
-export function TimeoutPanel({ onCheckAgain }: TimeoutPanelProps) {
+export function TimeoutPanel({ hasTranscript, onCheckAgain }: TimeoutPanelProps) {
   return (
     <section className="panel panel-working" aria-labelledby="timeout-title">
-      <h2 id="timeout-title" className="panel-title">
+      <h2 id="timeout-title" className="panel-title" tabIndex={-1}>
         Still working on it
       </h2>
       <p className="panel-lede" role="status">
@@ -93,6 +95,7 @@ export function TimeoutPanel({ onCheckAgain }: TimeoutPanelProps) {
       </p>
       <p className="panel-next">
         If it fails, nothing is charged. This page&apos;s address points at the same job, so you can come back to it.
+        {hasTranscript ? " The transcript you already have is below." : null}
       </p>
       <div className="actions">
         <button type="button" className="btn btn-primary" onClick={onCheckAgain}>

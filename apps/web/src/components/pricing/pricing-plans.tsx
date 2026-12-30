@@ -133,7 +133,7 @@ function PlanCard({
           <span>Credits</span> {plan.features.credits}
         </li>
         <li>
-          <span>Longest video or audio</span> {plan.features.maxLength}
+          <span>Longest transcript of one recording</span> {plan.features.maxLength}
         </li>
         <li>
           <span>Where</span> {plan.features.surfaces}

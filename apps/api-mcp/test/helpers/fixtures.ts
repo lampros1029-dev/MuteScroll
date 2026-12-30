@@ -19,6 +19,12 @@ export function transcriptFixture(durationSeconds = 60): WorkerTranscript {
   };
 }
 
+/** What the worker returns for the first `transcribedSeconds` of a longer recording. */
+export function partialFixture(transcribedSeconds: number, totalSeconds: number | null): WorkerTranscript {
+  const base = transcriptFixture();
+  return { ...base, source: { ...base.source, duration_seconds: totalSeconds }, transcribed_seconds: transcribedSeconds };
+}
+
 /** Bytes that pass the MP4 sniff (`ftyp` at offset 4). */
 export function mp4Bytes(): Buffer {
   return Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypmp42"), Buffer.alloc(64)]);

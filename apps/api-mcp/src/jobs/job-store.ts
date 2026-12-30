@@ -26,7 +26,11 @@ export class LiveJobConflictError extends Error {
   }
 }
 
-/** Persistence for transcription jobs: in memory, or Postgres when DATABASE_URL is set. */
+/**
+ * Persistence for transcription jobs: in memory, or Postgres when DATABASE_URL is set. An expired job is gone,
+ * with one exception: a partial transcript whose continued run never ended (the process died). Every method
+ * that meets one puts it back to succeeded, with the result and charge it had.
+ */
 export interface JobStore {
   /** Atomic: at most one live (queued, running or succeeded) job per dedupe key. */
   createOrReuse(input: NewJob): Promise<CreateOrReuseResult>;
@@ -34,6 +38,12 @@ export interface JobStore {
   update(id: string, patch: JobPatch): Promise<Job | undefined>;
   /** Moves a failed job back to queued for an upload continuation. Undefined when it is not failed. */
   requeueFailed(id: string): Promise<Job | undefined>;
+  /**
+   * Moves a partial transcript back to queued so it can be continued. Its result and charge stay on the job.
+   * Atomic: of two simultaneous calls one gets the job. Undefined when the job is not a succeeded partial, or
+   * when `seenSeconds` is given and the stored transcript no longer goes exactly that far.
+   */
+  requeuePartial(id: string, seenSeconds?: number): Promise<Job | undefined>;
   /** A live job for this dedupe key, if one exists. Failed jobs are never reused. */
   findReusable(key: string): Promise<Job | undefined>;
   /** The jobs an account created, plus every job of `teamOwnerId`'s team when given. Newest first. */
@@ -42,8 +52,11 @@ export interface JobStore {
   removeFinished(id: string): Promise<boolean>;
   /** Deletes every job owned by the user, including ones that are still running. */
   removeForUser(userId: string): Promise<void>;
-  /** Removes expired jobs. Returns how many were removed. */
-  pruneExpired(): Promise<number>;
+  /**
+   * Removes expired jobs. Returns how many were removed. The queued and running jobs in `owned` still have a
+   * run in this process, so their active time starts again instead.
+   */
+  pruneExpired(owned?: readonly string[]): Promise<number>;
   /** Every stored job, including ones past their expiry until prune, grouped by day and client. */
   listClientFacts(): Promise<JobClientFact[]>;
 }

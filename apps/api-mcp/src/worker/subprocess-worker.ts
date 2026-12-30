@@ -16,7 +16,8 @@ export interface SubprocessWorkerOptions {
   readonly maxOutputBytes?: number;
 }
 
-const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
+/** Three hours of Greek is about 1 MiB of JSON, and scripts with three bytes a letter are larger. */
+const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 
 /** Only these variables reach the worker. The API's other secrets never leave this process. */
 const PASSTHROUGH_ENV = [
@@ -58,6 +59,7 @@ export function buildCliArgs(request: WorkerRequest): string[] {
     request.language,
     "--max-seconds",
     String(request.maxSeconds),
+    ...(request.previous === undefined ? [] : ["--continue-stdin"]),
     "--",
     target,
   ];
@@ -72,21 +74,24 @@ export class SubprocessMediaWorker implements MediaWorker {
   constructor(private readonly options: SubprocessWorkerOptions) {}
 
   async transcribe(request: WorkerRequest): Promise<WorkerTranscript> {
-    const outcome = await runProcess(this.options.python, buildCliArgs(request), this.options);
+    const outcome = await runProcess(this.options.python, buildCliArgs(request), this.options, request.previous);
     return parseWorkerOutput(outcome.stdout, outcome.exitCode);
   }
 }
 
-function runProcess(command: string, args: string[], options: SubprocessWorkerOptions): Promise<ProcessOutcome> {
+/** `previous` goes over stdin: it can be too long for an argument, and it never touches the disk. */
+function runProcess(command: string, args: string[], options: SubprocessWorkerOptions, previous?: WorkerTranscript): Promise<ProcessOutcome> {
   const maxBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd: options.cwd,
       env: options.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       shell: false,
       windowsHide: true,
     });
+    child.stdin.on("error", () => undefined); // the worker ended before it read this: its exit says why
+    child.stdin.end(previous === undefined ? undefined : JSON.stringify(previous));
     const chunks: Buffer[] = [];
     let received = 0;
     let settled = false;

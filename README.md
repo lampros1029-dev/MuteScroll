@@ -84,7 +84,7 @@ The same server also serves the REST API v1 under `/v1`. The full contract, with
 - **OAuth:** ChatGPT, Claude, and Cursor can connect on every plan. `GET /v1/oauth/grants` lists those connections. `POST /oauth/revoke` removes one. The account page does both.
 - **Checkout and deletion:** a signed-in session starts checkout with `POST /v1/checkout` and opens the customer portal with `POST /v1/billing/portal`. `DELETE /v1/me` deletes the account, its transcripts, its keys, and its OAuth grants.
 - **Promo codes:** a signed-in session redeems a code with `POST /v1/promo`. Each half is off until its variables are set on the API service: `PROMO_FOUNDING_CODE` with `PROMO_FOUNDING_DISCOUNT_ID` for a discount, and `PROMO_UNLIMITED_CODE` (a secret, never in this repo) with `PROMO_UNLIMITED_MAX_ACCOUNTS`. `PROMO_ATTEMPTS_PER_15_MINUTES` limits guessing.
-- **Credits:** free accounts get 20 credits a month (UTC). A transcription costs 1 credit per started 10 minutes. Failed jobs are free.
+- **Credits:** free accounts get 20 credits a month (UTC). A transcription costs 1 credit per started 10 minutes. Failed jobs are free. A recording longer than the plan or the remaining credits cover is transcribed from the start up to that point, marked as partial, and only that part is charged.
 
 Email verification and password reset are implemented. Those routes answer 503 `email_not_configured` when the mailer variables are missing. Once mail can be sent, the forgot-password reply is the same whether or not the address exists. This file does not claim that mail is configured in production. Sign-ups and log-ins are rate-limited per IP.
 
@@ -92,7 +92,7 @@ Email verification and password reset are implemented. Those routes answer 503 `
 
 With `DATABASE_URL` set (`postgres://user:pass@host:5432/db`), accounts, jobs, sessions, API keys and the credit ledger live in Postgres. Without it, everything lives in memory for one process and is lost on restart. That is fine for local development.
 
-Apply the schema before the first start, and again after each upgrade that adds a migration:
+The API applies new migrations by itself when it starts. To apply them without starting it:
 
 ```bash
 npm run build
@@ -107,7 +107,7 @@ $env:DATABASE_URL = "postgres://postgres:pw@localhost:5432/ms"
 npm run migrate -w @mutescroll/api-mcp
 ```
 
-The runner applies each file in `apps/api-mcp/migrations/` once, in name order, in its own transaction, and records a checksum. Running it again changes nothing. It refuses to run if an applied file has been edited. The server refuses to start while migrations are pending.
+The runner applies each file in `apps/api-mcp/migrations/` once, in name order, in its own transaction, and records a checksum. Running it again changes nothing. It refuses to run if an applied file has been edited. The server does not start when a migration fails.
 
 To run the Postgres tests, point `TEST_DATABASE_URL` at a throwaway database. Each test uses its own schema, which is dropped afterwards. The suite runs against both stores when the variable is set, and only against memory when it is not:
 
@@ -125,7 +125,7 @@ Production runs on Railway. Two images, matching the Dockerfiles:
 - The root `Dockerfile` is the API and the media worker (Node, Python, ffmpeg). The process is `node apps/api-mcp/dist/index.js`. `PORT` comes from the platform.
 - `Dockerfile.web` is the Next.js site only. It does not include the media worker. Build args are `API_BASE_URL`, `NEXT_PUBLIC_MCP_URL`, `NEXT_PUBLIC_SITE_URL`, `NEXT_PUBLIC_PADDLE_CLIENT_TOKEN`, and `NEXT_PUBLIC_UMAMI_WEBSITE_ID`.
 
-Run migrations as a release step before the API process starts (`npm run migrate -w @mutescroll/api-mcp` with `DATABASE_URL` set). The API refuses to start while migrations are pending.
+The API applies new migrations when it starts, before it serves anything, and does not start when one fails (`db.migration_failed` in the logs). The previous release may still be serving at that moment and may have to be redeployed later, so a migration must leave a schema that the previous release also works with. This also means that starting the API anywhere with the production `DATABASE_URL` migrates production.
 
 ### Uptime and Postgres backups
 

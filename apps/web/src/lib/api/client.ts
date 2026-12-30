@@ -23,8 +23,13 @@ const NETWORK_FAILURE: Failure = {
   message: "",
 };
 
-export function exportUrl(jobId: string, format: ExportFormat): string {
-  return `${API_BASE}/transcriptions/${encodeURIComponent(jobId)}/export?format=${format}`;
+export function exportUrl(
+  jobId: string,
+  format: ExportFormat,
+  params: ReadonlyArray<readonly [string, string]> = [],
+): string {
+  const query = new URLSearchParams([["format", format], ...params.map(([name, value]) => [name, value])]);
+  return `${API_BASE}/transcriptions/${encodeURIComponent(jobId)}/export?${query.toString()}`;
 }
 
 async function readJson(response: Response): Promise<unknown> {

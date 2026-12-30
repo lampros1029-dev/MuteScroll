@@ -4,6 +4,12 @@ import type { Job } from "../jobs/types.js";
 import { copyFor, type ToolErrorCode } from "./messages.js";
 import type { ToolOutput } from "./schemas.js";
 
+/** What a tool answers: the output the approved schema describes, and a line for the text result only. */
+export interface ToolReply {
+  readonly output: ToolOutput;
+  readonly note?: string;
+}
+
 export interface FailureDetails {
   readonly jobId?: string;
   readonly uploadUrl?: string;
@@ -84,28 +90,31 @@ export function transcriptPageUrl(webOrigin: string, jobId: string): string {
 }
 
 /**
- * `webOrigin` adds the long-transcript note to the text result. The structured content and the tool
- * definitions are the same with or without it.
+ * `webOrigin` adds the long-transcript note to the text result, and `note` a line of its own (a partial
+ * transcript). The structured content and the tool definitions are the same with or without them.
  */
-export function toCallToolResult(output: ToolOutput, wwwAuthenticate?: WwwAuthenticate, webOrigin?: string): CallToolResult {
+export function toCallToolResult(output: ToolOutput, wwwAuthenticate?: WwwAuthenticate, webOrigin?: string, note?: string): CallToolResult {
   return {
-    content: [{ type: "text", text: textFor(output, webOrigin) }],
+    content: [{ type: "text", text: textFor(output, webOrigin, note) }],
     structuredContent: output,
     isError: output.status === "failed",
     ...(wwwAuthenticate === undefined ? {} : { _meta: { "mcp/www_authenticate": wwwAuthenticate } }),
   };
 }
 
-function textFor(output: ToolOutput, webOrigin?: string): string {
+function longNote(output: ToolOutput, text: string, webOrigin: string | undefined, partial: boolean): string | undefined {
+  if (webOrigin === undefined || !isLongTranscript(text)) return undefined;
+  // The page of a partial transcript holds the same part, so it is not "the full transcript".
+  const page = output.job_id === undefined ? "" : ` ${partial ? "This" : "The full"} transcript, with exports, is also here: ${transcriptPageUrl(webOrigin, output.job_id)}`;
+  return `Note: this transcript is long. Show the person the full text exactly as written, not a summary: open it in a canvas or give it as a file when you can.${page}`;
+}
+
+function textFor(output: ToolOutput, webOrigin?: string, note?: string): string {
   switch (output.status) {
     case "completed": {
       const text = output.transcript_text ?? "";
-      if (webOrigin === undefined || !isLongTranscript(text)) return text;
-      const page = output.job_id === undefined ? "" : ` The full transcript, with exports, is also here: ${transcriptPageUrl(webOrigin, output.job_id)}`;
-      return `${text}
-
----
-Note: this transcript is long. Show the person the full text exactly as written, not a summary: open it in a canvas or give it as a file when you can.${page}`;
+      const notes = [note, longNote(output, text, webOrigin, note !== undefined)].filter((line): line is string => line !== undefined);
+      return notes.length === 0 ? text : `${text}\n\n---\n${notes.join("\n")}`;
     }
     case "processing":
       return `The transcription is still running. Call get_transcription with job_id "${output.job_id ?? ""}" in a moment.`;

@@ -1,7 +1,9 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { connection } from "next/server";
 
 import { LegalDocument } from "../../components/legal-document";
+import { desktopGate } from "../../lib/desktop-release";
 import {
   CONTACT_MAILTO,
   OPERATOR_ADDRESS,
@@ -10,6 +12,7 @@ import {
   SESSION_DAYS,
 } from "../../lib/legal";
 import { CONTACT_EMAIL, SITE_NAME } from "../../lib/site";
+import { DesktopPrivacy } from "./desktop-privacy";
 
 export const metadata: Metadata = {
   title: "Privacy",
@@ -17,7 +20,13 @@ export const metadata: Metadata = {
   alternates: { canonical: "/privacy" },
 };
 
-export default function PrivacyPage() {
+/**
+ * The desktop section shows as soon as testers can install the app (DESKTOP_BETA) or it is public:
+ * the app's licence links to /privacy#desktop. `connection()` makes the flags request-time values.
+ */
+export default async function PrivacyPage() {
+  await connection();
+  const showDesktop = desktopGate().visible;
   return (
     <LegalDocument
       title="Privacy"
@@ -145,6 +154,8 @@ export default function PrivacyPage() {
           It does not use Google Workspace APIs to develop, improve, or train AI or machine-learning models.
         </p>
       </section>
+
+      {showDesktop ? <DesktopPrivacy /> : null}
 
       <section aria-labelledby="google-user-data">
         <h2 id="google-user-data">Google user data</h2>

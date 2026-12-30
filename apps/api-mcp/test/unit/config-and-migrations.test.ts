@@ -130,6 +130,7 @@ describe("migration files", () => {
       "013_operator_flag.sql",
       "014_teams.sql",
       "015_promo_codes.sql",
+      "016_billing_event_order.sql",
     ]);
     const [first] = migrations;
     const onDisk = await readFile(join(MIGRATIONS_DIR, "001_init.sql"), "utf8");
@@ -200,6 +201,21 @@ describe("migration files", () => {
     expect(statements.replace(swap, "")).not.toMatch(/\b(DROP|DELETE|TRUNCATE|UPDATE|RENAME)\b/);
     expect(statements.match(/CREATE (TABLE|INDEX) (?!IF NOT EXISTS)/g)).toBeNull();
     expect(lines).toContain("--   UPDATE users SET promo_unlimited = FALSE WHERE promo_unlimited;");
+  });
+
+  it("adds the event order additively: one nullable column, and one more accepted kind of grant", async () => {
+    const order = (await loadMigrations()).find((migration) => migration.name === "016_billing_event_order.sql");
+    const statements = (order?.sql ?? "")
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("--"))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    expect(statements).toBe(
+      "ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_event_at timestamptz; " +
+        "ALTER TABLE billing_grants DROP CONSTRAINT IF EXISTS billing_grants_kind_check; " +
+        "ALTER TABLE billing_grants ADD CONSTRAINT billing_grants_kind_check CHECK (kind IN ('pack', 'seat', 'seat_ended'));",
+    );
   });
 
   describe("with a scratch directory", () => {

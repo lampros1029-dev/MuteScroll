@@ -47,8 +47,8 @@ export function createMcpServer(ctx: AppContext, caller: Caller, client: JobClie
     async (args) => {
       const denied = transcribeScopeDenied(oauthScope);
       if (denied !== undefined) return toCallToolResult(denied);
-      const output = await runTranscribeVideo(ctx, caller, args, client);
-      return toCallToolResult(output, wwwAuthenticateFor(caller, output), ctx.config.webOrigin);
+      const { output, note } = await runTranscribeVideo(ctx, caller, args, client);
+      return toCallToolResult(output, wwwAuthenticateFor(caller, output), ctx.config.webOrigin, note);
     },
   );
 
@@ -64,7 +64,8 @@ export function createMcpServer(ctx: AppContext, caller: Caller, client: JobClie
     async (args) => {
       const denied = transcribeScopeDenied(oauthScope);
       if (denied !== undefined) return toCallToolResult(denied);
-      return toCallToolResult(await runGetTranscription(ctx, caller, args.job_id), undefined, ctx.config.webOrigin);
+      const { output, note } = await runGetTranscription(ctx, caller, args.job_id);
+      return toCallToolResult(output, undefined, ctx.config.webOrigin, note);
     },
   );
 

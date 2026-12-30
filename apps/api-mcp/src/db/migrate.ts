@@ -5,11 +5,18 @@ import { fileURLToPath } from "node:url";
 
 import type { Pool, PoolClient } from "pg";
 
+import { logEvent } from "../log.js";
+
 /** `apps/api-mcp/migrations`, resolved from this file so it works from `src` (tests) and `dist` (runtime). */
 export const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url));
 
 /** Session-level advisory lock: two runners (for example two deploys) never apply migrations at once. */
 const MIGRATION_LOCK_KEY = 727_300_001;
+/**
+ * How long one statement may wait for a table lock. The previous release still serves while this runs, and its
+ * queries queue behind a waiting ALTER TABLE.
+ */
+const LOCK_TIMEOUT = "10s";
 const MIGRATION_FILE = /^\d{3}_[a-z0-9_]+\.sql$/;
 
 export interface MigrationFile {
@@ -23,6 +30,16 @@ export class MigrationError extends Error {
     super(message);
     this.name = "MigrationError";
   }
+}
+
+/** Driver errors can echo connection details, so only their class name is ever logged. */
+export function migrationErrorDetail(error: unknown): string {
+  return error instanceof MigrationError ? error.message : error instanceof Error ? error.name : "unknown";
+}
+
+export function logApplied(names: readonly string[]): void {
+  logEvent("db.migrated", { applied: names.length });
+  for (const name of names) logEvent("db.migration_applied", { name });
 }
 
 export async function loadMigrations(dir: string = MIGRATIONS_DIR): Promise<MigrationFile[]> {
@@ -69,7 +86,7 @@ export async function runMigrations(pool: Pool, files?: MigrationFile[]): Promis
   }
 }
 
-/** Names of migrations that have not been applied yet. Read-only: safe to call at server start. */
+/** Names of migrations that have not been applied yet. Read-only. */
 export async function pendingMigrations(pool: Pool, files?: MigrationFile[]): Promise<string[]> {
   const migrations = files ?? (await loadMigrations());
   const table = await pool.query<{ regclass: string | null }>("SELECT to_regclass('schema_migrations')::text AS regclass");
@@ -89,6 +106,7 @@ async function recordedChecksums(client: PoolClient): Promise<Map<string, string
 async function applyOne(client: PoolClient, migration: MigrationFile): Promise<void> {
   await client.query("BEGIN");
   try {
+    await client.query(`SET LOCAL lock_timeout = '${LOCK_TIMEOUT}'`);
     await client.query(migration.sql);
     await client.query("INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2)", [migration.name, migration.checksum]);
     await client.query("COMMIT");

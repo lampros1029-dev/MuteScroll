@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { EmailTakenError } from "../../src/accounts/types.js";
 import { loadMigrations, MigrationError, pendingMigrations, runMigrations } from "../../src/db/migrate.js";
 import { LiveJobConflictError } from "../../src/jobs/job-store.js";
-import { transcriptFixture } from "../helpers/fixtures.js";
+import { partialFixture, transcriptFixture } from "../helpers/fixtures.js";
 import { openPostgresFixture, POSTGRES_AVAILABLE } from "../helpers/postgres.js";
 
 const TTL = { activeMs: 60_000, succeededMs: 60_000, accountSucceededMs: 120_000, failedMs: 60_000 };
@@ -37,6 +37,17 @@ describe.skipIf(!POSTGRES_AVAILABLE)("Postgres stores against a real database", 
       expect(await pendingMigrations(fixture.pool)).toEqual(names);
       expect(await runMigrations(fixture.pool)).toEqual(names);
       expect(await pendingMigrations(fixture.pool)).toEqual([]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("lets servers that start together apply each migration once", async () => {
+    const fixture = await openPostgresFixture(TTL, () => OCT_15, false);
+    try {
+      const names = (await loadMigrations()).map((migration) => migration.name);
+      const applied = await Promise.all([fixture.stores.migrate(), fixture.stores.migrate(), fixture.stores.migrate()]);
+      expect(applied.flat()).toEqual(names);
     } finally {
       await fixture.close();
     }
@@ -156,6 +167,93 @@ describe.skipIf(!POSTGRES_AVAILABLE)("Postgres stores against a real database", 
       await jobs.update("job_b", { status: "failed", failure: "no_speech" });
       expect((await jobs.requeueFailed("job_a"))?.status).toBe("queued");
       expect((await jobs.findReusable("k-requeue"))?.id).toBe("job_a");
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("re-queues a partial transcript for exactly one of many simultaneous calls, and keeps its result and charge", async () => {
+    const fixture = await openPostgresFixture(TTL, () => OCT_15);
+    try {
+      const jobs = fixture.stores.jobs;
+      const partial = { ...partialFixture(600.25, 8043), limited_by: "length" as const, limit_seconds: 600.25 };
+      await fixture.stores.users.create({ id: "usr_p", email: "partial@example.test", passwordHash: "x", plan: "free", createdAt: OCT_15 });
+      await jobs.createOrReuse({ id: "job_p", key: "user:usr_p|v|auto", language: "auto", platform: "public", ownerUserId: "usr_p" });
+      expect(await jobs.requeuePartial("job_p")).toBeUndefined();
+      await jobs.update("job_p", { status: "succeeded", result: partial, creditsCharged: 2 });
+
+      expect(await jobs.requeuePartial("job_p", 300)).toBeUndefined();
+      const outcomes = await Promise.all(Array.from({ length: 8 }, () => jobs.requeuePartial("job_p", 600.25)));
+      const won = outcomes.filter((job) => job !== undefined);
+      expect(won).toHaveLength(1);
+      expect(won[0]).toMatchObject({ id: "job_p", status: "queued", result: partial, creditsCharged: 2 });
+      expect((await jobs.findReusable("user:usr_p|v|auto"))?.status).toBe("queued");
+
+      await jobs.update("job_p", { status: "succeeded", result: { ...transcriptFixture(), transcribed_seconds: null } });
+      expect(await jobs.requeuePartial("job_p")).toBeUndefined();
+      expect(await jobs.requeuePartial("job_missing")).toBeUndefined();
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("gives a partial transcript back when its continued run never ended, and prunes other stuck jobs", async () => {
+    let clock = OCT_15;
+    const fixture = await openPostgresFixture(TTL, () => clock);
+    try {
+      const jobs = fixture.stores.jobs;
+      const partial = partialFixture(600, 8043);
+      await fixture.stores.users.create({ id: "usr_p", email: "partial@example.test", passwordHash: "x", plan: "free", createdAt: OCT_15 });
+      for (const id of ["job_partial", "job_stuck"]) {
+        await jobs.createOrReuse({ id, key: id, language: "auto", platform: "public", ownerUserId: "usr_p" });
+      }
+      await jobs.update("job_partial", { status: "succeeded", result: partial, creditsCharged: 1 });
+      await jobs.requeuePartial("job_partial");
+      await jobs.update("job_partial", { status: "running" });
+      await jobs.update("job_stuck", { status: "running" });
+
+      clock += TTL.activeMs + 1;
+      expect(await jobs.pruneExpired()).toBe(1);
+      expect(await jobs.get("job_partial")).toMatchObject({ status: "succeeded", result: partial, creditsCharged: 1, expiresAt: clock + TTL.accountSucceededMs });
+      clock += TTL.accountSucceededMs + 1;
+      expect(await jobs.pruneExpired()).toBe(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("gives such a partial back to the first reader, and renews jobs whose run is still under way", async () => {
+    let clock = OCT_15;
+    const fixture = await openPostgresFixture(TTL, () => clock);
+    try {
+      const jobs = fixture.stores.jobs;
+      const partial = partialFixture(600, 8043);
+      await fixture.stores.users.create({ id: "usr_p", email: "partial@example.test", passwordHash: "x", plan: "free", createdAt: OCT_15 });
+      const input = (id: string, key = id) => ({ id, key, language: "auto", platform: "public", ownerUserId: "usr_p" });
+      const back = { status: "succeeded", result: partial, creditsCharged: 1 };
+      const readers: Record<string, (id: string) => Promise<unknown>> = {
+        job_get: (id) => jobs.get(id),
+        job_find: (id) => jobs.findReusable(id),
+        job_create: async (id) => (await jobs.createOrReuse(input("job_other", id))).job,
+        job_update: (id) => jobs.update(id, {}),
+      };
+      for (const id of [...Object.keys(readers), "job_list", "job_owned"]) {
+        await jobs.createOrReuse(input(id));
+        await jobs.update(id, { status: "succeeded", result: partial, creditsCharged: 1 });
+        await jobs.requeuePartial(id);
+      }
+      await jobs.createOrReuse(input("job_first_run"));
+
+      clock += TTL.activeMs + 1;
+      for (const [id, read] of Object.entries(readers)) expect(await read(id)).toMatchObject({ id, ...back, expiresAt: clock + TTL.accountSucceededMs });
+      expect(await jobs.pruneExpired(["job_owned", "job_first_run", "job_gone"])).toBe(0);
+      expect(await jobs.get("job_owned")).toMatchObject({ status: "queued", expiresAt: clock + TTL.activeMs });
+      expect((await jobs.get("job_first_run"))?.status).toBe("queued");
+
+      clock += TTL.activeMs + 1;
+      const listed = await jobs.listForUser("usr_p", { limit: 20, offset: 0 });
+      expect(listed.find((job) => job.id === "job_owned")?.status).toBe("succeeded");
+      expect(listed.some((job) => job.id === "job_first_run")).toBe(false);
     } finally {
       await fixture.close();
     }

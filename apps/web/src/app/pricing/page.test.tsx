@@ -28,6 +28,13 @@ describe("pricing page", () => {
   it("says audio files are taken on every plan", () => {
     render(<PricingPage />);
     expect(screen.getByText("Can I upload audio?")).toBeTruthy();
-    expect(screen.getByRole("rowheader", { name: "Longest video or audio file" })).toBeTruthy();
+    expect(screen.getByRole("rowheader", { name: "Longest transcript of one recording" })).toBeTruthy();
+  });
+
+  it("says a longer recording is transcribed up to the limit, not refused", () => {
+    const { container } = render(<PricingPage />);
+    expect(screen.getByText("What if a recording is longer than my limit?")).toBeTruthy();
+    expect(container.textContent).toContain("goes as far as the plan's length limit or your remaining credits");
+    expect(container.textContent).not.toMatch(/Longest video/);
   });
 });

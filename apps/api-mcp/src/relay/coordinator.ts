@@ -2,6 +2,7 @@ import type { RelayConfig } from "../config.js";
 import { logEvent } from "../log.js";
 import type { JobRunner, JobSource } from "../jobs/job-runner.js";
 import type { Job } from "../jobs/types.js";
+import { LENGTH_TOLERANCE_SECONDS } from "../quota/run-limit.js";
 import type { WorkerTranscript } from "../worker/transcript-schema.js";
 import type { WorkerErrorCode } from "../worker/types.js";
 
@@ -145,15 +146,15 @@ export class RelayCoordinator {
     logEvent("relay.succeeded", { job_id: jobId });
     const original = handoff.source;
     this.options.runner.submit(handoff.job, {
+      // The hold, the limit, and the partial transcript a continued run started from all stay the same.
+      ...original,
       target: { kind: "file", path: file.path },
-      language: original.language,
-      maxSeconds: original.maxSeconds,
-      settle: original.settle,
+      fromStart: !sameLength(original.previous?.result.source.duration_seconds, metadata.durationSeconds),
       cleanup: async () => {
         await file.cleanup();
         if (original.cleanup !== undefined) await original.cleanup();
       },
-      adjustResult: (transcript) => withLinkMetadata(transcript, metadata),
+      adjustResult: (transcript) => withLinkMetadata(transcript, metadata, original.maxSeconds),
     });
     return true;
   }
@@ -163,6 +164,12 @@ export class RelayCoordinator {
     const handoff = this.take(jobId);
     if (handoff === undefined) return false;
     logEvent("relay.failed", { job_id: jobId, code, reason });
+    // An older relay refuses a link longer than `max_seconds`. When credits set that limit, "too long for one
+    // transcription" would be wrong, so the job ends with the server's own failure and its upload link.
+    if (code === "too_long" && handoff.source.limitedBy === "credits") {
+      await this.options.runner.fail(handoff.job, handoff.source, handoff.code, handoff.reason);
+      return true;
+    }
     await this.options.runner.fail(handoff.job, handoff.source, code, reason);
     return true;
   }
@@ -233,7 +240,7 @@ export function relayable(code: WorkerErrorCode, reason: string | undefined): bo
 }
 
 /** The worker read a file, so its metadata names the file. Put back what the link had. */
-function withLinkMetadata(transcript: WorkerTranscript, metadata: RelayMetadata): WorkerTranscript {
+function withLinkMetadata(transcript: WorkerTranscript, metadata: RelayMetadata, maxSeconds: number): WorkerTranscript {
   return {
     ...transcript,
     source: {
@@ -241,8 +248,27 @@ function withLinkMetadata(transcript: WorkerTranscript, metadata: RelayMetadata)
       content_type: "video",
       title: metadata.title,
       author: metadata.author,
-      // The probed length of the audio is what is billed; the relay's figure only fills a gap.
-      duration_seconds: transcript.source.duration_seconds ?? metadata.durationSeconds,
+      duration_seconds: linkDuration(transcript, metadata.durationSeconds, maxSeconds),
     },
   };
+}
+
+/**
+ * Whether the link still has the length it had when a partial transcript was made. If not, it was edited or carries
+ * other advertisements, and the earlier times no longer fit. The worker checks links itself, but not files.
+ */
+function sameLength(before: number | null | undefined, now: number | null): boolean {
+  return typeof before === "number" && now !== null && Math.abs(before - now) <= LENGTH_TOLERANCE_SECONDS;
+}
+
+/**
+ * The relay cuts a long recording a little past the run's limit, so for a partial transcript the longer of the
+ * two lengths is the link's own. A complete transcript is billed by its length: that is the probed one, and the
+ * relay's figure only fills a gap. A figure over the run's limit cannot belong to a file read to its end.
+ */
+function linkDuration(transcript: WorkerTranscript, declared: number | null, maxSeconds: number): number | null {
+  const probed = transcript.source.duration_seconds ?? null;
+  if (typeof transcript.transcribed_seconds === "number") return declared === null ? probed : Math.max(declared, probed ?? 0);
+  if (probed !== null || declared === null) return probed;
+  return declared <= maxSeconds + LENGTH_TOLERANCE_SECONDS ? declared : null;
 }

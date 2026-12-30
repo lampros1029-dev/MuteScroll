@@ -60,6 +60,15 @@ export class MemoryJobStore implements JobStore {
     return this.write(current, { status: "queued", failure: null });
   }
 
+  async requeuePartial(id: string, seenSeconds?: number): Promise<Job | undefined> {
+    // No await between the check and the write: of two calls only the first sees a succeeded job.
+    const current = this.live(id);
+    const transcribed = current?.result?.transcribed_seconds;
+    if (current === undefined || current.status !== "succeeded" || typeof transcribed !== "number") return undefined;
+    if (seenSeconds !== undefined && seenSeconds !== transcribed) return undefined;
+    return this.write(current, { status: "queued", failure: null });
+  }
+
   async findReusable(key: string): Promise<Job | undefined> {
     const id = this.keyIndex.get(key);
     if (id === undefined) return undefined;
@@ -72,9 +81,10 @@ export class MemoryJobStore implements JobStore {
   }
 
   async listForUser(userId: string, page: PageRequest, teamOwnerId: string | null = null): Promise<JobSummary[]> {
-    const now = this.options.now();
     return [...this.jobs.values()]
-      .filter((job) => (job.ownerUserId === userId || (teamOwnerId !== null && job.teamOwnerId === teamOwnerId)) && job.expiresAt > now)
+      .filter((job) => job.ownerUserId === userId || (teamOwnerId !== null && job.teamOwnerId === teamOwnerId))
+      .map((job) => this.live(job.id))
+      .filter((job): job is Job => job !== undefined)
       // Newest first; equal times fall back to id, as the Postgres ORDER BY does.
       .sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
       .slice(page.offset, page.offset + page.limit)
@@ -112,15 +122,13 @@ export class MemoryJobStore implements JobStore {
     return [...groups.values()].sort((a, b) => a.day.localeCompare(b.day) || a.count - b.count);
   }
 
-  async pruneExpired(): Promise<number> {
-    const now = this.options.now();
-    let removed = 0;
-    for (const job of [...this.jobs.values()]) {
-      if (job.expiresAt <= now) {
-        this.remove(job);
-        removed += 1;
-      }
+  async pruneExpired(owned: readonly string[] = []): Promise<number> {
+    for (const id of owned) {
+      const job = this.jobs.get(id);
+      if (job !== undefined && isActive(job)) this.jobs.set(id, { ...job, expiresAt: this.options.now() + this.options.ttl.activeMs });
     }
+    let removed = 0;
+    for (const id of [...this.jobs.keys()]) if (this.live(id) === undefined) removed += 1;
     return removed;
   }
 
@@ -144,11 +152,11 @@ export class MemoryJobStore implements JobStore {
   private live(id: string): Job | undefined {
     const job = this.jobs.get(id);
     if (job === undefined) return undefined;
-    if (job.expiresAt <= this.options.now()) {
-      this.remove(job);
-      return undefined;
-    }
-    return job;
+    if (job.expiresAt > this.options.now()) return job;
+    // A partial transcript whose continued run never ended goes back to what it was.
+    if (isActive(job) && typeof job.result?.transcribed_seconds === "number") return this.write(job, { status: "succeeded", failure: null });
+    this.remove(job);
+    return undefined;
   }
 
   private indexIfFree(job: Job): void {
@@ -171,4 +179,8 @@ export class MemoryJobStore implements JobStore {
     this.jobs.delete(job.id);
     if (this.keyIndex.get(job.key) === job.id) this.keyIndex.delete(job.key);
   }
+}
+
+function isActive(job: Job): boolean {
+  return job.status === "queued" || job.status === "running";
 }

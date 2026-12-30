@@ -2,6 +2,7 @@ import { hasUnlimitedCredits } from "../accounts/entitlement.js";
 import type { ApiKeyRecord, UserRecord } from "../accounts/types.js";
 import { includedSeats, type PlanDefinition } from "../billing/plans.js";
 import type { Transcription } from "../export/model.js";
+import { partialOf } from "../jobs/partial.js";
 import type { JobSummary } from "../jobs/types.js";
 import type { TeamView } from "../teams/view.js";
 import type { WorkerTranscript } from "../worker/transcript-schema.js";
@@ -65,6 +66,7 @@ export function transcriptionView(result: WorkerTranscript, creditsCharged: numb
     uncertain_spans: result.uncertain_spans,
     on_screen_references: result.on_screen_references,
     credits_charged: creditsCharged,
+    partial: partialOf(result),
   };
 }
 

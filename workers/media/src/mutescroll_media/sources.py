@@ -11,13 +11,19 @@ from __future__ import annotations
 import os
 import re
 import shutil
-from dataclasses import dataclass, field
+import subprocess
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 import httpx
 import yt_dlp
+from yt_dlp.downloader import external
+from yt_dlp.networking import Request
 from yt_dlp.utils import DownloadError
 
 from .audio import MediaKind
@@ -26,6 +32,13 @@ from .models import Segment, VideoMetadata
 from .ssrf import Resolver, assert_url_safe, system_resolver
 
 MAX_DOWNLOAD_BYTES = 2 * 1024**3
+# Below the 900 s after which the API kills the worker (MEDIA_WORKER_TIMEOUT_SECONDS). One read can hang for
+# another 30 s, and automatic captions may still have to be fetched.
+DOWNLOAD_SECONDS = 840.0
+# Fetched past the wanted beginning of a stream: segment lengths in a playlist are rounded.
+CUT_MARGIN_SECONDS = 60.0
+# For a recording over the length limit: only its beginning is used, so the smallest useful file is enough.
+SMALL_AUDIO_FORMAT = "bestaudio[abr<=64]/bestaudio/best[height<=480]/best"
 
 
 class RetrievalError(RuntimeError):
@@ -67,7 +80,9 @@ class MediaSource(Protocol):
 
     def fetch_captions(self, info: SourceInfo, language: str | None, *, automatic: bool) -> CaptionResult | None: ...
 
-    def download_audio(self, url: str, workdir: Path) -> Path: ...
+    def download_audio(
+        self, url: str, workdir: Path, *, first_seconds: float | None = None, deadline: float | None = None
+    ) -> Path: ...
 
 
 # These hosts need a JavaScript runtime for yt-dlp signature challenges. The check is the
@@ -196,11 +211,104 @@ class _SilentLogger:
     def error(self, _msg: str) -> None: ...
 
 
+@dataclass(frozen=True)
+class _Limits:
+    """What one download may use. yt-dlp's own `max_filesize` looks at one response, so at one segment."""
+
+    workdir: Path
+    deadline: float  # time.monotonic()
+    first_seconds: float | None
+
+    def check_time(self) -> None:
+        if time.monotonic() >= self.deadline:
+            raise RetrievalError("retrieval_failed", "The download took too long.", reason="time_limit")
+
+    def check_size(self) -> None:
+        if sum(f.stat().st_size for f in self.workdir.glob("source.*")) > MAX_DOWNLOAD_BYTES:
+            raise RetrievalError("retrieval_failed", "The file is too large.", reason="size_limit")
+
+    def on_progress(self, _status: object) -> None:
+        self.check_time()
+        self.check_size()
+
+    @contextmanager
+    def on_ffmpeg(self) -> Iterator[None]:
+        """yt-dlp gives a few streams to ffmpeg, which reports no progress: stop it at the deadline."""
+        original, deadline = external.Popen, self.deadline
+
+        class Popen(original):  # type: ignore[misc, valid-type]
+            def wait(self, timeout: float | None = None) -> int:
+                return super().wait(max(deadline - time.monotonic(), 5.0) if timeout is None else timeout)
+
+        external.Popen = Popen
+        try:
+            yield
+        except subprocess.TimeoutExpired:
+            self.check_time()
+            raise
+        finally:
+            external.Popen = original
+
+
+def first_of_playlist(playlist: str, seconds: float) -> str:
+    """An HLS media playlist up to the segment that reaches `seconds`. Unchanged when it cannot be told."""
+    if "#ANVATO-SEGMENT-INFO" in playlist or "#UPLYNK-SEGMENT" in playlist:
+        return playlist  # yt-dlp leaves out the ads, so the lengths do not add up
+    kept: list[str] = []
+    total = 0.0
+    for line in playlist.splitlines():
+        kept.append(line)
+        if line.startswith("#EXTINF:"):
+            try:
+                total += float(line[len("#EXTINF:") :].split(",")[0])
+            except ValueError:
+                return playlist
+        elif line.strip() and not line.startswith("#") and total >= seconds:
+            return "\n".join([*kept, "#EXT-X-ENDLIST"])
+    return playlist
+
+
+def _first_fragments(fragments: list[dict[str, Any]], seconds: float) -> list[dict[str, Any]]:
+    """The DASH fragments up to `seconds`. All of them when they do not say their length."""
+    total = 0.0
+    for index, fragment in enumerate(fragments):
+        total += fragment.get("duration") or 0.0
+        if total >= seconds:
+            return fragments[: index + 1]
+    return fragments
+
+
 class _NoImpersonation(yt_dlp.YoutubeDL):
     """Extractors may ask for browser impersonation. Public fetches never do it."""
 
+    limits: _Limits | None = None
+
     def _parse_impersonate_targets(self, _impersonate: object) -> tuple[None, list[object]]:
         return None, []
+
+    def urlopen(self, req: Any) -> Any:
+        if self.limits is not None:
+            self.limits.check_time()  # a segment that fails is skipped without any progress report
+        return super().urlopen(req)
+
+    def dl(self, name: str, info: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        if self.limits is not None and self.limits.first_seconds is not None:
+            info = self._beginning(info, self.limits.first_seconds + CUT_MARGIN_SECONDS)
+        return super().dl(name, info, *args, **kwargs)
+
+    def _beginning(self, info: dict[str, Any], seconds: float) -> dict[str, Any]:
+        """The same download with only the segments that `seconds` needs. yt-dlp still does the fetching."""
+        if isinstance(info.get("fragments"), list):
+            return {**info, "fragments": _first_fragments(info["fragments"], seconds)}
+        # A `format_index` picks one part of a playlist, so its lengths do not count from the start.
+        if info.get("protocol") != "m3u8_native" or info.get("format_index") is not None:
+            return info
+        playlist = info.get("hls_media_playlist_data")
+        if not playlist:
+            response = self.urlopen(Request(info["url"], headers=info.get("http_headers") or {}))
+            info = {**info, "url": response.url}
+            playlist = response.read().decode("utf-8", "ignore")
+        return {**info, "hls_media_playlist_data": first_of_playlist(playlist, seconds)}
 
 
 class YtDlpSource:
@@ -300,17 +408,49 @@ class YtDlpSource:
             return None
         return CaptionResult(segments=segments, language=code.split("-")[0], automatic=automatic)
 
-    def download_audio(self, url: str, workdir: Path) -> Path:
+    def download_audio(
+        self, url: str, workdir: Path, *, first_seconds: float | None = None, deadline: float | None = None
+    ) -> Path:
+        """`first_seconds`: only that much of the start is needed, so the smallest useful file is fetched, and of
+        a segmented stream only the beginning. `deadline`: when to give up, by `time.monotonic()`."""
+        limits = _Limits(workdir, time.monotonic() + DOWNLOAD_SECONDS if deadline is None else deadline, first_seconds)
+        if first_seconds is not None:
+            return self._download(url, SMALL_AUDIO_FORMAT, limits)
+        try:
+            return self._download(url, self._audio_format, limits)
+        except RetrievalError as exc:
+            if exc.reason != "size_limit":
+                raise
+        # Without an audio-only format it was mostly pictures. The smaller ones have the same sound.
+        for file in workdir.glob("source.*"):
+            with suppress(OSError):  # Windows keeps a file that is still open; the new folder has its own cap
+                file.unlink()
+        smaller = workdir / "smaller"
+        smaller.mkdir(exist_ok=True)
+        return self._download(url, SMALL_AUDIO_FORMAT, replace(limits, workdir=smaller))
+
+    def _download(self, url: str, audio_format: str, limits: _Limits) -> Path:
+        workdir, first_seconds = limits.workdir, limits.first_seconds
+        # One byte over the cap, so that `check_size` can tell a file that ffmpeg cut off from one that fits.
+        ffmpeg_args = ["-fs", str(MAX_DOWNLOAD_BYTES + 1)]
+        if first_seconds is not None:
+            ffmpeg_args += ["-t", f"{first_seconds + CUT_MARGIN_SECONDS:.3f}"]
         options = {
             **self._base_options(),
-            "format": self._audio_format,
+            "format": audio_format,
             "outtmpl": str(workdir / "source.%(ext)s"),
             "max_filesize": MAX_DOWNLOAD_BYTES,
             "overwrites": True,
+            "progress_hooks": [limits.on_progress],
+            "external_downloader_args": {"ffmpeg_o": ffmpeg_args},
         }
         try:
-            with _NoImpersonation(options) as ydl:
+            with limits.on_ffmpeg(), _NoImpersonation(options) as ydl:
+                ydl.limits = limits
                 ydl.extract_info(url, download=True)
+            limits.check_size()
+        except RetrievalError:
+            raise
         except DownloadError as exc:
             raise classify_error(str(exc)) from exc
         except Exception as exc:

@@ -19,7 +19,7 @@ const COMPARE_ROWS: ReadonlyArray<{
   readonly key: keyof PlanFeatures;
 }> = [
   { label: "Credits", key: "credits" },
-  { label: "Longest video or audio file", key: "maxLength" },
+  { label: "Longest transcript of one recording", key: "maxLength" },
   { label: "Where you can use it", key: "surfaces" },
   { label: "Transcript library", key: "library" },
   { label: "Exports", key: "exports" },
@@ -197,6 +197,11 @@ const PRICING_FAQ: ReadonlyArray<{ readonly question: string; readonly answer: s
   {
     question: "What counts as a credit?",
     answer: "One credit is up to 10 minutes of audio. A short video or a voice note costs 1 credit. A 45-minute recording costs 5.",
+  },
+  {
+    question: "What if a recording is longer than my limit?",
+    answer:
+      "You still get a transcript. It starts at the beginning and goes as far as the plan's length limit or your remaining credits, whichever comes first. It says how much of the recording it covers, and only that part uses credits. If the transcript came from a link and the account has room for more later, you can continue it, and only the part that is added uses credits.",
   },
   {
     question: "Can I upload audio?",

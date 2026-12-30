@@ -1,4 +1,4 @@
-import type { AttributionData, ConversionEventStore, UserAttributionStore } from "./types.js";
+import type { AttributionData, ConversionEventStore, Purchase, UserAttributionStore } from "./types.js";
 
 /**
  * Record first-touch and last-touch attribution for a new user.
@@ -34,18 +34,16 @@ export async function recordSignupConversion(
 }
 
 /**
- * Record a purchase conversion event.
+ * The purchase to record for a completed payment.
  * Uses attribution from the Paddle custom_data if present, otherwise falls back to stored user attribution.
  */
-export async function recordPurchaseConversion(
+export async function purchaseConversion(
   attributionStore: UserAttributionStore,
-  conversionStore: ConversionEventStore,
   userId: string,
   customDataAttribution: Omit<AttributionData, "capturedAt"> | null,
   amountCents: number | null,
   currency: string | null,
-  now: number,
-): Promise<void> {
+): Promise<Purchase> {
   let attribution: Omit<AttributionData, "capturedAt">;
   if (customDataAttribution !== null && hasValidUtm(customDataAttribution)) {
     attribution = customDataAttribution;
@@ -53,7 +51,7 @@ export async function recordPurchaseConversion(
     const userAttribution = await attributionStore.get(userId);
     attribution = pickAttribution(userAttribution);
   }
-  await conversionStore.recordPurchase(userId, attribution, amountCents, currency, now);
+  return { userId, attribution, amountCents, currency };
 }
 
 /**

@@ -8,8 +8,14 @@ media worker's own yt-dlp source and posts the file back; the server then transc
 - The server stays the first path. The relay only sees links that already failed with `blocked_bot_check`.
 - Same rules as the server worker: public links only, the worker's SSRF and redirect checks, no cookies,
   no sign-in, no browser impersonation, no proxy, no VPN, no third-party service.
-- Audio only, low bitrate (`bestaudio[abr<=64]/bestaudio/best`). The job's length limit is checked before
-  the download. Temp files are deleted after every job.
+- Audio only, low bitrate (`bestaudio[abr<=64]/bestaudio/best`). Temp files are deleted after every job.
+- A link longer than the job's length limit is not refused. Its first `max_seconds` plus 60 seconds are
+  re-encoded to MP3 and uploaded, and `X-Relay-Duration` keeps the full length, so the server can give a
+  partial transcript. Relay and API can be updated in any order: an older API answers `too_long` to such a
+  file, and an older relay still reports `too_long` itself.
+- A fetch is given up after 6 minutes, and over the media worker's size cap, with `retrieval_failed`, because the
+  server waits 10 minutes for the result. Of a long segmented stream only the beginning is fetched. Both need the
+  media package from the same checkout: with an older one the relay works, but without these limits.
 - One job at a time. The server hands out at most `RELAY_MAX_PER_HOUR` jobs per hour (default 30).
 - Logs carry job ids, codes and status numbers. Never the link, the token or upstream error text.
 

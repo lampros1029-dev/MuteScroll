@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import http.server
 import json
+import shutil
+import subprocess
 import threading
+import time
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -11,8 +15,9 @@ import httpx
 import pytest
 
 import mutescroll_relay
+from mutescroll_media.audio import probe_duration
 from mutescroll_media.models import VideoMetadata
-from mutescroll_media.sources import RetrievalError, SourceInfo
+from mutescroll_media.sources import RetrievalError, SourceInfo, YtDlpSource
 from mutescroll_relay import Relay
 
 JOB = {"job_id": "job_1", "url": "https://example.com/video/1", "language": "auto", "max_seconds": 600}
@@ -107,13 +112,115 @@ def test_private_video_reports_its_code_and_reason() -> None:
     assert not any(r.url.path.endswith("/result") for r in api.requests)
 
 
-def test_too_long_fails_before_downloading() -> None:
-    source = FakeSource(duration=601)
+class ClipSource(FakeSource):
+    """Real audio, shorter than the length the page declares."""
+
+    def __init__(self, *, duration: float, seconds: float) -> None:
+        super().__init__(duration=duration, extension="m4a")
+        self.seconds = seconds
+
+    def download_audio(self, url: str, workdir: Path) -> Path:  # the signature of an older media package
+        path = workdir / "source.m4a"
+        tone = f"sine=frequency=440:duration={self.seconds}"
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", tone, str(path)], check=True)
+        self.downloads.append(path)
+        return path
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_a_link_over_the_limit_uploads_only_its_beginning(tmp_path: Path) -> None:
+    source = ClipSource(duration=8043.0, seconds=100.0)
+    relay, api, _ = relay_for([{**JOB, "max_seconds": 10}], source)
+    relay.run()
+    assert not any(r.url.path.endswith("/fail") for r in api.requests)
+    upload = next(r for r in api.requests if r.url.path.endswith("/result"))
+    assert upload.headers["content-type"] == "audio/mpeg"
+    assert upload.headers["x-filename"] == "audio.mp3"
+    assert upload.headers["x-relay-duration"] == "8043.000"  # the whole recording, not the clip
+    clip = tmp_path / "clip.mp3"
+    clip.write_bytes(api.bodies[api.requests.index(upload)])
+    # Past max_seconds + 1, so the server sees that the recording goes on, and past its 30 s tail.
+    assert probe_duration(clip) == pytest.approx(10 + mutescroll_relay.CLIP_EXTRA_SECONDS, abs=0.5)
+    assert not source.downloads[0].parent.exists()
+
+
+class LimitedSource(FakeSource):
+    """`download_audio` of a media package that knows limits."""
+
+    def download_audio(
+        self, url: str, workdir: Path, *, first_seconds: float | None = None, deadline: float | None = None
+    ) -> Path:
+        self.options = (first_seconds, deadline)
+        return super().download_audio(url, workdir)
+
+
+@pytest.mark.parametrize(("duration", "first_seconds"), [(8043.0, 600 + mutescroll_relay.CLIP_EXTRA_SECONDS), (30.0, None)])
+def test_the_download_gets_a_deadline_and_only_the_needed_beginning(duration: float, first_seconds: float | None) -> None:
+    source = LimitedSource(duration=duration)
+    relay, _, _ = relay_for([JOB], source)
+    before = time.monotonic()
+    relay.run()
+    assert source.options[0] == first_seconds
+    assert 0 <= source.options[1] - before - mutescroll_relay.FETCH_SECONDS < 5
+    # The server waits 600 s for the result. The rest is for the re-encoding and the upload.
+    assert mutescroll_relay.FETCH_SECONDS <= 400
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_a_host_that_is_too_slow_is_reported_and_the_relay_goes_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:20\n" + "".join(f"#EXTINF:20.0,\n{i}.ts\n" for i in range(400)) + "#EXT-X-ENDLIST\n"
+
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None: ...
+
+        def do_GET(self) -> None:
+            body = playlist.encode() if self.path.endswith(".m3u8") else b"\x47" + b"\x00" * 187
+            if self.path.endswith(".ts"):
+                time.sleep(0.4)
+            self.send_response(200)
+            self.send_header("content-type", "application/vnd.apple.mpegurl" if self.path.endswith(".m3u8") else "video/mp2t")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            if self.command == "GET":
+                self.wfile.write(body)
+
+        do_HEAD = do_GET
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(mutescroll_relay, "FETCH_SECONDS", 3.0, raising=False)
+    try:
+        job = {**JOB, "url": f"http://127.0.0.1:{server.server_port}/live.m3u8"}
+        relay, api, _ = relay_for([job, 204], YtDlpSource(proxy=""))  # type: ignore[arg-type]
+        started = time.monotonic()
+        relay.run()
+        assert time.monotonic() - started < 10
+    finally:
+        server.shutdown()
+        server.server_close()
+    failed = next(i for i, r in enumerate(api.requests) if r.url.path == "/v1/relay/jobs/job_1/fail")
+    assert json.loads(api.bodies[failed]) == {"code": "retrieval_failed", "reason": "time_limit"}
+    assert api.requests[failed + 1].url.path == "/v1/relay/next"
+
+
+def test_the_clip_reaches_past_what_the_server_reads() -> None:
+    assert mutescroll_relay.CLIP_EXTRA_SECONDS == 60.0
+
+
+def test_a_clip_that_cannot_be_made_is_a_media_error() -> None:
+    source = FakeSource(duration=601)  # the bytes are not real audio
     relay, api, _ = relay_for([JOB], source)
     relay.run()
     failed = next(r for r in api.requests if r.url.path.endswith("/fail"))
-    assert json.loads(api.bodies[api.requests.index(failed)]) == {"code": "too_long", "reason": "too_long"}
-    assert source.downloads == []
+    assert json.loads(api.bodies[api.requests.index(failed)]) == {"code": "media_error", "reason": "transcode"}
+
+
+def test_a_link_at_the_limit_is_uploaded_as_it_is() -> None:
+    relay, api, _ = relay_for([JOB], FakeSource(duration=600))
+    relay.run()
+    upload = next(r for r in api.requests if r.url.path.endswith("/result"))
+    assert upload.headers["content-type"] == "audio/mp4"
+    assert upload.headers["x-relay-duration"] == "600.000"
 
 
 def test_unsafe_link_is_reported_as_blocked() -> None:

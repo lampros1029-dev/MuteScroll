@@ -28,7 +28,7 @@
     "active": true,
     "targets": ["nsis"],
     "publisher": "MuteScroll",
-    "copyright": "Copyright (c) 2026 MuteScroll",
+    "copyright": "Copyright (c) 2026 Labros Aggelopoulos, trading as MuteScroll",
     "homepage": "https://mutescroll.xyz/desktop",
     "category": "Productivity",
     "shortDescription": "Search your MuteScroll transcripts and ask about them on your PC",

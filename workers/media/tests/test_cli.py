@@ -92,3 +92,13 @@ def test_json_error_object_carries_the_fixed_reason_token(
     out = capsys.readouterr().out
     assert json.loads(out) == {"status": "error", "error": {"code": "blocked_bot_check", "exit_code": 2, "reason": "http_403"}}
     assert "raw upstream text" not in out
+
+
+def test_a_speech_service_limit_is_named_in_the_error_object(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "transcribe_url", _raise(AsrError("HTTP 429: org_123 over its limit", retryable=True, reason="http_429")))
+    assert cli.main(["https://example.com/v", "--json"]) == 3
+    out = capsys.readouterr().out
+    assert json.loads(out)["error"] == {"code": "asr_error", "exit_code": 3, "reason": "http_429"}
+    assert "org_123" not in out

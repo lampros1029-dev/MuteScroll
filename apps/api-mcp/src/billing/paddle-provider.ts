@@ -98,6 +98,7 @@ export class PaddleBillingProvider implements BillingProvider {
       ok: true,
       eventId: interpreted.eventId,
       eventType: interpreted.eventType,
+      occurredAt: interpreted.occurredAt,
       change: interpreted.change,
       subject: interpreted.subject,
       claimedUserId: interpreted.claimedUserId,

@@ -1,3 +1,4 @@
+import type { MemoryPackCredits } from "../billing/memory-credit-ledger.js";
 import {
   EmailTakenError,
   type ApiKeyRecord,
@@ -9,9 +10,10 @@ import {
   type UserRecord,
   type UserStore,
 } from "./types.js";
+import type { PlanUpdate } from "../billing/event-log.js";
 
 /** Single-process account stores. Used when DATABASE_URL is unset; state is lost on restart. */
-export class MemoryUserStore implements UserStore {
+export class MemoryUserStore implements UserStore, MemoryPackCredits {
   private readonly byId = new Map<string, UserRecord>();
   private readonly idByEmail = new Map<string, string>();
   private readonly grants = new Map<string, { readonly userId: string; readonly kind: GrantKind }>();
@@ -67,6 +69,17 @@ export class MemoryUserStore implements UserStore {
     return user === undefined ? undefined : { ...user };
   }
 
+  /** For `MemoryBillingEventLog`, which changes these rows and its own in one step. Not part of `UserStore`. */
+  updatePlan(id: string, update: Pick<PlanUpdate, "plan" | "interval">): void {
+    const user = this.byId.get(id);
+    if (user === undefined) return;
+    this.byId.set(id, {
+      ...user,
+      plan: update.plan ?? user.plan,
+      billingInterval: update.interval === undefined ? user.billingInterval : update.interval,
+    });
+  }
+
   async setPlan(id: string, plan: UserRecord["plan"]): Promise<boolean> {
     const user = this.byId.get(id);
     if (user === undefined) return false;
@@ -113,10 +126,13 @@ export class MemoryUserStore implements UserStore {
     return true;
   }
 
-  async consumeBonus(id: string, credits: number): Promise<void> {
+  packCredits(id: string): number {
+    return this.byId.get(id)?.bonusCredits ?? 0;
+  }
+
+  takePackCredits(id: string, credits: number): void {
     const user = this.byId.get(id);
-    if (user === undefined || credits <= 0) return;
-    this.byId.set(id, { ...user, bonusCredits: Math.max(0, user.bonusCredits - credits) });
+    if (user !== undefined) this.byId.set(id, { ...user, bonusCredits: user.bonusCredits - credits });
   }
 
   async addExtraSeat(id: string): Promise<boolean> {
@@ -133,16 +149,31 @@ export class MemoryUserStore implements UserStore {
     return true;
   }
 
-  async claimGrant(key: string, userId: string, kind: GrantKind, _now: number): Promise<boolean> {
-    if (key.length === 0 || this.grants.has(key) || this.byId.get(userId) === undefined) return false;
-    this.grants.set(key, { userId, kind });
+  // The grant methods do no I/O between their two writes, so each one is a single step.
+  async grantPack(key: string, userId: string, credits: number, _now: number): Promise<boolean> {
+    const user = this.byId.get(userId);
+    if (key.length === 0 || this.grants.has(key) || user === undefined || credits <= 0) return false;
+    this.grants.set(key, { userId, kind: "pack" });
+    this.byId.set(userId, { ...user, bonusCredits: user.bonusCredits + credits });
     return true;
   }
 
-  async releaseGrant(key: string): Promise<boolean> {
+  async grantSeat(key: string, userId: string, _now: number): Promise<boolean> {
+    const user = this.byId.get(userId);
+    if (key.length === 0 || this.grants.has(key) || user === undefined) return false;
+    this.grants.set(key, { userId, kind: "seat" });
+    this.byId.set(userId, { ...user, extraSeats: user.extraSeats + 1 });
+    return true;
+  }
+
+  async revokeSeat(key: string, userId: string, _now: number): Promise<boolean> {
+    const user = this.byId.get(userId);
     const grant = this.grants.get(key);
-    if (grant === undefined || grant.kind !== "seat") return false;
-    this.grants.delete(key);
+    if (user === undefined || key.length === 0) return false;
+    if (grant === undefined) this.grants.set(key, { userId, kind: "seat_ended" });
+    if (grant?.kind !== "seat" || grant.userId !== userId) return false;
+    this.grants.set(key, { userId, kind: "seat_ended" });
+    this.byId.set(userId, { ...user, extraSeats: Math.max(0, user.extraSeats - 1) });
     return true;
   }
 }

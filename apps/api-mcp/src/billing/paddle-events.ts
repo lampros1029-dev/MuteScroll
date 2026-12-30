@@ -11,6 +11,8 @@ export type InterpretedNotification =
       readonly ok: true;
       readonly eventId: string;
       readonly eventType: string;
+      /** When the event happened at Paddle, which is not when it arrives. Null when it does not say. */
+      readonly occurredAt: number | null;
       readonly change: SubscriptionChange | null;
       readonly subject: PaddleSubject | null;
       readonly claimedUserId: string | null;
@@ -38,6 +40,7 @@ export function interpretPaddleNotification(rawBody: string, prices: Readonly<Re
     ok: true,
     eventId,
     eventType,
+    occurredAt: parseTime(root["occurred_at"]),
     change: changeFor(eventType, data, prices, planByPriceId(prices), addonByPriceId(prices), now, subject, claimedUserId),
     subject,
     claimedUserId,

@@ -47,7 +47,8 @@ export type NewUser = Omit<
   readonly billingInterval?: BillingInterval | null;
 };
 
-export type GrantKind = "pack" | "seat";
+/** `seat_ended` stays behind when a seat subscription is cancelled, so a late event for it cannot add the seat. */
+export type GrantKind = "pack" | "seat" | "seat_ended";
 
 /** Thrown when a sign-up uses an address that already has an account. */
 export class EmailTakenError extends Error {
@@ -71,18 +72,21 @@ export interface UserStore {
   markEmailVerified(id: string, verifiedAt: number): Promise<boolean>;
   /** Deletes the user row. Related rows are removed by the caller (and by SQL cascade). */
   delete(id: string): Promise<boolean>;
-  /** Adds pack credits. False when the user does not exist. Does not change the plan. */
+  /** Adds pack credits. False when the user does not exist. Does not change the plan. The credit ledger spends them. */
   addBonusCredits(id: string, credits: number): Promise<boolean>;
-  /** Spends pack credits, never below zero. */
-  consumeBonus(id: string, credits: number): Promise<void>;
   /** Adds one extra seat. False when the user does not exist. Does not change the plan. */
   addExtraSeat(id: string): Promise<boolean>;
   /** Removes one extra seat, never below zero. */
   removeExtraSeat(id: string): Promise<boolean>;
-  /** True the first time this Paddle id is recorded for the user. */
-  claimGrant(key: string, userId: string, kind: GrantKind, now: number): Promise<boolean>;
-  /** True when a seat grant for this Paddle id was removed. */
-  releaseGrant(key: string): Promise<boolean>;
+  /**
+   * Records this Paddle id and adds its pack credits in one step: both happen or neither does.
+   * False, with nothing added, when the id was recorded before.
+   */
+  grantPack(key: string, userId: string, credits: number, now: number): Promise<boolean>;
+  /** Records this Paddle id and adds its extra seat in one step. False when the id was recorded before, or has ended. */
+  grantSeat(key: string, userId: string, now: number): Promise<boolean>;
+  /** Marks this Paddle id as ended for good and removes its seat in one step. False when it had no seat to remove. */
+  revokeSeat(key: string, userId: string, now: number): Promise<boolean>;
 }
 
 export interface SessionRecord {

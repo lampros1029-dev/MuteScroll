@@ -31,6 +31,14 @@ export interface ConversionEvent {
   readonly createdAt: number;
 }
 
+/** A completed payment, for the statistics. `BillingEventLog.claim` stores it together with its Paddle event id. */
+export interface Purchase {
+  readonly userId: string;
+  readonly attribution: Omit<AttributionData, "capturedAt">;
+  readonly amountCents: number | null;
+  readonly currency: string | null;
+}
+
 /** Store interface for user attribution. */
 export interface UserAttributionStore {
   /** Get attribution for a user, or undefined if none stored. */
@@ -47,15 +55,6 @@ export interface UserAttributionStore {
 export interface ConversionEventStore {
   /** Record a signup event. */
   recordSignup(userId: string, attribution: Omit<AttributionData, "capturedAt">, createdAt: number): Promise<void>;
-
-  /** Record a purchase event. */
-  recordPurchase(
-    userId: string,
-    attribution: Omit<AttributionData, "capturedAt">,
-    amountCents: number | null,
-    currency: string | null,
-    createdAt: number,
-  ): Promise<void>;
 
   /** Query conversion events grouped by attribution fields with date range. */
   aggregateByAttribution(startDate: number, endDate: number): Promise<ConversionAggregation[]>;

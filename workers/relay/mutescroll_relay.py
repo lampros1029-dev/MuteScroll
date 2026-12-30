@@ -13,6 +13,7 @@ links and upstream error text are never logged; log lines carry job ids, codes a
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import shutil
@@ -45,6 +46,12 @@ UPLOAD_TYPES = {
     "mp3": "audio/mpeg",
     "wav": "audio/wav",
 }
+# A link over the job's length limit is cut to the limit plus this. The server reads the limit plus 30 s
+# and must see that the recording goes on.
+CLIP_EXTRA_SECONDS = 60.0
+# The server waits 600 s for a result (RELAY_RESULT_TIMEOUT_SECONDS). A fetch that is slower than this is given
+# up, so there is time left to re-encode and upload.
+FETCH_SECONDS = 360.0
 METADATA_MAX_CHARS = 300
 BACKOFF_START_SECONDS = 1.0
 BACKOFF_MAX_SECONDS = 300.0
@@ -69,7 +76,7 @@ class Relay:
         prepare: Callable[[str], str] = _prepare_url,
         stop: threading.Event | None = None,
         sleep: Callable[[float], None] | None = None,
-        transcode: Callable[[Path, Path], Path] | None = None,
+        transcode: Callable[..., Path] | None = None,
     ) -> None:
         self.http = http
         self.source = source if source is not None else YtDlpSource(proxy="", audio_format=AUDIO_FORMAT)
@@ -116,6 +123,7 @@ class Relay:
         """Fetch one job's audio and post it, or post why it could not be fetched."""
         del language  # the server transcribes; the relay only fetches
         log("relay.job", job_id=job_id)
+        limits = {"deadline": time.monotonic() + FETCH_SECONDS}
         workdir = Path(tempfile.mkdtemp(prefix="mutescroll-relay-"))
         try:
             try:
@@ -127,18 +135,21 @@ class Relay:
             try:
                 info = _once_more(lambda: self.source.fetch_info(url), self.sleep)
                 duration = info.metadata.duration_seconds
-                if duration is not None and duration > max_seconds:
-                    return self.fail(job_id, "too_long", "too_long")
-                audio = _once_more(lambda: self.source.download_audio(url, workdir), self.sleep)
+                too_long = duration is not None and duration > max_seconds
+                if too_long:
+                    limits["first_seconds"] = max_seconds + CLIP_EXTRA_SECONDS
+                limits = _known_options(self.source.download_audio, limits)
+                audio = _once_more(lambda: self.source.download_audio(url, workdir, **limits), self.sleep)
             except RetrievalError as exc:
                 return self.fail(job_id, exc.code, exc.reason or "unknown")
             except Exception as exc:  # anything unexpected still answers the job, without its text
                 log("relay.fetch_crash", job_id=job_id, error=exc.__class__.__name__)
                 return self.fail(job_id, "retrieval_failed", "relay_error")
             extension = audio.suffix.lstrip(".").lower()
-            if extension not in UPLOAD_TYPES:
+            if too_long or extension not in UPLOAD_TYPES:
+                window = (max_seconds + CLIP_EXTRA_SECONDS,) if too_long else ()
                 try:
-                    audio = self.transcode(audio, workdir / "relay.mp3")
+                    audio = self.transcode(audio, workdir / "relay.mp3", *window)
                 except (OSError, subprocess.SubprocessError):
                     return self.fail(job_id, "media_error", "transcode")
                 extension = "mp3"
@@ -167,6 +178,12 @@ class Relay:
         log("relay.failed", job_id=job_id, code=code, status=response.status_code)
 
 
+def _known_options(call: Callable[..., Any], options: dict[str, float]) -> dict[str, float]:
+    """The options that `call` takes. An older installed media package has none of the limits."""
+    known = inspect.signature(call).parameters
+    return {name: value for name, value in options.items() if name in known}
+
+
 def _header_text(value: str) -> str:
     """Percent-encoded UTF-8, capped like the server caps it."""
     return quote(value[:METADATA_MAX_CHARS], safe="")
@@ -177,10 +194,12 @@ def _reason(value: str) -> str:
     return cleaned or "unknown"
 
 
-def to_mp3(source: Path, target: Path) -> Path:
-    """Re-encode audio that is not in UPLOAD_TYPES (for example Ogg Opus) to mono 64 kbit/s MP3."""
+def to_mp3(source: Path, target: Path, max_seconds: float | None = None) -> Path:
+    """Re-encode to mono 64 kbit/s MP3: audio that is not in UPLOAD_TYPES (for example Ogg Opus), or only
+    the first `max_seconds` of a recording that is over the job's length limit."""
+    window = [] if max_seconds is None else ["-t", f"{max_seconds:.3f}"]
     subprocess.run(
-        ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), "-vn", "-ac", "1", "-b:a", "64k", str(target)],
+        ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *window, "-i", str(source), "-vn", "-ac", "1", "-b:a", "64k", str(target)],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

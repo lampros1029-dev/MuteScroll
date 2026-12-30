@@ -78,7 +78,7 @@ export class MemoryBillingLinkStore implements BillingLinkStore {
 /**
  * User a notification may change, or undefined when the event must be ignored.
  *
- * setPlan is allowed only when the subscription id — or the customer id, if the event has no
+ * A plan change is allowed only when the subscription id — or the customer id, if the event has no
  * subscription id — is already stored for that same user. Checkout writes the transaction id and
  * a nonce. A later notification may copy that owner onto its subscription or customer id when the
  * transaction id or nonce matches and custom_data.user_id is that same owner. A bare user id does not.

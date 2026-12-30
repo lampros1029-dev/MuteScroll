@@ -157,3 +157,11 @@ def test_the_second_listener_asks_the_larger_model_once_and_does_not_wait(audio:
 def test_language_names_become_codes_groq_accepts_for_the_next_chunk(audio: Path, name: str, code: str | None) -> None:
     out = provider(lambda _request: httpx.Response(200, json={**VERBOSE, "language": name})).transcribe(audio, None)
     assert out.language == code
+
+
+@pytest.mark.parametrize("status", [429, 500, 401])
+def test_a_failure_names_the_status_for_the_logs(audio: Path, status: int) -> None:
+    client = httpx.Client(transport=httpx.MockTransport(lambda _request: httpx.Response(status, json={})))
+    with pytest.raises(AsrError) as err:
+        GroqProvider("key", client=client, sleep=lambda _s: None).transcribe(audio, None)
+    assert err.value.reason == f"http_{status}"

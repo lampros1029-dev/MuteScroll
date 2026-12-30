@@ -46,8 +46,8 @@ export interface Stores {
   readonly teams: TeamStore;
   /** Accounts that redeemed the unlimited promo code. */
   readonly promos: PromoStore;
-  /** Names of migrations not yet applied. Always empty for memory stores. */
-  pendingMigrations(): Promise<string[]>;
+  /** Applies the migrations that are new to the database and returns their names. Nothing to do for memory stores. */
+  migrate(): Promise<string[]>;
   close(): Promise<void>;
 }
 
@@ -57,8 +57,8 @@ export interface MemoryStoresOptions {
 }
 
 export function createMemoryStores(options: MemoryStoresOptions): Stores {
-  const ledger = new MemoryCreditLedger();
   const users = new MemoryUserStore();
+  const ledger = new MemoryCreditLedger(users);
   return {
     jobs: new MemoryJobStore({ ttl: options.ttl, now: options.now }),
     jobOutcomes: new MemoryJobOutcomeStore(),
@@ -68,17 +68,22 @@ export function createMemoryStores(options: MemoryStoresOptions): Stores {
     oauth: new MemoryOAuthStore(),
     authTokens: new MemoryAuthTokenStore(),
     ledger,
-    billingEvents: new MemoryBillingEventLog(),
+    ...memoryPurchaseStores(users, () => ledger.firstChargeTimes()),
     billingLinks: new MemoryBillingLinkStore(),
     identities: new MemoryExternalIdentityStore(),
     userAttribution: new MemoryUserAttributionStore(),
-    conversionEvents: new MemoryConversionEventStore(() => ledger.firstChargeTimes()),
     mcpSessions: new MemoryMcpClientSessionStore(),
     teams: new MemoryTeamStore(),
     promos: new MemoryPromoStore(users),
-    pendingMigrations: async () => [],
+    migrate: async () => [],
     close: async () => undefined,
   };
+}
+
+/** The event log stores a purchase together with its event id, so it writes to the conversion store's rows. */
+function memoryPurchaseStores(users: MemoryUserStore, firstChargeTimes: () => ReadonlyMap<string, number>): Pick<Stores, "billingEvents" | "conversionEvents"> {
+  const conversionEvents = new MemoryConversionEventStore(firstChargeTimes);
+  return { conversionEvents, billingEvents: new MemoryBillingEventLog(users, conversionEvents) };
 }
 
 export function createStores(config: Config, now: () => number): Stores {

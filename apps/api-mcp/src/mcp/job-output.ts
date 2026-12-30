@@ -1,26 +1,28 @@
 import type { Caller } from "../caller.js";
 import type { AppContext } from "../context.js";
+import { partialOf } from "../jobs/partial.js";
 import type { Job } from "../jobs/types.js";
-import { offersUpload, type ToolErrorCode } from "./messages.js";
-import { completedOutput, failureOutput, processingOutput } from "./output.js";
-import type { ToolOutput } from "./schemas.js";
+import { offersUpload, partialNote, type ToolErrorCode } from "./messages.js";
+import { completedOutput, failureOutput, processingOutput, type ToolReply } from "./output.js";
 
 /** Maps a stored job to the tool response for its current state. `caller` is who is asking, for the length limit. */
-export function jobOutput(ctx: AppContext, job: Job, quotaRemaining?: number, caller?: Caller): ToolOutput {
+export function jobReply(ctx: AppContext, job: Job, quotaRemaining?: number, caller?: Caller): ToolReply {
   const plansUrl = ctx.config.plansUrl;
   switch (job.status) {
     case "queued":
     case "running":
-      return processingOutput(job.id);
-    case "succeeded":
-      return (
-        completedOutput(job, quotaRemaining) ?? failureOutput("worker_failed", { jobId: job.id, plansUrl })
-      );
+      return { output: processingOutput(job.id) };
+    case "succeeded": {
+      const output = completedOutput(job, quotaRemaining);
+      if (output === null) return { output: failureOutput("worker_failed", { jobId: job.id, plansUrl }) };
+      const partial = job.result === null ? null : partialOf(job.result);
+      return partial === null ? { output } : { output, note: partialNote(partial, plansUrl) };
+    }
     case "failed": {
       const code: ToolErrorCode = job.failure ?? "worker_failed";
       const uploadUrl = offersUpload(code) ? uploadUrlFor(ctx, job.id) : undefined;
       const limitSeconds = code === "too_long" ? lengthLimitFor(ctx, caller, job) : undefined;
-      return failureOutput(code, { jobId: job.id, plansUrl, uploadUrl, ...(limitSeconds === undefined ? {} : { limitSeconds }) });
+      return { output: failureOutput(code, { jobId: job.id, plansUrl, uploadUrl, ...(limitSeconds === undefined ? {} : { limitSeconds }) }) };
     }
     default: {
       const unreachable: never = job.status;

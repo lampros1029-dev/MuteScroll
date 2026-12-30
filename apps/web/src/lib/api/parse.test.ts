@@ -94,4 +94,23 @@ describe("parseTranscription", () => {
     expect(parseTranscription({ segments: [], transcript_text: "  " })).toBeNull();
     expect(parseTranscription("nope")).toBeNull();
   });
+
+  it("reads how far a partial transcript goes", () => {
+    const partial = { transcribed_seconds: 600, total_seconds: 8043, limited_by: "credits", can_continue: true };
+    expect(parseTranscription({ ...transcript, partial })?.partial).toEqual(partial);
+    expect(parseTranscription({ ...transcript, partial: { transcribed_seconds: 600, total_seconds: null } })?.partial).toEqual({
+      transcribed_seconds: 600,
+      total_seconds: null,
+      limited_by: "length",
+      can_continue: false,
+    });
+    expect(parseTranscription({ ...transcript, partial: { ...partial, language: "el" } })?.partial?.language).toBe("el");
+  });
+
+  it("treats a missing, null or unusable partial as a whole recording", () => {
+    expect(parseTranscription(transcript)?.partial).toBeNull();
+    for (const partial of [null, true, {}, { transcribed_seconds: 0 }, { transcribed_seconds: "600" }]) {
+      expect(parseTranscription({ ...transcript, partial })?.partial).toBeNull();
+    }
+  });
 });
