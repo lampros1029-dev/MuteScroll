@@ -496,6 +496,8 @@ export const copyPt: Copy = {
   k_updateState_not_yet: "Há uma nova versão. Ela chegará a este PC em uma próxima etapa da distribuição.",
   k_updateState_downloading: "Baixando a versão {version} em segundo plano…",
   k_updateState_ready: "A versão {version} está pronta. Ela será instalada quando você fechar o app.",
+  k_updateState_held:
+    "Você voltou da versão {version}, por isso ela não é instalada sozinha. Para tê-la de novo, escolha “Verificar agora”.",
   k_updateState_installing: "Instalando a atualização…",
   k_updateState_error: "A verificação de atualizações não terminou. Escolha “Verificar agora” para tentar novamente.",
   k_updateOff_unsigned_build: "Esta versão ainda não tem uma chave de assinatura de atualizações, por isso não verifica se há atualizações.",

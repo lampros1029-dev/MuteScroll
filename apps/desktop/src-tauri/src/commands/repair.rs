@@ -433,6 +433,11 @@ pub fn repair_reinstall_previous(app: tauri::AppHandle) -> Result<RepairOutcome,
     match started {
         Ok(()) => {
             tracing::info!(version = %previous.version, "previous version installer started");
+            // The older version must not take this one again when it closes.
+            let state_dir = crate::setup::state_dir();
+            let mut state = crate::update::UpdateState::load(&state_dir);
+            state.hold_back(env!("CARGO_PKG_VERSION"));
+            state.save(&state_dir);
             crate::setup::prepare_for_exit();
             app.exit(0);
             Ok(RepairOutcome {

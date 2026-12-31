@@ -45,7 +45,7 @@ describe("a blocked version's banner names a step that exists (UX3-03)", () => {
     expect(blockedBody(status({ state: "downloading", version: "0.2.0" }), en)).toBe(
       fill(en.k_updateState_downloading, { version: "0.2.0" }),
     );
-    for (const state of ["idle", "up_to_date", "not_yet", "error"]) {
+    for (const state of ["idle", "up_to_date", "not_yet", "held", "error"]) {
       expect(blockedStep(status({ state }))).toBe("check");
     }
     expect(blockedStep(status({ off_reason: "switched_off" }))).toBe("check");

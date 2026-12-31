@@ -501,6 +501,8 @@ export const copy = {
   k_updateState_not_yet: "A new version exists. It reaches this PC in a later step of the rollout.",
   k_updateState_downloading: "Downloading version {version} in the background…",
   k_updateState_ready: "Version {version} is ready. It installs when you close the app.",
+  k_updateState_held:
+    "You went back from version {version}, so it does not install by itself. To get it again, choose Check now.",
   k_updateState_installing: "Installing the update…",
   k_updateState_error: "The update check did not finish. Choose Check now to try again.",
   k_updateOff_unsigned_build: "This build has no update signing key yet, so it does not check for updates.",

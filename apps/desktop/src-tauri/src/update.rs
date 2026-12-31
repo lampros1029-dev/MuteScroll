@@ -43,6 +43,7 @@ pub const UPDATE_STATES: &[&str] = &[
     "not_yet",
     "downloading",
     "ready",
+    "held",
     "installing",
     "error",
 ];
@@ -271,6 +272,10 @@ pub struct UpdateState {
     /// The downloaded update's raw JSON (restored after a restart, verified again on install).
     #[serde(default)]
     pub pending_raw_json: Option<serde_json::Value>,
+    /// The version the person left with "Reinstall previous version": it does not come back by
+    /// itself, only with "Check now" or as a newer version.
+    #[serde(default)]
+    pub held_back: Option<String>,
 }
 
 impl UpdateState {
@@ -336,6 +341,24 @@ impl UpdateState {
                 let _ = std::fs::remove_file(path);
             }
         }
+    }
+
+    /// "Reinstall previous version" ran on `version`: forget its download, or the older version
+    /// would install it again when it closes, and leave it out of the checks that run alone.
+    pub fn hold_back(&mut self, version: &str) {
+        self.pending_raw_json = None;
+        self.held_back = Some(version.to_string());
+    }
+
+    /// Whether a check may download `offered`. `by_hand`: the person pressed "Check now".
+    /// `blocked`: the version in use has a known problem, so any other one is better.
+    pub fn takes(&self, offered: &str, by_hand: bool, blocked: bool) -> bool {
+        by_hand
+            || blocked
+            || self
+                .held_back
+                .as_deref()
+                .is_none_or(|held| version_order(offered, held).is_gt())
     }
 
     /// The newest kept installer older than `current` whose file still matches its hash.
@@ -562,6 +585,12 @@ pub fn register<R: Runtime>(app: &AppHandle<R>, safe_mode: bool, offline: bool) 
     if offline {
         tracing::info!("offline mode: update checks are off");
     }
+    load_plugin(app);
+}
+
+/// Loads `tauri-plugin-updater` when this build has a real key. Checks and installs have their
+/// own switches; the plugin also holds the signature check of a kept installer.
+fn load_plugin<R: Runtime>(app: &AppHandle<R>) {
     let section = app.config().plugins.0.get("updater");
     if !updater_configured(section) {
         tracing::info!("updater has no signing key; update checks are off in this build");
@@ -596,7 +625,7 @@ pub fn start(app: AppHandle) {
             loop {
                 let due = UpdateState::load(&crate::setup::state_dir()).check_due(now_secs());
                 if due && current_off_reason().is_none() {
-                    run_check(&app);
+                    run_check(&app, false);
                 }
                 std::thread::sleep(Duration::from_secs(3600));
             }
@@ -621,8 +650,8 @@ pub fn manifest_refresh_allowed(safe_mode: bool, offline: bool, update_checks: b
     !safe_mode && !offline && update_checks
 }
 
-/// One check now (the loop, or "Check now"). Returns the status afterwards.
-pub fn run_check(app: &AppHandle) -> UpdateStatus {
+/// One check now (the loop, or "Check now" with `by_hand`). Returns the status afterwards.
+pub fn run_check(app: &AppHandle, by_hand: bool) -> UpdateStatus {
     refresh_manifest();
     if let Some(reason) = current_off_reason() {
         tracing::info!(reason, "update check skipped");
@@ -635,7 +664,7 @@ pub fn run_check(app: &AppHandle) -> UpdateStatus {
         s.state = "checking".into();
         s.error_kind = None;
     });
-    let result = tauri::async_runtime::block_on(check_sources(app));
+    let result = tauri::async_runtime::block_on(check_sources(app, by_hand));
     CHECKING.store(false, Ordering::SeqCst);
     match result {
         Ok(next) => set_status(app, |s| {
@@ -680,7 +709,7 @@ fn builder_for(app: &AppHandle, source: Source) -> Result<tauri_plugin_updater::
 }
 
 /// Try the sources in order; returns the next state name or an error kind.
-async fn check_sources(app: &AppHandle) -> Result<&'static str, &'static str> {
+async fn check_sources(app: &AppHandle, by_hand: bool) -> Result<&'static str, &'static str> {
     let dir = crate::setup::state_dir();
     let now = now_secs();
     let mut state = UpdateState::load(&dir);
@@ -710,6 +739,10 @@ async fn check_sources(app: &AppHandle) -> Result<&'static str, &'static str> {
             Verdict::Take => {}
             Verdict::NotYet => return Ok("not_yet"),
             Verdict::FallbackOnlyWhenBlocked => return Ok("up_to_date"),
+        }
+        if !state.takes(&update.version, by_hand, blocked) {
+            set_status(app, |s| s.version = Some(update.version.clone()));
+            return Ok("held");
         }
         let auto = crate::manifest_state::effective_flags().auto_update;
         if !auto && !blocked {
@@ -816,6 +849,7 @@ async fn download(
         },
     );
     state.pending_raw_json = Some(update.raw_json.clone());
+    state.held_back = None;
     state.save(&state_dir);
     if let Ok(mut slot) = PENDING.lock() {
         *slot = Some(Pending { update, file: path });
@@ -852,6 +886,10 @@ pub fn verify_kept_installer(
     bytes: &[u8],
 ) -> Result<(), String> {
     use tauri_plugin_updater::UpdaterExt;
+    // Safe mode starts without the updater, and it is where a broken version is left behind.
+    if !REGISTERED.load(Ordering::SeqCst) {
+        load_plugin(app);
+    }
     if !REGISTERED.load(Ordering::SeqCst) {
         return Err("the updater is off in this build".into());
     }
@@ -971,6 +1009,16 @@ pub fn restore_pending(app: &AppHandle) {
     }
     use tauri_plugin_updater::UpdaterExt;
     let state = UpdateState::load(&crate::setup::state_dir());
+    if let Some(held) = state
+        .held_back
+        .clone()
+        .filter(|held| version_order(held, &current_version()).is_gt())
+    {
+        set_status(app, |s| {
+            s.state = "held".into();
+            s.version = Some(held);
+        });
+    }
     let Some(raw) = state.pending_raw_json.clone() else {
         return;
     };
@@ -1252,6 +1300,36 @@ mod tests {
         assert!(state.check_due(1000 + CHECK_EVERY_SECS));
         // A clock set back does not stop checks.
         assert!(state.check_due(10));
+    }
+
+    #[test]
+    fn a_version_the_person_stepped_back_from_does_not_come_back_by_itself() {
+        let dir = scratch("held-back");
+        // 0.3.0 had 0.3.0's own download remembered when "Reinstall previous version" ran.
+        let mut state = UpdateState {
+            pending_raw_json: Some(json!({ "version": "0.3.0" })),
+            ..UpdateState::default()
+        };
+        state.hold_back("0.3.0");
+        assert!(
+            state.pending_raw_json.is_none(),
+            "nothing installs on close"
+        );
+        // The older version reads the same file after its installer ran.
+        state.save(&dir);
+        let state = UpdateState::load(&dir);
+        assert!(!state.takes("0.3.0", false, false), "the daily check");
+        assert!(!state.takes("0.2.9", false, false), "nor anything older");
+        assert!(state.takes("0.3.1", false, false), "a newer version comes");
+        assert!(state.takes("0.3.0", true, false), "Check now asks for it");
+        assert!(
+            state.takes("0.3.0", false, true),
+            "the version in use has a known problem"
+        );
+        // Without a step back every offer is taken, also with an update.json written before.
+        std::fs::write(dir.join(STATE_FILE), r#"{"last_check_at":5}"#).unwrap();
+        assert!(UpdateState::load(&dir).takes("0.3.0", false, false));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

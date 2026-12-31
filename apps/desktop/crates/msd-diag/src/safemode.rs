@@ -48,6 +48,9 @@ struct Journal {
     /// True between `begin_startup` and `mark_started`.
     #[serde(default)]
     pending: bool,
+    /// The app version these starts belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +92,21 @@ fn push(history: &mut Vec<String>, outcome: &str) {
         let extra = history.len() - KEEP;
         history.drain(..extra);
     }
+}
+
+/// Call before [`begin_startup`]: the failed starts of another version say nothing about this
+/// one, so a fixed version, or the previous one put back, does not open in safe mode for them.
+pub fn starts_of_version(state_dir: &Path, version: &str) {
+    let mut journal = read(state_dir);
+    if journal.version.as_deref() == Some(version) {
+        return;
+    }
+    if journal.version.is_some() {
+        journal.history.clear();
+        journal.pending = false;
+    }
+    journal.version = Some(version.to_string());
+    write(state_dir, &journal);
 }
 
 /// Call once at launch, before anything that might crash. `flag` is `--safe-mode` (or Shift).
@@ -251,6 +269,34 @@ mod tests {
         let third = begin_startup(&dir, false);
         assert!(third.safe_mode && !third.previous_failed);
         assert_eq!(third.failed_recent, 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_failed_starts_of_another_version_do_not_count() {
+        let dir = scratch("version");
+        let start = |version: &str| {
+            starts_of_version(&dir, version);
+            begin_startup(&dir, false)
+        };
+        // 0.2.0 crashes at every start: the third one is in safe mode, and stays so.
+        assert!(!start("0.2.0").safe_mode);
+        assert!(!start("0.2.0").safe_mode);
+        assert!(start("0.2.0").safe_mode);
+        // The previous version is put back: it opens normally, and its own starts count again.
+        let back = start("0.1.0");
+        assert!(!back.safe_mode && !back.previous_failed);
+        assert_eq!(back.failed_recent, 0);
+        assert_eq!(start("0.1.0").failed_recent, 1);
+        // A journal written before versions were kept still counts.
+        write(
+            &dir,
+            &Journal {
+                history: vec!["failed".into(), "failed".into()],
+                ..Journal::default()
+            },
+        );
+        assert!(start("0.1.0").safe_mode);
         let _ = fs::remove_dir_all(dir);
     }
 

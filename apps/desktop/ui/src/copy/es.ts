@@ -496,6 +496,8 @@ export const copyEs: Copy = {
   k_updateState_not_yet: "Hay una versión nueva. Llegará a este PC en una fase posterior del lanzamiento.",
   k_updateState_downloading: "Descargando la versión {version} en segundo plano…",
   k_updateState_ready: "La versión {version} está lista. Se instalará cuando cierres la app.",
+  k_updateState_held:
+    "Volviste atrás desde la versión {version}, así que no se instala sola. Para recuperarla, elige «Comprobar ahora».",
   k_updateState_installing: "Instalando la actualización…",
   k_updateState_error: "No se terminó de comprobar si hay actualizaciones. Elige «Comprobar ahora» para intentarlo de nuevo.",
   k_updateOff_unsigned_build: "Esta compilación aún no tiene una clave de firma de actualizaciones, así que no busca actualizaciones.",

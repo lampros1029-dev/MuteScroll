@@ -496,6 +496,8 @@ export const copyDe: Copy = {
   k_updateState_not_yet: "Es gibt eine neue Version. Sie wird schrittweise verteilt und erreicht diesen PC später.",
   k_updateState_downloading: "Version {version} wird im Hintergrund heruntergeladen\u00A0…",
   k_updateState_ready: "Version {version} ist bereit. Sie wird installiert, wenn du die App schließt.",
+  k_updateState_held:
+    "Du bist von Version {version} zurückgegangen, deshalb wird sie nicht von selbst installiert. Wenn du sie wieder möchtest, wähle „Jetzt prüfen“.",
   k_updateState_installing: "Das Update wird installiert\u00A0…",
   k_updateState_error: "Die Suche nach Updates wurde nicht abgeschlossen. Wähle „Jetzt prüfen“, um es noch einmal zu versuchen.",
   k_updateOff_unsigned_build: "Dieser Build hat noch keinen Signaturschlüssel für Updates und sucht deshalb nicht nach Updates.",

@@ -20,7 +20,7 @@ pub fn update_status() -> Result<UpdateStatus, String> {
 /// panics when reqwest's blocking client is dropped there (found by the native E2E run).
 #[tauri::command]
 pub async fn update_check(app: AppHandle) -> Result<UpdateStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || update::run_check(&app))
+    tauri::async_runtime::spawn_blocking(move || update::run_check(&app, true))
         .await
         .map_err(|e| e.to_string())
 }

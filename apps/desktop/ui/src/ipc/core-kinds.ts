@@ -3,7 +3,7 @@
 // `ui/src/copy/kinds.test.ts` checks that each one has text in every language (`k_<group>_<kind>`).
 export const CORE_KINDS = {
   start: ["webview2_old", "webview2_missing", "data_not_writable", "disk_low", "assistant_entry_broken"],
-  updateState: ["idle", "checking", "up_to_date", "not_yet", "downloading", "ready", "installing", "error"],
+  updateState: ["idle", "checking", "up_to_date", "not_yet", "downloading", "ready", "held", "installing", "error"],
   updateOff: ["unsigned_build", "offline", "safe_mode", "switched_off"],
   updateError: ["network", "signature", "disk", "other", "answer", "import", "download", "backup", "nothing", "installing", "safe_mode"],
   repair: ["busy_answer", "busy_download", "busy_import", "nothing_to_remove", "not_local", "nested", "not_empty", "has_library", "not_owner", "disk_full", "io", "dev_override", "restarting", "opened_releases", "installer_failed"],

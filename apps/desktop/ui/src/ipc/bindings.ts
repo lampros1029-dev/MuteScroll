@@ -605,7 +605,7 @@ export type UpdateStatus = {
   enabled: boolean;
   /** `unsigned_build` (D16), `offline`, `safe_mode`, `switched_off`. */
   off_reason: string | null;
-  /** `idle`, `checking`, `up_to_date`, `not_yet`, `downloading`, `ready`, `installing`, `error`. */
+  /** `idle`, `checking`, `up_to_date`, `not_yet`, `downloading`, `ready`, `held`, `installing`, `error`. */
   state: string;
   current_version: string;
   /** Unix milliseconds of the last check. */

@@ -525,6 +525,8 @@ export const copyEl: { readonly [K in keyof typeof copy]: string } = {
   k_updateState_not_yet: "Υπάρχει νέα έκδοση. Θα φτάσει σε αυτόν τον υπολογιστή σε επόμενο βήμα της σταδιακής διάθεσης.",
   k_updateState_downloading: "Γίνεται λήψη της έκδοσης {version} στο παρασκήνιο…",
   k_updateState_ready: "Η έκδοση {version} είναι έτοιμη. Θα εγκατασταθεί όταν κλείσεις την εφαρμογή.",
+  k_updateState_held:
+    "Επέστρεψες από την έκδοση {version}, γι' αυτό δεν εγκαθίσταται μόνη της. Για να την ξαναπάρεις, διάλεξε Έλεγχος τώρα.",
   k_updateState_installing: "Γίνεται εγκατάσταση της ενημέρωσης…",
   k_updateState_error: "Ο έλεγχος για ενημερώσεις δεν ολοκληρώθηκε. Διάλεξε Έλεγχος τώρα για να δοκιμάσεις ξανά.",
   k_updateOff_unsigned_build:

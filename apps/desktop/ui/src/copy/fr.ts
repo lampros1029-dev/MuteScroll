@@ -540,6 +540,8 @@ export const copyFr: Copy = {
     "Une nouvelle version existe. Elle arrivera sur ce PC à une prochaine étape du déploiement.",
   k_updateState_downloading: "Téléchargement de la version {version} en arrière-plan…",
   k_updateState_ready: "La version {version} est prête. Elle s'installera quand vous fermerez l'application.",
+  k_updateState_held:
+    "Vous avez quitté la version {version}, elle ne s'installe donc pas toute seule. Pour la récupérer, choisissez « Vérifier maintenant ».",
   k_updateState_installing: "Installation de la mise à jour…",
   k_updateState_error:
     "La vérification des mises à jour ne s'est pas terminée. Choisissez « Vérifier maintenant » pour réessayer.",
