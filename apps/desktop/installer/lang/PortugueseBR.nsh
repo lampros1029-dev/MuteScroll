@@ -1,0 +1,43 @@
+; MuteScroll Desktop installer strings, Portuguese (Brazil) (lane L7 `package`).
+; Tauri's own keys (tauri-bundler 2.13.1 languages/English.nsh) plus MSD keys.
+; UTF-8 without BOM: tauri-bundler copies this file and adds the BOM makensis needs.
+
+LangString addOrReinstall ${LANG_PORTUGUESEBR} "Adicionar ou reinstalar componentes"
+LangString alreadyInstalled ${LANG_PORTUGUESEBR} "Já está instalado"
+LangString alreadyInstalledLong ${LANG_PORTUGUESEBR} "O ${PRODUCTNAME} ${VERSION} já está instalado. Escolha o que você quer fazer e clique em “Próximo” para continuar."
+LangString appRunning ${LANG_PORTUGUESEBR} "O {{product_name}} está aberto. Feche-o e tente novamente."
+LangString noPermissionToCloseApp ${LANG_PORTUGUESEBR} "Não há permissões suficientes para fechar o {{product_name}}. Feche-o manualmente e tente novamente."
+LangString appRunningOkKill ${LANG_PORTUGUESEBR} "O {{product_name}} está aberto.$\nClique em “OK” para fechá-lo."
+LangString chooseMaintenanceOption ${LANG_PORTUGUESEBR} "Escolha a operação de manutenção."
+LangString chooseHowToInstall ${LANG_PORTUGUESEBR} "Escolha como você quer instalar o ${PRODUCTNAME}."
+LangString createDesktop ${LANG_PORTUGUESEBR} "Criar atalho na área de trabalho"
+LangString dontUninstall ${LANG_PORTUGUESEBR} "Não desinstalar"
+LangString dontUninstallDowngrade ${LANG_PORTUGUESEBR} "Não desinstalar (este instalador não permite voltar a uma versão anterior sem desinstalar)"
+LangString failedToKillApp ${LANG_PORTUGUESEBR} "Não foi possível fechar o {{product_name}}. Feche-o manualmente e tente novamente."
+LangString installingWebview2 ${LANG_PORTUGUESEBR} "Instalando o WebView2..."
+LangString newerVersionInstalled ${LANG_PORTUGUESEBR} "Uma versão mais recente do ${PRODUCTNAME} já está instalada. Não é recomendado instalar uma versão anterior. Se você precisa dela, é melhor desinstalar primeiro a versão atual. Escolha o que você quer fazer e clique em “Próximo” para continuar."
+LangString older ${LANG_PORTUGUESEBR} "anterior"
+LangString olderOrUnknownVersionInstalled ${LANG_PORTUGUESEBR} "Uma versão $ExistingVersionKind do ${PRODUCTNAME} está instalada neste PC. É recomendado desinstalá-la antes de continuar. Escolha o que você quer fazer e clique em “Próximo” para continuar."
+LangString silentDowngrades ${LANG_PORTUGUESEBR} "Este instalador não permite voltar a uma versão anterior, por isso a instalação silenciosa não pode continuar. Use o instalador com interface gráfica.$\n"
+LangString unableToUninstall ${LANG_PORTUGUESEBR} "Não foi possível desinstalar."
+LangString uninstallApp ${LANG_PORTUGUESEBR} "Desinstalar o ${PRODUCTNAME}"
+LangString uninstallBeforeInstalling ${LANG_PORTUGUESEBR} "Desinstalar antes de instalar"
+LangString unknown ${LANG_PORTUGUESEBR} "desconhecida"
+LangString webview2AbortError ${LANG_PORTUGUESEBR} "Não foi possível instalar o WebView2. O app não funciona sem ele. Inicie o instalador novamente."
+LangString webview2DownloadError ${LANG_PORTUGUESEBR} "Erro: não foi possível baixar o WebView2 - $Webview2DownloadResult"
+LangString webview2DownloadSuccess ${LANG_PORTUGUESEBR} "O instalador do WebView2 foi baixado"
+LangString webview2Downloading ${LANG_PORTUGUESEBR} "Baixando o instalador do WebView2..."
+LangString webview2InstallError ${LANG_PORTUGUESEBR} "Erro: a instalação do WebView2 falhou com o código $Webview2InstallExitCode"
+LangString webview2InstallSuccess ${LANG_PORTUGUESEBR} "O WebView2 foi instalado"
+LangString deleteAppData ${LANG_PORTUGUESEBR} "Apagar também minhas bibliotecas e os modelos baixados ($MsdDataSize)"
+
+; MSD keys
+LangString msdNeeds64Bit ${LANG_PORTUGUESEBR} "O MuteScroll Desktop precisa do Windows de 64 bits. Veja https://mutescroll.xyz/desktop"
+LangString msdElevated ${LANG_PORTUGUESEBR} "Este instalador está sendo executado como administrador. O MuteScroll Desktop é instalado para um único usuário do Windows, por isso poderia ficar no perfil do administrador.$\n$\nReiniciar o instalador com o seu próprio usuário? (recomendado)"
+LangString msdDiskFull ${LANG_PORTUGUESEBR} "O MuteScroll Desktop precisa de pelo menos 300 MB livres nesta unidade. Libere espaço e execute o instalador novamente."
+; hooks.nsh deletes this shortcut by its name in every language.
+!define MSD_SAFEMODE_PT "MuteScroll Desktop (modo de segurança)"
+LangString msdSafeModeShortcut ${LANG_PORTUGUESEBR} "${MSD_SAFEMODE_PT}"
+LangString msdUnregisterAssistants ${LANG_PORTUGUESEBR} "Removendo o MuteScroll Desktop dos seus assistentes"
+LangString msdAppRunning ${LANG_PORTUGUESEBR} "O MuteScroll Desktop está aberto. Clique em “OK” para fechá-lo e continuar."
+LangString msdDecimalSep ${LANG_PORTUGUESEBR} ","

@@ -146,7 +146,18 @@ describe("search", () => {
     expect(response.results[0]).toMatchObject({ id: "c1", timestamp: "12:34", text: "kept", bm25_rank: 1, dense_rank: 3 });
     expect(response.confidence).toBe("low");
     expect(response.search_mode).toBe("hybrid");
-    expect(toSearchResponse(null)).toEqual({ results: [], confidence: "none", search_mode: "keyword", note: null });
+    expect(toSearchResponse(null)).toEqual({ results: [], confidence: "none", search_mode: "keyword", note: null, rerank_mode: "none", closest: [] });
+  });
+
+  it("keeps the closest passages of a search without a confident match apart from its results", () => {
+    const response = toSearchResponse({
+      results: [],
+      confidence: "none",
+      closest: [{ public_id: "c1", transcript_id: "t", title: "Talk", start_ms: 5_000, snippet: "near" }, { transcript_id: "t" }],
+    });
+    expect(response.results).toEqual([]);
+    expect(response.closest).toHaveLength(1);
+    expect(response.closest?.[0]).toMatchObject({ id: "c1", timestamp: "00:05", text: "near" });
   });
 
   it("names every speaker of a passage, not only the first", () => {

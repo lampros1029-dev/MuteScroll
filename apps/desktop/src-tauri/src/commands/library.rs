@@ -1,7 +1,7 @@
 //! Libraries: list, create, rename, delete, share with assistants, and membership.
 //! "All transcripts" (`lib_all`) holds every transcript, cannot be deleted, and its share flag is
 //! the master switch for assistant access. Errors follow the language setting (English keeps the
-//! engine's own words; Greek uses `msd_engine::kinds` sentences, R3-M3).
+//! engine's own words; the other languages use a sentence per `msd_engine::kinds` kind, R3-M3).
 
 use msd_types::api::Library;
 

@@ -30,7 +30,7 @@ Use two different builds so the bridge differs and the upgrade really swaps it.
 
 | Script | Runs on | What it proves |
 | --- | --- | --- |
-| `silent.ps1 -Installer N` | this PC | `/S /NS /D=` install (files, version, HKCU keys, no shortcuts, app not started, no HKLM entry), same-version reinstall repairs, `/S` uninstall keeps data and removes every key |
+| `silent.ps1 -Installer N` | this PC | `/S /NS /D=` install (files, version, HKCU keys, no shortcuts, app not started, no HKLM entry), same-version reinstall repairs, `/S` uninstall keeps data and, of the keys, only the place of a data folder the user chose |
 | `uninstall-keep-data.ps1 -Installer N` | this PC | a transcript added in the app survives uninstall and is found again after reinstall; `/DELETEAPPDATA` then removes the data folder |
 | `downgrade.ps1 -Older N-1 -Newer N` | this PC | with `allowDowngrades` (default true) a silent downgrade finishes, records N-1, keeps the data, and the older app reads the library N wrote; then back to N |
 | `upgrade-locked.ps1 -Older N-1 -Newer N` | this PC | N-1 to N while an assistant (`hold-bridge.mjs`) keeps DATA_ROOT\bin's bridge open: the installer closes the app, never ends or replaces the held bridge; N swaps its bridge by rename into `bin\old`, the held session works again without a new initialize, a fresh bridge passes `--self-test`, the next start clears `bin\old`; and the held bridge must not start the app while the installer runs |

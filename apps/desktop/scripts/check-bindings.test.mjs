@@ -28,6 +28,17 @@ test("comments never count as list entries", () => {
   assert.equal(stripComments(`x // "y"\nz`), "x \nz");
 });
 
+test("a Rust lifetime does not start a string", () => {
+  const fields = (source) => rustStructs(source).get("Row")?.fields.map((f) => f.name);
+  const row = `pub struct Row {
+    pub ready: bool,
+    /// Just started: it waits, and nobody knows.
+    pub starting: bool,
+  }`;
+  assert.deepEqual(fields(`pub type Hook<'a> = dyn Fn() + 'a;\n${row}`), ["ready", "starting"]);
+  assert.deepEqual(fields(`fn f<'a,'b>(x: &'a str) { x.split('"'); x.split('\\'') }\n${row}`), ["ready", "starting"]);
+});
+
 test("Rust structs honour serde rename, rename_all, skip and Option", () => {
   const structs = rustStructs(`
     #[derive(Serialize)]

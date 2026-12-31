@@ -11,10 +11,11 @@ import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Tooltip } from "@astryxdesign/core/Tooltip";
 import { VisuallyHidden } from "@astryxdesign/core/VisuallyHidden";
-import { useCopy, type Copy } from "../../copy";
+import { useCopy, useLanguage, type Copy } from "../../copy";
 import type { Segment, Transcript } from "../../ipc/bindings";
 import { msFromStamp, sourceLink, toSegments, toTranscript } from "../../ipc/adapters";
 import { invokeCommand, openExternal } from "../../ipc/client";
+import { languageLabel } from "../../languages";
 import { useLibrary } from "../library";
 import { formatStamp } from "../time";
 
@@ -201,6 +202,7 @@ function LineText({ segment, copy }: { segment: Segment; copy: Copy }) {
 
 export function Reader({ transcriptId, title, openAt, onBack, onAsk }: ReaderProps) {
   const copy = useCopy();
+  const uiLanguage = useLanguage();
   const { titleOf, refresh, setAskScope } = useLibrary();
   const [segments, setSegments] = useState<Segment[]>([]);
   const [meta, setMeta] = useState<Transcript | null>(null);
@@ -284,7 +286,7 @@ export function Reader({ transcriptId, title, openAt, onBack, onAsk }: ReaderPro
           {meta.creator ? <MetadataListItem label={copy.readerCreator}>{meta.creator}</MetadataListItem> : null}
           {meta.language ? (
             <MetadataListItem label={copy.readerLanguage}>
-              {meta.language === "el" ? copy.onboardingGreek : meta.language === "en" ? copy.onboardingEnglish : meta.language}
+              {languageLabel(meta.language, uiLanguage)}
             </MetadataListItem>
           ) : null}
           {meta.duration_ms ? (

@@ -4,13 +4,15 @@
 //! `summary_progress` status events (`done` of `total` model calls). The result is labelled as
 //! an AI summary and passes the same number and citation checks as answers.
 
+use msd_types::texts::{fill, texts};
 use std::sync::Arc;
 
 use msd_types::api::{AnswerSource, ChatDone};
 use msd_types::{ChatMessage, ChatModel, ChatRole, GenParams};
 
 use crate::answer::{
-    badge, failed_text, no_model_text, stopped_text, timeout_text, truncated_text, Event,
+    badge, failed_text, load_timeout_text, no_model_text, status_text, stopped_text, timeout_text,
+    truncated_text, Event,
 };
 use crate::budget::Tier;
 use crate::cancel::CancelToken;
@@ -57,17 +59,14 @@ impl SummaryRequest {
 }
 
 fn empty_text(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "This transcript has no text to summarize.",
-        Lang::El => "Αυτή η απομαγνητοφώνηση δεν έχει κείμενο για περίληψη.",
-    }
+    texts(lang).summary_empty
 }
 
 fn progress_text(lang: Lang, done: usize, total: usize) -> String {
-    match lang {
-        Lang::En => format!("Reading the whole transcript · step {done} of {total}"),
-        Lang::El => format!("Διαβάζω όλη την απομαγνητοφώνηση · βήμα {done} από {total}"),
-    }
+    fill(
+        texts(lang).summary_progress,
+        &[("done", &done.to_string()), ("total", &total.to_string())],
+    )
 }
 
 const MAP_TOKENS: u32 = 320;
@@ -170,15 +169,11 @@ fn summarize_inner(
                 .collect::<Vec<_>>()
                 .join(" ")
         });
-    let lang = match (Lang::from_code(&profile.language), req.question.as_deref()) {
-        (Some(fixed), _) => fixed,
-        (None, Some(q)) if !q.trim().is_empty() => lang::detect(q),
-        (None, _) => req
-            .transcript_language
-            .as_deref()
-            .and_then(Lang::from_code)
-            .unwrap_or_else(|| lang::detect(&basis)),
-    };
+    let asked = req.question.as_deref().unwrap_or_default();
+    let lang = Lang::from_code(&profile.language)
+        .or_else(|| crate::intent::summary_language(asked))
+        .or_else(|| req.transcript_language.as_deref().and_then(Lang::from_code))
+        .unwrap_or_else(|| lang::detect(&basis));
     let mut done = ChatDone {
         request_id: req.request_id.clone(),
         kind: "summary".into(),
@@ -232,6 +227,7 @@ fn summarize_inner(
     let model_id = model.model_id();
     done.model = Some(display_model_name(&model_id));
     done.sources = parts.clone();
+    let loading = status_text("loading", lang, 0);
 
     let call = |messages: Vec<ChatMessage>,
                 max_tokens: u32,
@@ -248,12 +244,16 @@ fn summarize_inner(
             params,
             cancel,
             &limits,
-            &mut |event| {
-                if let StreamEvent::Delta(text) = event {
-                    if stream_to_ui {
-                        on_event(Event::Delta(text));
-                    }
-                }
+            &mut |event| match event {
+                StreamEvent::Delta(text) if stream_to_ui => on_event(Event::Delta(text)),
+                // The step count comes back with the next progress event.
+                StreamEvent::Loading => on_event(Event::Status {
+                    kind: "loading",
+                    text: &loading,
+                    done: None,
+                    total: None,
+                }),
+                _ => {}
             },
         )
     };
@@ -263,6 +263,10 @@ fn summarize_inner(
             StopReason::User => {
                 done.status = "stopped".into();
                 done.badges.push(badge("stopped", stopped_text(lang)));
+            }
+            StopReason::LoadTimeout => {
+                done.status = "timeout".into();
+                done.badges.push(badge("timeout", load_timeout_text(lang)));
             }
             _ => {
                 done.status = "timeout".into();
@@ -426,6 +430,7 @@ fn summarize_inner(
         }
     }
     done.label = ai_label(&model_id, lang, true);
+    done.text = crate::cite::repoint(&done.text, &parts, lang);
     done.cited = cited_sources(&done.text, parts.len());
     done.badges.extend(
         verify_answer(&done.text, &parts, lang)
@@ -465,14 +470,10 @@ pub(crate) fn cap_bullets(text: &str, limit: usize) -> Option<String> {
 }
 
 pub(crate) fn shortened_text(lang: Lang, limit: usize) -> String {
-    match lang {
-        Lang::En => {
-            format!("This summary was longer than asked; only the first {limit} points are shown.")
-        }
-        Lang::El => format!(
-            "Η περίληψη βγήκε μεγαλύτερη από όσο ζητήθηκε· φαίνονται μόνο τα πρώτα {limit} σημεία."
-        ),
-    }
+    fill(
+        texts(lang).summary_shortened,
+        &[("limit", &limit.to_string())],
+    )
 }
 
 #[cfg(test)]
@@ -679,7 +680,17 @@ mod tests {
         assert!(model.calls()[0][0].content.contains("Write in Greek"));
         req.question = None;
         req.transcript_language = Some("en".into());
-        let (done, _, _) = collect(&req, &parts(1, 1), model);
+        let (done, _, _) = collect(&req, &parts(1, 1), Arc::clone(&model));
         assert_eq!(done.language, "en");
+        req.transcript_language = Some("fr".into());
+        for (question, want) in [
+            ("Résumé ?", "fr"),
+            ("Recap", "en"),
+            ("Resumen, por favor", "es"),
+        ] {
+            req.question = Some(question.into());
+            let (done, _, _) = collect(&req, &parts(1, 1), Arc::clone(&model));
+            assert_eq!(done.language, want, "{question}");
+        }
     }
 }

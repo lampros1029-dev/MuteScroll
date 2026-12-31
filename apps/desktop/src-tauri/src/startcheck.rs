@@ -158,21 +158,11 @@ pub fn report(wait: Duration) -> Option<StartReport> {
 /// The native prompt for an old WebView2 Runtime, in the app's language.
 pub fn webview2_prompt(language: &str, version: Option<&str>) -> (String, String) {
     let version = version.unwrap_or("?");
-    if language == "el" {
-        (
-            "Χρειάζεται νεότερο WebView2".to_string(),
-            format!(
-                "Το MuteScroll Desktop χρειάζεται το Microsoft Edge WebView2 Runtime 125 ή νεότερο. Αυτός ο υπολογιστής έχει την έκδοση {version}.\n\nΆνοιξε το Windows Update και εγκατάστησε τις ενημερώσεις. Αν τον υπολογιστή τον διαχειρίζεται εταιρεία ή σχολείο, ζήτησε από το τμήμα IT να ενημερώσει το WebView2 Runtime."
-            ),
-        )
-    } else {
-        (
-            "A newer WebView2 is needed".to_string(),
-            format!(
-                "MuteScroll Desktop needs the Microsoft Edge WebView2 Runtime 125 or newer. This PC has version {version}.\n\nOpen Windows Update and install the updates. If your company or school manages this PC, ask your IT team to update the WebView2 Runtime."
-            ),
-        )
-    }
+    let own = msd_types::texts::texts(msd_types::Lang::of(language));
+    (
+        own.webview_title.to_string(),
+        msd_types::texts::fill(own.webview_body, &[("version", version)]),
+    )
 }
 
 #[cfg(test)]

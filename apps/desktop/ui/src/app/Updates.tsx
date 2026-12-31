@@ -12,7 +12,7 @@ import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList"
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Switch } from "@astryxdesign/core/Switch";
 import { Heading, Text } from "@astryxdesign/core/Text";
-import { fill, localeOf, useCopy, useLanguage, type Copy } from "../copy";
+import { fill, localeOf, useCopy, useLanguage, type Copy, type Language } from "../copy";
 import { kindText } from "../copy/kinds";
 import { EVENTS, type UpdateStatus } from "../ipc/bindings";
 import { invokeCommand, invokeOptional, listenEvent, openExternal, type Unlisten } from "../ipc/client";
@@ -188,7 +188,7 @@ export function UpdateBanner({ status, setStatus, onLater }: UpdateBannerProps) 
   );
 }
 
-function formatWhen(ms: number | null, language: "en" | "el", never: string): string {
+function formatWhen(ms: number | null, language: Language, never: string): string {
   if (!ms) {
     return never;
   }

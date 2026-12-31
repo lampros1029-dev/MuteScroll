@@ -2,6 +2,7 @@
 //! and delete transcripts. A transcript delete removes it from every index, the vector matrix and
 //! `sources\`.
 
+use msd_index::chunk::reading_parts;
 use msd_index::{LibraryRow, SqliteStore, TranscriptRow, DEFAULT_LIBRARY_ID};
 use msd_types::api::{Library, ReadRange, Segment, Transcript, TranscriptText};
 
@@ -53,7 +54,7 @@ impl Engine {
     /// "All transcripts" first, then user libraries by name.
     pub fn list_libraries(&self) -> Result<Vec<Library>, String> {
         Ok(self
-            .store()?
+            .read()?
             .list_libraries()?
             .into_iter()
             .map(library_info)
@@ -134,7 +135,7 @@ impl Engine {
 
     /// Transcripts of one library (id or name), or all of them, with full details.
     pub fn transcripts(&self, library: Option<&str>) -> Result<Vec<Transcript>, String> {
-        let store = self.store()?;
+        let store = self.read()?;
         let library_id = match library.map(str::trim).filter(|v| !v.is_empty()) {
             None => None,
             Some(wanted) => match store.resolve_library(wanted)? {
@@ -167,7 +168,7 @@ impl Engine {
     /// Transcripts an assistant may read (shared libraries only).
     pub fn list_shared_transcripts(&self) -> Result<Vec<Transcript>, String> {
         let shared: std::collections::HashSet<String> =
-            self.store()?.shared_transcript_ids()?.into_iter().collect();
+            self.read()?.shared_transcript_ids()?.into_iter().collect();
         Ok(self
             .transcripts(None)?
             .into_iter()
@@ -176,8 +177,34 @@ impl Engine {
     }
 
     pub fn transcript(&self, id: &str) -> Result<Option<Transcript>, String> {
-        let store = self.store()?;
+        let store = self.read()?;
         transcript_info(&store, id)
+    }
+
+    /// Every segment of a transcript in order, with over-long ones (a transcript pasted as one
+    /// paragraph) in parts of about `part_chars` characters that share the segment's `idx`.
+    /// `None` when the transcript does not exist.
+    pub fn reading_segments(
+        &self,
+        id: &str,
+        part_chars: usize,
+    ) -> Result<Option<Vec<Segment>>, String> {
+        let store = self.read()?;
+        let Some(transcript) = transcript_info(&store, id)? else {
+            return Ok(None);
+        };
+        let segments = store.segments_range(id, None)?;
+        let total = total_seconds(
+            transcript.duration_s,
+            segments.iter().rev().find_map(|s| s.end_ms.or(s.start_ms)),
+        );
+        Ok(Some(
+            segments
+                .iter()
+                .flat_map(|s| reading_parts(s, transcript.language.as_deref(), part_chars))
+                .map(|part| api_segment(&part, total))
+                .collect(),
+        ))
     }
 
     /// Read a transcript (whole, by time, or by segment index), as verbatim lines.
@@ -187,7 +214,7 @@ impl Engine {
         id: &str,
         range: &ReadRange,
     ) -> Result<TranscriptText, String> {
-        let store = self.store()?;
+        let store = self.read()?;
         let transcript = transcript_info(&store, id)?
             .ok_or_else(|| format!("Unknown transcript \"{}\".", sanitize_name(id)))?;
         let mut segments = match (range.from_ms, range.to_ms) {
@@ -283,7 +310,7 @@ impl Engine {
 
     /// Older API kept for callers: every segment of one transcript, verbatim.
     pub fn read_transcript(&self, id: &str) -> Option<Vec<msd_types::CanonicalSegment>> {
-        let store = self.store().ok()?;
+        let store = self.read().ok()?;
         store.transcript_row(id).ok().flatten()?;
         store.segments_of(id).ok()
     }

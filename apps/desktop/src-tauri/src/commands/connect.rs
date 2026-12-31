@@ -149,7 +149,7 @@ fn method_name(method: Method) -> &'static str {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn connect_detect() -> Result<Vec<DetectedClient>, String> {
     let dirs = UserDirs::from_system();
     let root = data_root();
@@ -168,7 +168,7 @@ pub fn connect_detect() -> Result<Vec<DetectedClient>, String> {
         .collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn connect_preview(client: Option<String>) -> Result<ConnectPreview, String> {
     let client = parse_client(client)?;
     let bridge = bridge()?;

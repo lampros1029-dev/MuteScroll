@@ -65,6 +65,12 @@ export function NoticesView({
                   {component.license} · <a href={component.licenseUrl}>{shortUrl(component.licenseUrl)}</a>
                 </dd>
               </div>
+              {component.notice ? (
+                <div>
+                  <dt>Notice</dt>
+                  <dd>{component.notice}</dd>
+                </div>
+              ) : null}
               <div>
                 <dt>Source</dt>
                 <dd>

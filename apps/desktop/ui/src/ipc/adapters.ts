@@ -30,6 +30,7 @@ import type {
   TranscriptStatus,
   UncertainSpan,
 } from "./bindings";
+import { LANGUAGE_CODES } from "../languages";
 
 type Raw = Record<string, unknown>;
 
@@ -364,15 +365,17 @@ export function toSearchHit(raw: unknown, index = 0): SearchHit | null {
 }
 
 export function toSearchResponse(raw: unknown): SearchResponse {
-  const results = listOf(raw, "results", "hits")
-    .map((row, index) => toSearchHit(row, index))
-    .filter((item): item is SearchHit => item !== null);
+  const toHits = (rows: unknown[]) =>
+    rows.map((row, index) => toSearchHit(row, index)).filter((item): item is SearchHit => item !== null);
+  const results = toHits(listOf(raw, "results", "hits"));
   const record = isRecord(raw) ? raw : {};
   return {
     results,
     confidence: str(record.confidence) || (results.length === 0 ? "none" : "medium"),
     search_mode: str(pick(record, "search_mode", "mode")) || "keyword",
     note: str(record.note),
+    rerank_mode: str(record.rerank_mode) || "none",
+    closest: toHits(Array.isArray(record.closest) ? record.closest : []),
   };
 }
 
@@ -594,7 +597,7 @@ export function toChatTurns(raw: unknown): ChatTurn[] {
 }
 
 const VOICES = ["neutral", "coach", "teacher", "researcher"] as const;
-const LANGUAGES = ["auto", "en", "el"] as const;
+const ANSWER_LANGUAGES: readonly ChatbotProfile["language"][] = ["auto", ...LANGUAGE_CODES];
 const LENGTHS = ["short", "normal", "detailed"] as const;
 const STRICTNESS = ["strict", "balanced"] as const;
 
@@ -616,7 +619,7 @@ export function toChatbot(raw: unknown, fallback: ChatbotProfile): ChatbotProfil
     description: str(raw.description) ?? fallback.description,
     voice: oneOf(raw.voice, VOICES, fallback.voice),
     instructions: (str(raw.instructions) ?? "").slice(0, 600),
-    language: oneOf(raw.language, LANGUAGES, fallback.language),
+    language: oneOf(raw.language, ANSWER_LANGUAGES, fallback.language),
     length: oneOf(raw.length, LENGTHS, fallback.length),
     strictness: oneOf(raw.strictness, STRICTNESS, fallback.strictness),
     starters: strings(raw.starters).slice(0, 4),
@@ -794,7 +797,7 @@ export function toRestoreOutcome(raw: unknown): (RestoreOutcome & { ok: boolean 
 
 /** The `settings_get` / `settings_set` fields the screens read beyond theme and language. */
 export type SettingsView = {
-  /** `en` or `el`: the language the core writes its own messages in (the safe-mode banner). */
+  /** The UI language the core writes its own messages in (the safe-mode banner). */
   language: string | null;
   safeMode: boolean;
   safeModeBanner: string | null;

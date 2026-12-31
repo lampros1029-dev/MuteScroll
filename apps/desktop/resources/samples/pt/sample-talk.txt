@@ -1,0 +1,5 @@
+Conversa de exemplo
+
+[00:03] Speaker 1: Mantivemos as palavras como foram ditas.
+[00:11] Speaker 1: Cada resposta mostra onde foi dito.
+[00:18] Speaker 2: A pesquisa encontra o momento em que uma palavra foi dita.

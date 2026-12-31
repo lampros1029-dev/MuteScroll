@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use msd_normalize::noise::{STOPWORDS_EL, STOPWORDS_EN};
+use msd_normalize::noise::STOPWORDS_EN;
 use msd_normalize::{stem_token, tokens, V1Normalizer};
 use msd_types::Normalizer;
 
@@ -46,8 +46,11 @@ pub fn query_terms(query: &str, language: Option<&str>) -> QueryTerms {
     let (phrases_raw, rest) = split_phrases(query);
     let mut raw = word_tokens(&V1Normalizer.normalize_for_lang(&rest, language));
     // Numbers are spelled differently by language (1.000 is a decimal in English, a thousand
-    // in Greek); add the other reading so either spelling finds the passage.
-    let other = if language == Some("el") { "en" } else { "el" };
+    // in the others); add the other reading so either spelling finds the passage.
+    let other = match language {
+        None | Some("en") => "el",
+        Some(_) => "en",
+    };
     for token in word_tokens(&V1Normalizer.normalize_for_lang(&rest, Some(other))) {
         if token.chars().any(|ch| ch.is_ascii_digit()) && !raw.contains(&token) {
             raw.push(token);
@@ -99,8 +102,46 @@ pub fn query_terms(query: &str, language: Option<&str>) -> QueryTerms {
 
 /// FTS5 MATCH expression: `{title body}: (t1 OR t2 …) OR {stem}: (s1 OR …)`, AND every quoted
 /// phrase (exact, on the body). `None` when the query has no searchable term.
+/// The terms of a question whose words do not say its language ("budget de départ 145 euros"
+/// beside German and French talks): the words and stems of every language given. A word that only
+/// joins others in one of them ("de") is left out while three real ones remain.
+pub fn query_terms_in(query: &str, languages: &[String]) -> QueryTerms {
+    let [first, rest @ ..] = languages else {
+        return query_terms(query, None);
+    };
+    let mut all = query_terms(query, Some(first));
+    for language in rest {
+        let more = query_terms(query, Some(language));
+        all.tokens.extend(more.tokens);
+        all.stems.extend(more.stems);
+        all.content_stems.extend(more.content_stems);
+    }
+    if !rest.is_empty() {
+        let joins = |token: &str| {
+            let any = |language: &String| stopwords(Some(language)).contains(token);
+            languages.iter().any(any)
+        };
+        let lists = [
+            (&mut all.tokens, 3),
+            (&mut all.stems, 3),
+            (&mut all.content_stems, 1),
+        ];
+        for (list, enough) in lists {
+            dedup_keep_order(list);
+            if list.iter().filter(|token| !joins(token)).count() >= enough {
+                list.retain(|token| !joins(token));
+            }
+        }
+    }
+    all
+}
+
 pub fn match_query(query: &str, language: Option<&str>) -> Option<String> {
-    let terms = query_terms(query, language);
+    match_terms(&query_terms(query, language))
+}
+
+/// The FTS5 expression for a question's terms, or `None` when it has none.
+pub fn match_terms(terms: &QueryTerms) -> Option<String> {
     let quote = |token: &String| format!("\"{}\"", token.replace('"', ""));
     let mut body_terms: Vec<String> = terms.tokens.iter().map(quote).collect();
     body_terms.dedup();
@@ -158,29 +199,30 @@ pub fn word_tokens(normalized: &str) -> Vec<String> {
 fn split_phrases(query: &str) -> (Vec<String>, String) {
     let mut phrases = Vec::new();
     let mut rest = String::new();
-    let mut chars = query.chars().peekable();
-    while let Some(ch) = chars.next() {
-        let closer = match ch {
-            '"' => Some('"'),
-            '«' => Some('»'),
-            '“' => Some('”'),
-            _ => None,
+    let mut left = query;
+    while let Some(ch) = left.chars().next() {
+        left = &left[ch.len_utf8()..];
+        // German opens with „ and closes with “; »…« is the German and Danish way round.
+        let closers: &[char] = match ch {
+            '"' => &['"'],
+            '«' => &['»'],
+            '»' => &['«'],
+            '“' => &['”'],
+            '„' => &['“', '”', '"'],
+            _ => &[],
         };
-        if let Some(end) = closer {
-            let mut phrase = String::new();
-            for next in chars.by_ref() {
-                if next == end {
-                    break;
-                }
-                phrase.push(next);
-            }
-            if !phrase.trim().is_empty() {
-                phrases.push(phrase);
-            }
-            rest.push(' ');
-        } else {
-            rest.push(ch);
+        // Without its other half a mark is an ordinary character, not the start of a phrase that
+        // swallows the rest of the question.
+        let Some(end) = left.find(closers).filter(|_| !closers.is_empty()) else {
+            rest.push(if closers.is_empty() { ch } else { ' ' });
+            continue;
+        };
+        let phrase = &left[..end];
+        if !phrase.trim().is_empty() {
+            phrases.push(phrase.to_string());
         }
+        rest.push(' ');
+        left = left[end..].trim_start_matches(|c| closers.contains(&c));
     }
     (phrases, rest)
 }
@@ -191,12 +233,8 @@ fn dedup_keep_order(items: &mut Vec<String>) {
 }
 
 fn stopwords(language: Option<&str>) -> HashSet<&'static str> {
-    let list = if language == Some("el") {
-        STOPWORDS_EL
-    } else {
-        STOPWORDS_EN
-    };
-    list.iter().copied().collect()
+    let list = msd_normalize::noise::stopwords(language.unwrap_or("en"));
+    list.unwrap_or(STOPWORDS_EN).iter().copied().collect()
 }
 
 #[cfg(test)]
@@ -226,11 +264,52 @@ mod tests {
     }
 
     #[test]
+    fn quotation_marks_of_every_language_and_marks_without_a_partner() {
+        for query in [
+            "Was heißt „fester Preis“ im Vertrag?",
+            "Was heißt „fester Preis” im Vertrag?",
+            "Was heißt »fester Preis« im Vertrag?",
+            "Was heißt «fester Preis» im Vertrag?",
+            "Was heißt “fester Preis” im Vertrag?",
+        ] {
+            let terms = query_terms(query, Some("de"));
+            assert_eq!(terms.phrases, vec![vec!["fester", "preis"]], "{query}");
+            assert!(terms.tokens.contains(&"vertrag".to_string()), "{query}");
+        }
+        for query in [
+            "a 27\" screen for the desk",
+            "das “feste Budget im Vertrag",
+            "le prix « fixe du contrat",
+        ] {
+            let terms = query_terms(query, None);
+            assert!(terms.phrases.is_empty(), "{query}: {:?}", terms.phrases);
+            assert!(terms.tokens.len() >= 3, "{query}: {:?}", terms.tokens);
+        }
+    }
+
+    #[test]
     fn phrase_only_queries_have_content_stems() {
         let terms = query_terms("\"bake twenty minutes with the lid on\"", Some("en"));
         assert!(terms.tokens.is_empty());
         assert!(terms.content_stems.contains(&"bake".to_string()));
         assert!(terms.content_stems.contains(&"lid".to_string()));
+    }
+
+    #[test]
+    fn a_question_of_unknown_language_is_read_in_each_one() {
+        let one = |code: &str| vec![code.to_string()];
+        let query = "budget de départ 145 euros";
+        assert_eq!(
+            query_terms_in(query, &one("fr")),
+            query_terms(query, Some("fr"))
+        );
+        let both = query_terms_in(query, &["de".to_string(), "fr".to_string()]);
+        assert!(!both.tokens.contains(&"de".to_string()), "{both:?}");
+        for language in ["de", "fr"] {
+            let stem = stem_token("euros", Some(language));
+            assert!(both.stems.contains(&stem), "{language}: {both:?}");
+        }
+        assert_eq!(query_terms_in(query, &[]), query_terms(query, None));
     }
 
     #[test]

@@ -864,7 +864,7 @@ pub fn restore_backup_with(
         };
         let file_name = format!("{stem}.json");
         let item = retry_busy(retry, || {
-            let item = engine.import_file_bytes(&file_name, &payload, None);
+            let item = engine.import_file_as(&file_name, &payload, None, Some(&stem));
             match item.reason.as_deref() {
                 Some(reason) if item.verdict == "rejected" && is_busy(reason) => {
                     Err(reason.to_string())
@@ -1076,6 +1076,10 @@ fn import_payload(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let Ok(transcript) = serde_json::from_slice::<CanonicalTranscript>(bytes) else {
         return Ok(bytes.to_vec());
     };
+    let language = msd_normalize::language_of_stored(
+        transcript.language.as_deref(),
+        &transcript.joined_text(),
+    );
     let seconds = |ms: Option<u64>| ms.map(|ms| ms as f64 / 1000.0);
     let segments: Vec<Value> = transcript
         .segments
@@ -1094,7 +1098,7 @@ fn import_payload(bytes: &[u8]) -> Result<Vec<u8>, String> {
         "job_id": transcript.job_id,
         "metadata": {
             "title": transcript.title,
-            "language": transcript.language,
+            "language": language,
             "source_url": transcript.source_url,
             "method": transcript.method,
             "platform": transcript.platform,
@@ -1197,6 +1201,46 @@ mod tests {
 
     const CLIP: &[u8] =
         b"[00:12] We kept the words as they were said.\n[00:20] We sold 1,250 units in 2025.\n";
+
+    #[test]
+    fn a_talk_of_an_older_backup_keeps_the_id_its_chats_point_to() {
+        let root = scratch("old-id");
+        let mut old = msd_ingest::ingest_bytes(
+            "precios.txt",
+            "[00:01] Hemos decidido subir los precios a 10.000 euros en marzo.\n\
+             [00:06] Los clientes que ya pagan se quedan con su precio.\n"
+                .as_bytes(),
+        )
+        .unwrap()
+        .transcript;
+        // Version 0.1.0 called it English and made its id from the English words.
+        old.language = Some("en".into());
+        let data = root.join("data");
+        let engine = Engine::open(&data).unwrap();
+        let id = engine.store().unwrap().upsert(old.clone()).unwrap().id;
+        fs::create_dir_all(data.join("sources")).unwrap();
+        fs::write(
+            data.join("sources").join(format!("{id}.json")),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        let zip_path = root.join("backup.zip");
+        create_backup(&engine, &zip_path).unwrap();
+
+        let fresh = root.join("fresh");
+        let restored = Engine::open(&fresh).unwrap();
+        for _ in 0..2 {
+            let outcome = restore_backup(&restored, &zip_path, &fresh.join("backups")).unwrap();
+            assert!(outcome.failed.is_empty());
+            let talks = restored.stored_transcripts();
+            assert_eq!(talks.len(), 1);
+            assert_eq!(talks[0].language.as_deref(), Some("es"));
+            assert!(restored.transcript(&id).unwrap().is_some());
+        }
+        drop(engine);
+        drop(restored);
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn round_trip_keeps_transcripts_catalog_and_timings() {

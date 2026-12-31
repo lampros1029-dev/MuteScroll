@@ -12,7 +12,7 @@ Nothing in this file authorizes a purchase, a global install, a merge to `main`,
 |---|---|
 | D1–D36 recorded | Yes, this file |
 | D5 certificate order | Not placed. Free-option research finished 19 Dec 2026: no usable free Authenticode path. Purchase still needs a later YES. See `docs/desktop/signing-options-2026-12.md`. |
-| D10 DELETE OAuth scope fix | Approved to implement as its own mini-track. Merge and deploy still need a separate YES. 24 December 2026: YES given; merged to `main` as 35bafaf (PR 11). The deploy is blocked: Railway refuses it until the operator selects a plan. |
+| D10 DELETE OAuth scope fix | Approved to implement as its own mini-track. Merge and deploy still need a separate YES. 24 December 2026: YES given; merged to `main` as 35bafaf (PR 11) and deployed to Railway `mutescroll-api` the same evening, after the operator selected a plan. |
 | D18 eval corpus export | Approved as recommended. Export itself still needs the plan's D18 YES before transcripts leave the account into `D:\MuteScroll-eval\`. |
 | Product code | Not started in this recording step. |
 
@@ -128,6 +128,7 @@ UI amendment: starter-friendly UI. The main path has no difficult coding and no 
 ### D11. Names on user surfaces
 - **Answer:** Recommended. Operator said starter-friendly recommended.
 - **Recorded:** Approve (a) Codex and VS Code in guides; (c) GitHub and Hugging Face as download hosts; (d) model names (Qwen3.5, Gemma 4, EmbeddingGemma-2, bge) in the AI label, Components, Settings and notices. (b) Windsurf, Antigravity CLI, LM Studio, Zed, Cline, Continue, Jan appear in the app's "More assistants" only, not on the website. Never the Grok mark. Starter UI stays the main path (D7 amendment).
+- **25 December 2026:** The operator said yes to adding the small reranker ("Yes add"). `multilingual-reranker-small` joins the model names in (d). It is a fourth download of 164 MB (Apache-2.0; the model it is made from is MIT), last in the queue; search and answers work without it. See `eval-results-2026-12-25.md`.
 - **Blocks:** P7 copy, P8 pages, copy twin test.
 
 ### D12. Online (browser-only) assistants
@@ -257,6 +258,11 @@ UI amendment: starter-friendly UI. The main path has no difficult coding and no 
 - **Answer:** Recommended off unless later approved.
 - **Recorded:** Off by default. If later approved, opt-in only, with the disclosure dialog and privacy-page text. Advanced model selection is local models first.
 - **Blocks:** P5, P8 privacy copy.
+
+### D37. Languages (30 December 2026)
+- **Answer:** "also add Spanish, German and French and Portuguese".
+- **Recorded:** The app speaks six languages: English, Greek, Spanish, German, French and Portuguese (interface, help, installer, license note, search, answers, checks, samples). Portuguese is in Brazilian spelling, with the word a reader in Portugal also uses where there is a choice. Transcripts in other languages can be added, but search and answers in them are not tested. An answer comes in the language of the question. A few keywords that do not tell their language ("tirada larga de 32 kilómetros") are answered in the language of the talk they match, else in the language of the app.
+- **Blocks:** a native reader for each of the four new languages before launch, next to the Greek review (D24).
 
 ## What this recording does not do
 

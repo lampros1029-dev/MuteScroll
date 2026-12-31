@@ -3,6 +3,7 @@
 //! dedup (`msd-index`), copied to `sources\<id>.json` (canonical schema v1, the rebuild source) and
 //! logged. Keyword search works at once; the embed worker is woken for vectors.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use msd_index::{chunk_transcript, UpsertVerdict};
@@ -59,7 +60,7 @@ impl Engine {
     /// (`&mut self` is kept so existing callers compile unchanged.)
     pub fn import_bytes(&mut self, file_name: &str, bytes: &[u8]) -> Result<IngestReport, String> {
         let outcome = ingest_bytes(file_name, bytes)?;
-        let (item, report) = self.index_outcome(file_name, outcome, None);
+        let (item, report) = self.index_outcome(file_name, outcome, None, None);
         match item.verdict.as_str() {
             "rejected" => Err(item
                 .reason
@@ -75,6 +76,17 @@ impl Engine {
         bytes: &[u8],
         library: Option<&str>,
     ) -> ImportItem {
+        self.import_file_as(file_name, bytes, library, None)
+    }
+
+    /// [`Self::import_file_bytes`] for a talk that had `own_id` where its backup was made.
+    pub(crate) fn import_file_as(
+        &self,
+        file_name: &str,
+        bytes: &[u8],
+        library: Option<&str>,
+        own_id: Option<&str>,
+    ) -> ImportItem {
         let name = base_name(file_name);
         if looks_like_zip(bytes) && name.to_ascii_lowercase().ends_with(".zip") {
             return rejected(
@@ -83,7 +95,7 @@ impl Engine {
             );
         }
         match ingest_bytes(&name, bytes) {
-            Ok(outcome) => self.index_outcome(&name, outcome, library).0,
+            Ok(outcome) => self.index_outcome(&name, outcome, library, own_id).0,
             Err(reason) => {
                 self.log(
                     &name,
@@ -103,7 +115,7 @@ impl Engine {
         library: Option<&str>,
     ) -> ImportItem {
         match ingest_paste(text, title) {
-            Ok(outcome) => self.index_outcome("paste", outcome, library).0,
+            Ok(outcome) => self.index_outcome("paste", outcome, library, None).0,
             Err(reason) => rejected("paste", reason),
         }
     }
@@ -223,6 +235,7 @@ impl Engine {
         file: &str,
         outcome: IngestOutcome,
         library: Option<&str>,
+        own_id: Option<&str>,
     ) -> (ImportItem, Option<IngestReport>) {
         let IngestOutcome {
             transcript,
@@ -253,7 +266,7 @@ impl Engine {
             return (rejected(file, reason), Some(report));
         }
         let upsert = match self.store() {
-            Ok(mut store) => store.upsert_detailed(transcript, library),
+            Ok(mut store) => store.upsert_as(transcript, library, true, own_id),
             Err(err) => Err(err),
         };
         let outcome = match upsert {
@@ -373,12 +386,13 @@ impl Engine {
         }
     }
 
-    /// Rebuild the corpus from `sources\` (repair, or after a failed migration).
-    pub fn rebuild_from_sources(&self) -> Result<usize, String> {
+    /// Rebuild the corpus from `sources\` (repair, or after a failed migration). Returns the id
+    /// in each file's name with the id the talk has in the library now (nearly always the same).
+    pub fn rebuild_from_sources(&self) -> Result<HashMap<String, String>, String> {
+        let mut ids = HashMap::new();
         let Some(dir) = self.sources_dir().map(Path::to_path_buf) else {
-            return Ok(0);
+            return Ok(ids);
         };
-        let mut count = 0;
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
             .map_err(|err| err.to_string())?
             .flatten()
@@ -391,19 +405,21 @@ impl Engine {
             let Ok(transcript) = serde_json::from_slice::<CanonicalTranscript>(&bytes) else {
                 continue;
             };
-            let mut store = self.store()?;
-            // Sources were kept apart on purpose: no near-duplicate merge on a rebuild.
-            store.upsert_checked(transcript, None, false)?;
-            count += 1;
+            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let (now, removed) = self.store()?.restore_source(id, transcript)?;
+            self.shared.forget_chunks(&removed);
+            ids.insert(id.to_string(), now);
         }
         self.shared.refresh_chunk_total();
         self.invalidate_query_cache();
         self.shared.signal.wake();
-        Ok(count)
+        Ok(ids)
     }
 
     pub fn transcript_count(&self) -> usize {
-        self.store()
+        self.read()
             .ok()
             .and_then(|store| store.transcript_count().ok())
             .unwrap_or(0)
@@ -453,6 +469,145 @@ mod tests {
 
     fn fixtures() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../msd-ingest/tests/fixtures/exports")
+    }
+
+    /// A talk without a job id or link, in a library kept from assistants, whose words have
+    /// another hash once its language is right ("10.000" is one number in Spanish).
+    #[test]
+    fn a_rebuild_corrects_the_language_and_keeps_the_talk_private() {
+        let dir = std::env::temp_dir().join(format!("msd-relabel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = || EngineOptions {
+            embedder: Arc::new(|| None),
+            reranker: Arc::new(|| None),
+            embed_worker: false,
+            ..Default::default()
+        };
+        let mut old = msd_ingest::ingest_bytes(
+            "precios.txt",
+            "[00:01] Hemos decidido subir los precios a 10.000 euros en marzo.\n\
+             [00:06] El equipo de soporte tiene que contestar en un día.\n\
+             [00:12] Los clientes que ya pagan se quedan con su precio.\n"
+                .as_bytes(),
+        )
+        .unwrap()
+        .transcript;
+        assert_eq!(old.language.as_deref(), Some("es"));
+        old.language = Some("en".into());
+
+        let engine = Engine::open_with(&dir, options()).unwrap();
+        let id = engine.store().unwrap().upsert(old.clone()).unwrap().id;
+        engine.write_source(&id, &old).unwrap();
+        let private = engine.create_library("Work", None, false).unwrap();
+        engine.add_to_library(&private.id, &id).unwrap();
+
+        let check = |engine: &Engine| {
+            let ids = engine.rebuild_from_sources().unwrap();
+            assert_eq!(ids, HashMap::from([(id.clone(), id.clone())]));
+            let stored = engine.stored_transcripts();
+            assert_eq!(stored.len(), 1, "no second copy");
+            assert_eq!(stored[0].language.as_deref(), Some("es"));
+        };
+        check(&engine);
+        let libraries = engine.store().unwrap().libraries_of(&id).unwrap();
+        assert!(libraries.contains(&private.id));
+        drop(engine);
+
+        // The same from the files alone, after the library was damaged.
+        for name in ["corpus.sqlite", "corpus.sqlite-wal", "corpus.sqlite-shm"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        let engine = Engine::open_with(&dir, options()).unwrap();
+        assert_eq!(engine.transcript_count(), 0);
+        check(&engine);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_paragraph_keeps_its_words_when_the_language_is_corrected() {
+        // Auto captions pasted as one block, without a full stop, in version 0.1.0.
+        let mut old = msd_ingest::ingest_paste(
+            &(0..400)
+                .map(|n| format!("y luego el equipo número {n} decidió que los precios de la casa"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            Some("Precios"),
+        )
+        .unwrap()
+        .transcript;
+        assert_eq!(old.language.as_deref(), Some("es"));
+        old.language = Some("en".into());
+        let dir = std::env::temp_dir().join(format!("msd-recut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::open_with(
+            &dir,
+            EngineOptions {
+                embedder: Arc::new(|| None),
+                reranker: Arc::new(|| None),
+                embed_worker: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = engine.store().unwrap().upsert(old.clone()).unwrap().id;
+        engine.write_source(&id, &old).unwrap();
+
+        engine.rebuild_from_sources().unwrap();
+        let parts = engine.all_chunks(&id).unwrap();
+        assert!(parts.len() > 5);
+        for (n, part) in parts.iter().enumerate() {
+            assert!(part.text.len() > 100, "passage {n} is empty");
+        }
+        let hits = engine.search("equipo 250").results;
+        let passage = engine
+            .get_passage(&hits[0].id, crate::engine::PassageWindow::default())
+            .unwrap();
+        assert!(passage.text.contains("número 250 "), "{}", passage.text);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_above_the_first_time_is_cited_as_a_line_without_one() {
+        let engine = engine();
+        let item = engine.import_file_bytes(
+            "meeting-notes.md",
+            b"# Weekly meeting\n\nWe agreed on the plan.\n\nThe budget is 3.2 million. It starts in May.\n\n\
+              [10:30] Call with Ann about the contract.\n\n[10:40] Ann signs on Friday.\n",
+            None,
+        );
+        assert_eq!(item.verdict, "imported", "{:?}", item.reason);
+        let hit = &engine.search("budget million").results[0];
+        assert!(hit.text.contains("3.2 million"));
+        assert_eq!(hit.start_ms, None);
+        assert!(hit.timestamp.contains("no timestamp"), "{}", hit.timestamp);
+        for window in [
+            crate::engine::PassageWindow::default(),
+            crate::engine::PassageWindow {
+                token_budget: 0,
+                ..Default::default()
+            },
+        ] {
+            let passage = engine.get_passage(&hit.id, window).unwrap();
+            assert_eq!(passage.start_ms, None, "{}", passage.text);
+            assert!(passage.text.contains("3.2 million"));
+            assert!(!passage.text.contains("Ann"));
+        }
+        // Both parts in one answer: two sources, each with its own place.
+        let context = engine
+            .retrieve_for_answer("budget million contract Ann", &Default::default())
+            .unwrap();
+        for source in &context.sources {
+            assert_eq!(
+                source.start_ms.is_some(),
+                source.text.contains("Ann"),
+                "{}",
+                source.text
+            );
+        }
+        let call = &engine.search("contract with Ann").results[0];
+        assert_eq!(call.start_ms, Some(630_000));
     }
 
     #[test]

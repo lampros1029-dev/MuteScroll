@@ -4,9 +4,20 @@ import { copyEl as el } from "../copy/el";
 import { toCitation } from "../ipc/adapters";
 import type { ChatbotProfile, Library } from "../ipc/bindings";
 import { CORE_TEXT } from "../ipc/core-text";
+import { LANGUAGE_CODES } from "../languages";
+import { catalogs } from "../copy";
 import { localizeDefaultLibrary } from "./library";
 import { answerReadiness, moreLines } from "./screens/Ask";
-import { CORE_DEFAULT_STARTERS, DEFAULT_CHATBOT, localizeChatbot, startersFor } from "./screens/Chatbot";
+import {
+  CORE_DEFAULT_DESCRIPTION,
+  CORE_DEFAULT_NAME,
+  CORE_DEFAULT_STARTERS,
+  DEFAULT_CHATBOT,
+  keepCoreDefaults,
+  localizeChatbot,
+  profileForSave,
+  startersFor,
+} from "./screens/Chatbot";
 import { folderNameFor, headerLine, sourceAddress } from "./screens/Components";
 import { runtimeProblemText } from "./screens/Repair";
 import { healthFrom } from "./screens/Splash";
@@ -113,8 +124,9 @@ describe("Ask without an answer model (R2-06)", () => {
   });
 
   it("the mock answers with the core's own sentences", () => {
-    expect(CORE_TEXT.noModelEn).not.toMatch(/getting ready/);
-    expect(CORE_TEXT.refusalEl).toMatch(/[\u0370-\u03ff]/);
+    expect(CORE_TEXT.noModel.en).not.toMatch(/getting ready/);
+    expect(CORE_TEXT.refusal.el).toMatch(/[\u0370-\u03ff]/);
+    expect(Object.keys(CORE_TEXT.refusal)).toEqual([...LANGUAGE_CODES]);
   });
 });
 
@@ -152,6 +164,25 @@ describe("the default chat profile and library in Greek (R2-02, R2-08)", () => {
     expect(shown.starters).toEqual(["Own question?"]);
     const other: ChatbotProfile = { ...DEFAULT_CHATBOT, id: "chatbot-2", name: "Ask my transcripts" };
     expect(localizeChatbot(other, el, []).name).toBe("Ask my transcripts");
+  });
+
+  it.each(LANGUAGE_CODES)("saves only what the person changed, so the rest follows the language (%s)", (code) => {
+    const shown = localizeChatbot(DEFAULT_CHATBOT, catalogs[code], ["Μάθημα 1", "Pricing talk"]);
+    // The editor pads the starters to four fields.
+    const save = (profile: ChatbotProfile, starters: string[]) =>
+      keepCoreDefaults(profileForSave(profile, [...starters, ""]), shown);
+    expect(save({ ...shown, length: "short" }, shown.starters)).toMatchObject({
+      name: CORE_DEFAULT_NAME,
+      description: CORE_DEFAULT_DESCRIPTION,
+      starters: CORE_DEFAULT_STARTERS,
+      length: "short",
+    });
+    const renamed = save({ ...shown, name: "My helper" }, ["Own question?", ...shown.starters.slice(1)]);
+    expect(renamed.name).toBe("My helper");
+    expect(renamed.description).toBe(CORE_DEFAULT_DESCRIPTION);
+    expect(renamed.starters).toEqual(["Own question?", shown.starters[1]]);
+    const other: ChatbotProfile = { ...shown, id: "chatbot-2" };
+    expect(keepCoreDefaults(other, shown)).toBe(other);
   });
 
   it("names the built-in library in Greek until it is renamed", () => {

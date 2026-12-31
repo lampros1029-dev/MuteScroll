@@ -13,7 +13,7 @@ impl Default for Flags {
     fn default() -> Self {
         Self {
             oauth_import: false,
-            reranker: false,
+            reranker: true,
             gpu_backend: true,
             local_http: false,
             auto_update: true,

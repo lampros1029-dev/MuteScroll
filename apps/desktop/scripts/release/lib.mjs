@@ -9,6 +9,19 @@ export const DESKTOP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.u
 export const TARGET_TRIPLE = "x86_64-pc-windows-msvc";
 export const BRIDGE_STEM = "mutescroll-desktop-mcp";
 
+/**
+ * The installer's languages, in the order of ui/src/languages.ts. `nsis` is the NSIS name
+ * (tauri.conf.json `languages`, installer/lang/<nsis>.nsh) and `id` its ${LANG_*} constant.
+ */
+export const INSTALLER_LANGUAGES = [
+  { code: "en", nsis: "English", id: "ENGLISH" },
+  { code: "el", nsis: "Greek", id: "GREEK" },
+  { code: "es", nsis: "Spanish", id: "SPANISH" },
+  { code: "de", nsis: "German", id: "GERMAN" },
+  { code: "fr", nsis: "French", id: "FRENCH" },
+  { code: "pt", nsis: "PortugueseBR", id: "PORTUGUESEBR" },
+];
+
 // ---------------------------------------------------------------------------
 // Minimal TOML reader: enough for resources/components.toml and the [package]
 // table of published Cargo.toml files (strings, integers, booleans, arrays of

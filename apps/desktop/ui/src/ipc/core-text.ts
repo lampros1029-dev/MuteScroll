@@ -3,8 +3,20 @@
 // The browser preview's mock answers with these, so the UI tests see what the real core sends.
 export const CORE_TEXT = {
   noMatchNote: "No passage in these libraries matched closely. Tell the user their transcripts do not appear to cover this.",
-  refusalEn: "Your transcripts don't cover this.",
-  refusalEl: "Οι απομαγνητοφωνήσεις σου δεν καλύπτουν αυτό το θέμα.",
-  noModelEn: "The answer model is not ready on this PC yet. Search works now.",
-  noModelEl: "Το μοντέλο απαντήσεων δεν είναι ακόμη έτοιμο σε αυτόν τον υπολογιστή. Η αναζήτηση λειτουργεί ήδη.",
+  refusal: {
+    en: "Your transcripts don't cover this.",
+    el: "Οι απομαγνητοφωνήσεις σου δεν καλύπτουν αυτό το θέμα.",
+    es: "Tus transcripciones no hablan de esto.",
+    de: "Dazu steht nichts in deinen Transkripten.",
+    fr: "Vos transcriptions n'en parlent pas.",
+    pt: "Suas transcrições não falam sobre isso.",
+  },
+  noModel: {
+    en: "The answer model is not ready on this PC yet. Search works now.",
+    el: "Το μοντέλο απαντήσεων δεν είναι ακόμη έτοιμο σε αυτόν τον υπολογιστή. Η αναζήτηση λειτουργεί ήδη.",
+    es: "El modelo de respuestas aún no está listo en este PC. Ya puedes buscar.",
+    de: "Das Antwortmodell ist auf diesem PC noch nicht bereit. Die Suche funktioniert schon.",
+    fr: "Le modèle d'IA n'est pas encore prêt sur ce PC. La recherche fonctionne déjà.",
+    pt: "O modelo de respostas ainda não está pronto neste PC. Você já pode pesquisar.",
+  },
 } as const;

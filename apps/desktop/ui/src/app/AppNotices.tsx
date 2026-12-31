@@ -3,13 +3,13 @@
  * self-test found (an old WebView2 Runtime, a full drive, an assistant entry that needs repair,
  * an answer engine Windows blocked), the integrity notice ("Rebuilding search for your
  * libraries", or the date of the backup the catalog came back from) and the result of a data
- * folder move. Each is the UI's own English or Greek sentence for the core's kind.
+ * folder move. Each is the UI's own sentence, in the UI language, for the core's kind.
  */
 import { useEffect, useState } from "react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { VStack } from "@astryxdesign/core/Stack";
-import { catalogs, fill, localeOf, plural, useCopy, type Copy } from "../copy";
+import { fill, languageOf, localeOf, plural, useCopy, type Copy, type Language } from "../copy";
 import { kindText } from "../copy/kinds";
 import type { AppNotices as Notices, MoveResult, StartCheck, StartReport } from "../ipc/bindings";
 import { invokeOptional } from "../ipc/client";
@@ -46,7 +46,7 @@ export function moveResultText(result: MoveResult, copy: Copy): { ok: boolean; t
 }
 
 /** "2026-12-24" as a long date in the UI language ("24 December 2026", "24 Δεκεμβρίου 2026"). */
-export function backupDate(raw: string | null | undefined, language: "en" | "el"): string {
+export function backupDate(raw: string | null | undefined, language: Language): string {
   const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw ?? "");
   if (!match) {
     return raw ?? "?";
@@ -59,8 +59,7 @@ export function integrityText(notice: Notices["integrity"], copy: Copy): string 
   if (!notice) {
     return null;
   }
-  const language = copy === catalogs.el ? "el" : "en";
-  return kindText(copy, "integrity", notice.kind, { date: backupDate(notice.backup_date, language) });
+  return kindText(copy, "integrity", notice.kind, { date: backupDate(notice.backup_date, languageOf(copy)) });
 }
 
 /** Read once per start and shared by every mount (the move result is handed out once by the core). */

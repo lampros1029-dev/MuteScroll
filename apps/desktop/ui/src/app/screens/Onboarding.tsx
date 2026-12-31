@@ -14,7 +14,6 @@ import { Link } from "@astryxdesign/core/Link";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { RadioList, RadioListItem } from "@astryxdesign/core/RadioList";
-import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { Skeleton } from "@astryxdesign/core/Skeleton";
 import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { Step, Stepper } from "@astryxdesign/core/Stepper";
@@ -22,10 +21,12 @@ import { Heading, Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { toSearchResponse, toSegments } from "../../ipc/adapters";
 import type { SearchResponse, Transcript } from "../../ipc/bindings";
+import { pluralForm } from "../../copy";
 import { inTauri, invokeCommand } from "../../ipc/client";
 import { MeteredPrompt } from "./Components";
+import { LanguagePicker } from "../LanguagePicker";
 import { useLibrary } from "../library";
-import { setupStarted } from "../shell/components-model";
+import { downloadMeter } from "../shell/components-model";
 import { useComponents } from "../shell/components-store";
 import { formatBytes } from "../shell/format";
 import {
@@ -40,7 +41,7 @@ import { MuteScrollMark } from "../shell/icons";
 import { PaperSheet, StageScreen } from "../shell/stage";
 import { fill, useShellStrings, type ShellStrings } from "../shell/strings";
 import { suggestedSearches } from "../shell/suggest";
-import { saveLanguage, useUiLanguage, type UiLanguage } from "../theme";
+import { useUiLanguage } from "../theme";
 
 /** Where onboarding hands over: Search, Home, or the Reader at a found line. */
 export type OnboardingExit = "search" | "home" | "reader";
@@ -119,7 +120,7 @@ function AskStep({ onOpen }: AskStepProps) {
       return;
     }
     const timer = window.setTimeout(() => {
-      void invokeCommand<unknown>("search_query", { query: text, limit: FIRST_RESULTS })
+      void invokeCommand<unknown>("search_query", { query: text, limit: FIRST_RESULTS, rerank: false })
         .then((raw) => {
           if (current === ticket.current) {
             setResponse(toSearchResponse(raw));
@@ -325,14 +326,6 @@ export function Onboarding({ onDone }: OnboardingProps) {
   const effectiveChoice: SetupChoice = choice ?? (probe ? defaultChoice(probe) : "recommended");
   const plans = useMemo(() => setupPlans(rows), [rows]);
   const card = probe ? hardwareCard(probe, rows, effectiveChoice, s, language) : null;
-  const started = setupStarted(rows);
-
-  function chooseLanguage(value: string) {
-    if (value === "en" || value === "el") {
-      saveLanguage(value as UiLanguage);
-      void invokeCommand("settings_set", { language: value }).catch(() => undefined);
-    }
-  }
 
   async function start() {
     setStarting(true);
@@ -384,10 +377,7 @@ export function Onboarding({ onDone }: OnboardingProps) {
               <Text color="secondary">{s.promise}</Text>
             </VStack>
           </StackItem>
-          <SegmentedControl label={s.obLanguage} value={language} onChange={chooseLanguage}>
-            <SegmentedControlItem value="en" label="English" />
-            <SegmentedControlItem value="el" label="Ελληνικά" />
-          </SegmentedControl>
+          <LanguagePicker label={s.obLanguage} isLabelHidden />
         </HStack>
 
         <PaperSheet>
@@ -563,11 +553,10 @@ export function Onboarding({ onDone }: OnboardingProps) {
                 {hasTranscripts ? (
                   <Banner
                     status="success"
-                    title={
-                      transcripts.length === 1
-                        ? s.obAddedOne
-                        : fill(s.obAddedMany, { n: transcripts.length })
-                    }
+                    title={fill(
+                      pluralForm(transcripts.length, language) === "one" ? s.obAddedOne : s.obAddedMany,
+                      { n: transcripts.length },
+                    )}
                   />
                 ) : null}
                 <Text type="supporting" color="secondary">
@@ -633,7 +622,7 @@ export function Onboarding({ onDone }: OnboardingProps) {
           </VStack>
         </PaperSheet>
 
-        {started && summary.total > 0 && !summary.allReady ? (
+        {summary.total > 0 && downloadMeter(rows, summary, s) !== null ? (
           <ProgressBar
             label={fill(s.obDownloading, {
               received: sizeOf(summary.received),

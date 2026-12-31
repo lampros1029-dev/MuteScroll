@@ -6,10 +6,11 @@
 //! Retrieval is the caller's job (the engine's `answer_sources`), so this crate stays free of
 //! the index and can be tested with a fake model.
 
+use msd_types::texts::{fill, texts};
 use std::sync::Arc;
 
 use msd_types::api::{AnswerBadge, AnswerContext, AnswerSource, ChatDone};
-use msd_types::{ChatMessage, ChatModel, ChatRole, GenParams};
+use msd_types::{ChatMessage, ChatModel, ChatRole, Embedder, GenParams};
 
 use crate::budget::{answer_tokens, sources_budget, Overhead, Tier};
 use crate::cancel::CancelToken;
@@ -42,6 +43,20 @@ pub struct AnswerRequest {
     /// Limits override (tests); `None` → the tier's first-token and total limits.
     pub limits: Option<Limits>,
     pub conversation_id: Option<String>,
+    /// Language of the app, for a question whose words do not tell theirs.
+    pub app_language: Lang,
+    /// The search model, to find the cited line of a passage in another language.
+    pub search_model: Option<SearchModel>,
+}
+
+/// The embedder of this PC, when it runs.
+#[derive(Clone)]
+pub struct SearchModel(pub Arc<dyn Embedder>);
+
+impl std::fmt::Debug for SearchModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SearchModel")
+    }
 }
 
 impl AnswerRequest {
@@ -55,6 +70,8 @@ impl AnswerRequest {
             pp_tps: None,
             limits: None,
             conversation_id: None,
+            app_language: Lang::En,
+            search_model: None,
         }
     }
 }
@@ -98,13 +115,12 @@ pub enum Event<'a> {
 }
 
 pub(crate) fn status_text(kind: &str, lang: Lang, count: usize) -> String {
-    match (kind, lang) {
-        ("reading", Lang::En) => format!("Reading {count} passages"),
-        ("reading", Lang::El) => format!("Διαβάζω {count} αποσπάσματα"),
-        ("slow", Lang::En) => "Still reading the sources on this PC".into(),
-        ("slow", Lang::El) => "Διαβάζω ακόμη τις πηγές σε αυτόν τον υπολογιστή".into(),
-        ("queued", Lang::En) => "Waiting for the previous answer to finish.".into(),
-        ("queued", Lang::El) => "Περιμένει να τελειώσει η προηγούμενη απάντηση.".into(),
+    let own = texts(lang);
+    match kind {
+        "reading" => fill(own.reading, &[("count", &count.to_string())]),
+        "slow" => own.still_reading.into(),
+        "loading" => own.loading_model.into(),
+        "queued" => own.queued.into(),
         _ => String::new(),
     }
 }
@@ -112,47 +128,32 @@ pub(crate) fn status_text(kind: &str, lang: Lang, count: usize) -> String {
 /// No answer model is ready. True whether it is downloading, paused, failed or not downloaded
 /// (the app's Ask screen replaces it with the download state and its buttons).
 pub fn no_model_text(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "The answer model is not ready on this PC yet. Search works now.",
-        Lang::El => "Το μοντέλο απαντήσεων δεν είναι ακόμη έτοιμο σε αυτόν τον υπολογιστή. Η αναζήτηση λειτουργεί ήδη.",
-    }
+    texts(lang).no_model
 }
 
 pub fn empty_question_text(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "Ask a question about your transcripts.",
-        Lang::El => "Κάνε μια ερώτηση για τις απομαγνητοφωνήσεις σου.",
-    }
+    texts(lang).empty_question
 }
 
 pub(crate) fn timeout_text(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "The answer took too long on this PC. Try the smaller model.",
-        Lang::El => {
-            "Η απάντηση άργησε πολύ σε αυτόν τον υπολογιστή. Δοκίμασε το μικρότερο μοντέλο."
-        }
-    }
+    texts(lang).timeout
+}
+
+/// The model did not finish loading in time. It goes on loading for the next question.
+pub(crate) fn load_timeout_text(lang: Lang) -> &'static str {
+    texts(lang).load_timeout
 }
 
 pub(crate) fn failed_text(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "The answer stopped. Restarting the model…",
-        Lang::El => "Η απάντηση σταμάτησε. Το μοντέλο επανεκκινείται…",
-    }
+    texts(lang).failed
 }
 
 pub(crate) fn stopped_text(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "Stopped",
-        Lang::El => "Σταμάτησε",
-    }
+    texts(lang).stopped
 }
 
 fn low_confidence_text(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "Low confidence: these passages only partly match.",
-        Lang::El => "Χαμηλή βεβαιότητα: αυτά τα αποσπάσματα ταιριάζουν μόνο εν μέρει.",
-    }
+    texts(lang).low_confidence
 }
 
 pub(crate) fn badge(kind: &str, detail: &str) -> AnswerBadge {
@@ -302,7 +303,12 @@ fn answer_inner(
     on_event: &mut dyn FnMut(Event<'_>),
 ) -> ChatDone {
     let profile = req.profile.clone().normalized();
-    let lang = lang::resolve(&profile.language, &req.question);
+    let lang = lang::resolve_with(
+        &profile.language,
+        &req.question,
+        req.app_language,
+        &retrieval.sources,
+    );
     let question = req.question.trim();
     if question.is_empty() {
         let mut done = base_done(req, lang, Confidence::None);
@@ -387,6 +393,7 @@ fn answer_inner(
         .limits
         .unwrap_or_else(|| Limits::for_seconds(budget.first_token_limit_s, budget.total_limit_s));
     let slow = status_text("slow", lang, 0);
+    let loading = status_text("loading", lang, 0);
     let model_id = model.model_id();
     let result = stream_cancellable(
         Arc::clone(&model),
@@ -394,14 +401,19 @@ fn answer_inner(
         params,
         cancel,
         &limits,
-        &mut |event| match event {
-            StreamEvent::Delta(text) => on_event(Event::Delta(text)),
-            StreamEvent::Slow => on_event(Event::Status {
-                kind: "slow",
-                text: &slow,
+        &mut |event| {
+            let (kind, text) = match event {
+                StreamEvent::Delta(text) => return on_event(Event::Delta(text)),
+                StreamEvent::Loading => ("loading", &loading),
+                StreamEvent::Reading => ("reading", &reading),
+                StreamEvent::Slow => ("slow", &slow),
+            };
+            on_event(Event::Status {
+                kind,
+                text,
                 done: None,
                 total: None,
-            }),
+            });
         },
     );
 
@@ -422,6 +434,10 @@ fn answer_inner(
                 StopReason::User => {
                     done.status = "stopped".into();
                     done.badges.push(badge("stopped", stopped_text(lang)));
+                }
+                StopReason::LoadTimeout => {
+                    done.status = "timeout".into();
+                    done.badges.push(badge("timeout", load_timeout_text(lang)));
                 }
                 StopReason::FirstTokenTimeout | StopReason::TotalTimeout => {
                     done.status = "timeout".into();
@@ -445,11 +461,26 @@ fn answer_inner(
     if done.status == "refused" {
         done.closest = renumber(&packed, 3);
     }
+    // Only the source numbers, and only where another passage clearly holds the sentence.
+    done.text = crate::cite::repoint(&done.text, &packed, lang);
     done.cited = cited_sources(&done.text, packed.len());
     done.badges.extend(verify_answer(&done.text, &packed, lang));
     // Quote and open each cited source at the line the answer used, not the window's start.
     if done.status != "refused" {
         crate::focus::focus_cited_for(&req.question, &done.text, &mut done.sources, &done.cited);
+        // Not after a Stop or a time limit: the person is not made to wait again.
+        let search_model = req.search_model.as_ref();
+        if let Some(SearchModel(model)) = search_model.filter(|_| done.status == "answered") {
+            crate::focus::focus_by_meaning(
+                &req.question,
+                &done.text,
+                &mut done.sources,
+                &done.cited,
+                lang,
+                model,
+                cancel,
+            );
+        }
     }
     if low_confidence && done.status == "answered" {
         done.badges
@@ -459,19 +490,13 @@ fn answer_inner(
 }
 
 pub(crate) fn truncated_text(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "This answer reached the length limit on this PC and may be cut short.",
-        Lang::El => {
-            "Η απάντηση έφτασε το όριο μήκους σε αυτόν τον υπολογιστή και μπορεί να έχει κοπεί."
-        }
-    }
+    texts(lang).truncated
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fake::FakeChatModel;
-    use crate::prompt::{REFUSAL_EL, REFUSAL_EN};
     use std::time::Duration;
 
     fn src(text: &str) -> AnswerSource {
@@ -569,14 +594,14 @@ mod tests {
             Some(model.clone()),
         );
         assert_eq!(done.status, "refused");
-        assert_eq!(done.text, REFUSAL_EN);
+        assert_eq!(done.text, refusal(Lang::En));
         assert_eq!(model.call_count(), 0);
         assert!(streamed.is_empty());
         assert_eq!(done.closest.len(), 1);
         assert!(done.label.is_empty());
         let req = AnswerRequest::new("r3", "Τι καιρό θα κάνει;", Profile::default());
         let (done, _, _) = run(&req, Retrieval::default(), Some(model.clone()));
-        assert_eq!(done.text, REFUSAL_EL);
+        assert_eq!(done.text, refusal(Lang::El));
         assert_eq!(done.language, "el");
         assert_eq!(model.call_count(), 0);
     }
@@ -621,7 +646,10 @@ mod tests {
         );
         let (done, _, _) = run(
             &req,
-            retrieval(&["The price is 20 euros and seats grew 3.5%."]),
+            retrieval(&[
+                "The price is 20 euros and seats grew 3.5%.",
+                "What did they say about the price? Nothing new.",
+            ]),
             Some(model),
         );
         assert_eq!(done.text, "They charge 25 euros [1]. Seats grew 3,5% [4].");
@@ -718,7 +746,7 @@ mod tests {
 
     #[test]
     fn model_refusal_and_failures_render_as_refusal_and_failure() {
-        let model = Arc::new(FakeChatModel::new("m", 4096).with_replies([REFUSAL_EN]));
+        let model = Arc::new(FakeChatModel::new("m", 4096).with_replies([refusal(Lang::En)]));
         let req = AnswerRequest::new(
             "r",
             "What did they say about the price?",
@@ -826,12 +854,12 @@ mod tests {
         // The whole reply was the refusal (curly apostrophe): the refusal UI, with passages.
         let (done, _, _) = run(&req, sources(), Some(model.clone()));
         assert_eq!(done.status, "refused");
-        assert_eq!(done.text, REFUSAL_EN);
+        assert_eq!(done.text, refusal(Lang::En));
         assert_eq!(done.closest.len(), 1);
         // A Greek refusal to an English question is a refusal too.
         let (done, _, _) = run(&req, sources(), Some(model.clone()));
         assert_eq!(done.status, "refused");
-        assert_eq!(done.text, REFUSAL_EN);
+        assert_eq!(done.text, refusal(Lang::En));
         assert_eq!(model.call_count(), 3);
     }
 

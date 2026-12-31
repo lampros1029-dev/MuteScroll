@@ -17,6 +17,13 @@ pub fn transcript_id(identity_key: &str) -> String {
     format!("tr_{}", hex_prefix(&digest, 16))
 }
 
+/// Whether `text` is an id [`transcript_id`] makes (the name of a file in `sources\` may be any).
+pub fn is_transcript_id(text: &str) -> bool {
+    text.strip_prefix("tr_").is_some_and(|hex| {
+        hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 pub fn content_sha(normalized_text: &str) -> String {
     let digest = Sha256::digest(normalized_text.as_bytes());
     hex_prefix(&digest, 64)

@@ -10,6 +10,8 @@
 //! connection; Settings' `ask_on_metered` turns the question off. `components_network` tells the
 //! UI what the connection costs before anything downloads.
 
+use msd_types::texts::{kind_text, texts};
+use msd_types::Lang;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -21,7 +23,8 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::headless::{self, BusyGuard};
 use crate::setup::{
-    current_settings, data_root, models_dir_override, persist_settings, AppSettings, MAIN_WINDOW,
+    change_settings, current_settings, data_root, models_dir_override, ui_lang, ui_texts,
+    AppSettings, MAIN_WINDOW,
 };
 
 pub const PROGRESS_EVENT: &str = "components://progress";
@@ -82,10 +85,11 @@ pub fn net_config_from(settings: &AppSettings) -> NetConfig {
     }
 }
 
-/// Rows a switch to offline mode pauses: everything that is fetching or waiting to fetch.
-pub fn rows_to_pause(rows: &[ComponentState]) -> Vec<String> {
+/// Rows a switch to offline mode pauses: everything that is fetching or in the queue. A file
+/// nobody asked for also says `queued`; pausing it would make it download later.
+pub fn rows_to_pause(rows: &[ComponentState], pending: &dyn Fn(&str) -> bool) -> Vec<String> {
     rows.iter()
-        .filter(|row| matches!(row.status.as_str(), "downloading" | "queued"))
+        .filter(|row| row.status == "downloading" || (row.status == "queued" && pending(&row.id)))
         .map(|row| row.id.clone())
         .collect()
 }
@@ -115,7 +119,7 @@ pub fn refresh_net_with(went_offline: bool, went_online: bool) {
     manager.set_net(net_config());
     let mut paused = OFFLINE_PAUSED.lock().unwrap_or_else(|e| e.into_inner());
     if went_offline {
-        for id in rows_to_pause(&manager.list()) {
+        for id in rows_to_pause(&manager.list(), &|id| manager.is_pending(id)) {
             match manager.pause(&id) {
                 Ok(_) => {
                     if !paused.contains(&id) {
@@ -179,10 +183,6 @@ pub fn install_runtime_hooks() {
     });
 }
 
-fn el() -> bool {
-    current_settings().language == "el"
-}
-
 /// A native folder picker (the webview has no dialog API). `None` when the person cancels.
 fn pick_folder(app: &AppHandle, title: &str) -> Option<PathBuf> {
     let mut dialog = app.dialog().file().set_title(title);
@@ -194,23 +194,12 @@ fn pick_folder(app: &AppHandle, title: &str) -> Option<PathBuf> {
 
 /// A native file picker for a model (`.gguf`) or the runtime (`.zip`).
 fn pick_component_file(app: &AppHandle) -> Option<PathBuf> {
-    let el = el();
+    let own = ui_texts();
     let mut dialog = app
         .dialog()
         .file()
-        .set_title(if el {
-            "Διάλεξε ένα αρχείο μοντέλου ή μηχανής εκτέλεσης"
-        } else {
-            "Choose a model or runtime file"
-        })
-        .add_filter(
-            if el {
-                "Μοντέλο ή μηχανή εκτέλεσης (.gguf, .zip)"
-            } else {
-                "Model or runtime (.gguf, .zip)"
-            },
-            &["gguf", "zip"],
-        );
+        .set_title(own.choose_model_file)
+        .add_filter(own.model_file_filter, &["gguf", "zip"]);
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
         dialog = dialog.set_parent(&window);
     }
@@ -230,15 +219,13 @@ fn attach(app: &AppHandle) -> &'static Arc<Manager> {
     ATTACHED.get_or_init(|| {
         let app = app.clone();
         manager.set_listener(Some(Arc::new(move |event: &ComponentProgress| {
-            let running = matches!(
-                event.status.as_str(),
-                "downloading" | "verifying" | "queued"
-            );
+            // What is really in the queue counts, not the row's text: a file that was removed
+            // or never asked for says "queued" as well.
             if let Ok(mut guard) = busy_slot().lock() {
-                if running && guard.is_none() {
-                    *guard = Some(headless::begin("download"));
-                } else if !running && manager_idle() {
+                if !manager.is_busy() {
                     *guard = None;
+                } else if guard.is_none() {
+                    *guard = Some(headless::begin("download"));
                 }
             }
             let _ = app.emit(PROGRESS_EVENT, event.clone());
@@ -247,11 +234,26 @@ fn attach(app: &AppHandle) -> &'static Arc<Manager> {
     manager
 }
 
-fn manager_idle() -> bool {
-    manager()
-        .list()
-        .iter()
-        .all(|row| !matches!(row.status.as_str(), "downloading" | "verifying" | "queued"))
+/// The rows this PC can use. A search-only PC never runs the ranking model, so it is not offered
+/// there; a copy that is on the disk stays listed, so it can be removed.
+fn usable_rows(rows: Vec<ComponentState>, search_only: &dyn Fn() -> bool) -> Vec<ComponentState> {
+    let unused = |row: &ComponentState| {
+        row.role.as_deref() == Some("rerank") && row.received.unwrap_or(0) == 0 && search_only()
+    };
+    rows.into_iter().filter(|row| !unused(row)).collect()
+}
+
+/// The PC's memory and processor decide this, so it is read once.
+fn search_only_pc() -> bool {
+    static SEARCH_ONLY: OnceLock<bool> = OnceLock::new();
+    *SEARCH_ONLY.get_or_init(|| crate::commands::system::probe_now().tier == "t0")
+}
+
+/// The panel's rows: keyword search, then the components this PC can use.
+fn panel_rows(components: Vec<ComponentState>) -> Vec<ComponentState> {
+    let mut rows = vec![search_row()];
+    rows.extend(usable_rows(components, &search_only_pc));
+    rows
 }
 
 /// The built-in keyword search row: always ready, nothing to download.
@@ -283,17 +285,14 @@ fn pick(id: Option<String>) -> String {
         .unwrap_or_else(|| STARTER_ID.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn components_list(app: AppHandle) -> Result<Vec<ComponentState>, String> {
-    let manager = attach(&app);
-    let mut rows = vec![search_row()];
-    rows.extend(manager.list());
-    Ok(rows)
+    Ok(panel_rows(attach(&app).list()))
 }
 
 /// Start (or queue) one download. Without an id, every component that is not ready is queued
 /// (runtime first) and the answer-model row is returned.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn components_start(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
     let manager = attach(&app);
     manager.set_net(net_config());
@@ -301,13 +300,15 @@ pub fn components_start(app: AppHandle, id: Option<String>) -> Result<ComponentS
         Some(id) if id == "search" => Ok(search_row()),
         Some(id) => manager.start(&id),
         None => {
-            manager.start_all();
+            for row in usable_rows(manager.list(), &search_only_pc) {
+                let _ = manager.start(&row.id);
+            }
             manager.get(STARTER_ID)
         }
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn components_pause(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
     let id = pick(id);
     if id == "search" {
@@ -316,7 +317,13 @@ pub fn components_pause(app: AppHandle, id: Option<String>) -> Result<ComponentS
     attach(&app).pause(&id)
 }
 
-#[tauri::command]
+/// "Pause all": what downloads and what waits in the queue, so nothing starts in its place.
+#[tauri::command(async)]
+pub fn components_pause_all(app: AppHandle) -> Result<Vec<ComponentState>, String> {
+    Ok(panel_rows(attach(&app).pause_all()))
+}
+
+#[tauri::command(async)]
 pub fn components_resume(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
     let id = pick(id);
     if id == "search" {
@@ -327,7 +334,7 @@ pub fn components_resume(app: AppHandle, id: Option<String>) -> Result<Component
     manager.resume(&id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn components_cancel(app: AppHandle, id: Option<String>) -> Result<ComponentState, String> {
     let id = pick(id);
     if id == "search" {
@@ -338,13 +345,11 @@ pub fn components_cancel(app: AppHandle, id: Option<String>) -> Result<Component
 
 /// "Download now" on a metered connection: downloads may use it until the connection is
 /// unmetered again (or the app restarts). Starts every row that waited for that.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn components_allow_metered(app: AppHandle) -> Result<Vec<ComponentState>, String> {
     let manager = attach(&app);
     manager.set_net(net_config());
-    let mut rows = vec![search_row()];
-    rows.extend(manager.allow_metered());
-    Ok(rows)
+    Ok(panel_rows(manager.allow_metered()))
 }
 
 /// What the connection costs now, before anything downloads (the onboarding card and the
@@ -404,30 +409,31 @@ pub fn components_move(
     let manager = attach(&app);
     let target = match dir.filter(|d| !d.trim().is_empty()) {
         Some(dir) => PathBuf::from(dir.trim()),
-        None => {
-            let title = if el() {
-                "Πού να μεταφερθούν τα μοντέλα;"
-            } else {
-                "Where should the models go?"
-            };
-            match pick_folder(&app, title) {
-                Some(folder) => folder,
-                None => return row(manager, pick(id)),
-            }
-        }
+        None => match pick_folder(&app, ui_texts().choose_models_folder) {
+            Some(folder) => folder,
+            None => return row(manager, pick(id)),
+        },
     };
-    check_move_target(&target, el())?;
-    check_not_nested(&manager.layout().root, &target, el())?;
+    check_move_target(&target, ui_lang())?;
+    check_not_nested(&manager.layout().root, &target, ui_lang())?;
     msd_runtime::shutdown();
     let moved = manager.move_to(&target);
+    let mut saved = true;
     if moved.is_ok() {
-        let mut next = current_settings();
-        next.models_dir = Some(target.display().to_string());
-        persist_settings(&next)?;
-        crate::setup::reload_settings();
+        (_, _, saved) = change_settings(|current| {
+            Ok(AppSettings {
+                models_dir: Some(target.display().to_string()),
+                ..current.clone()
+            })
+        })?;
     }
     restart_runtime();
     moved?;
+    if !saved {
+        // The files are in the new folder and work until the app closes. The next start looks
+        // in the old one, so this must not pass for done.
+        return Err(kind_text(texts(ui_lang()).library_errors, "save_failed").to_string());
+    }
     row(manager, pick(id))
 }
 
@@ -455,16 +461,11 @@ pub fn components_import_file(
 }
 
 /// A models folder must be an absolute folder on this PC, not OneDrive or a network drive.
-pub fn check_move_target(target: &std::path::Path, el: bool) -> Result<(), String> {
+pub fn check_move_target(target: &std::path::Path, lang: Lang) -> Result<(), String> {
     if !target.is_absolute() {
-        return Err(if el {
-            "Διάλεξε έναν φάκελο σε δίσκο αυτού του υπολογιστή."
-        } else {
-            "Choose a folder on a drive of this PC."
-        }
-        .into());
+        return Err(texts(lang).folder_not_local.into());
     }
-    crate::commands::settings::validate_models_dir(&target.to_string_lossy(), el).map(|_| ())
+    crate::commands::settings::validate_models_dir(&target.to_string_lossy(), lang).map(|_| ())
 }
 
 /// A move target inside the current models folder (or around it) would copy a folder into
@@ -472,19 +473,14 @@ pub fn check_move_target(target: &std::path::Path, el: bool) -> Result<(), Strin
 pub fn check_not_nested(
     current: &std::path::Path,
     target: &std::path::Path,
-    el: bool,
+    lang: Lang,
 ) -> Result<(), String> {
     let (a, b) = (
         msd_components::manager::resolved(current),
         msd_components::manager::resolved(target),
     );
     if a != b && (a.starts_with(&b) || b.starts_with(&a)) {
-        return Err(if el {
-            "Διάλεξε έναν φάκελο έξω από τον τωρινό φάκελο των μοντέλων."
-        } else {
-            "Pick a folder outside the current models folder."
-        }
-        .into());
+        return Err(texts(lang).folder_inside_models.into());
     }
     Ok(())
 }
@@ -501,6 +497,7 @@ fn row(manager: &Arc<Manager>, id: String) -> Result<ComponentState, String> {
 pub fn restart_runtime() {
     let root = data_root();
     let dir = paths::components_dir_in(root, models_dir_override().as_deref());
+    msd_runtime::announce_start();
     if let Err(err) = msd_runtime::start_models_in(root, &dir) {
         tracing::warn!("model servers not restarted: {err}");
     }
@@ -551,8 +548,40 @@ mod tests {
             row("chat", "queued"),
             row("other", "verifying"),
             row("paused", "paused"),
+            // Never asked for: offline mode must not make it start later.
+            row("rerank", "queued"),
         ];
-        assert_eq!(rows_to_pause(&rows), vec!["embed", "chat"]);
+        assert_eq!(
+            rows_to_pause(&rows, &|id| id == "embed" || id == "chat"),
+            vec!["embed", "chat"]
+        );
+    }
+
+    #[test]
+    fn a_search_only_pc_is_not_offered_the_ranking_model() {
+        let row = |id: &str, role: &str, received: u64| ComponentState {
+            id: id.into(),
+            role: Some(role.into()),
+            status: if received > 0 { "ready" } else { "queued" }.into(),
+            received: Some(received),
+            ..search_row()
+        };
+        let ids = |rows: Vec<ComponentState>, search_only: bool| -> Vec<String> {
+            usable_rows(rows, &|| search_only)
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        let rows =
+            |received: u64| vec![row("embed", "embed", 0), row("rerank", "rerank", received)];
+        assert_eq!(ids(rows(0), false), vec!["embed", "rerank"]);
+        assert_eq!(
+            ids(rows(0), true),
+            vec!["embed"],
+            "it would never be used there"
+        );
+        // A copy that is on the disk stays listed, so it can be removed.
+        assert_eq!(ids(rows(9), true), vec!["embed", "rerank"]);
     }
 
     #[test]
@@ -579,26 +608,30 @@ mod tests {
 
     #[test]
     fn move_targets_stay_on_this_pc() {
-        assert!(check_move_target(std::path::Path::new("models"), false)
+        assert!(check_move_target(std::path::Path::new("models"), Lang::En)
             .unwrap_err()
             .contains("this PC"));
         assert!(
-            check_move_target(std::path::Path::new(r"\\nas\models"), false)
+            check_move_target(std::path::Path::new(r"\\nas\models"), Lang::En)
                 .unwrap_err()
                 .contains("network")
         );
-        assert!(check_move_target(std::path::Path::new(r"C:\Users\x\OneDrive\m"), true).is_err());
-        assert!(check_move_target(std::path::Path::new(r"D:\msd-tmp\shell\models"), false).is_ok());
+        assert!(
+            check_move_target(std::path::Path::new(r"C:\Users\x\OneDrive\m"), Lang::El).is_err()
+        );
+        assert!(
+            check_move_target(std::path::Path::new(r"D:\msd-tmp\shell\models"), Lang::En).is_ok()
+        );
         let current = std::path::Path::new(r"D:\msd-tmp\final\components");
         assert!(
-            check_not_nested(current, &current.join("models").join("moved"), true)
+            check_not_nested(current, &current.join("models").join("moved"), Lang::El)
                 .unwrap_err()
                 .contains("έξω")
         );
         assert!(
-            check_not_nested(current, std::path::Path::new(r"D:\msd-tmp\final"), false).is_err()
+            check_not_nested(current, std::path::Path::new(r"D:\msd-tmp\final"), Lang::En).is_err()
         );
-        assert!(check_not_nested(current, std::path::Path::new(r"E:\models"), false).is_ok());
+        assert!(check_not_nested(current, std::path::Path::new(r"E:\models"), Lang::En).is_ok());
     }
 
     #[test]

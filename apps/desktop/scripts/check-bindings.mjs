@@ -25,14 +25,21 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const DESKTOP = path.resolve(here, "..");
 
-/** Removes `//` and `/* *\/` comments, keeping string literals (and their line count) intact. */
-export function stripComments(source) {
+/**
+ * Removes `//` and `/* *\/` comments, keeping string literals (and their line count) intact. In
+ * Rust a `'` opens a character (`','`) or a lifetime (`&'a`), never a longer string.
+ */
+export function stripComments(source, { rust = false } = {}) {
   let out = "";
   let i = 0;
   while (i < source.length) {
     const c = source[i];
     const n = source[i + 1];
-    if (c === '"' || c === "'" || c === "`") {
+    if (rust && (c === "'" || c === "`")) {
+      const char = /^'(?:\\[^\n]+?|[^\\'\n])'/u.exec(source.slice(i, i + 14))?.[0] ?? c;
+      out += char;
+      i += char.length;
+    } else if (c === '"' || c === "'" || c === "`") {
       let j = i + 1;
       while (j < source.length && source[j] !== c) j += source[j] === "\\" ? 2 : 1;
       out += source.slice(i, j + 1);
@@ -146,7 +153,7 @@ const CASES = {
  * `serialized` is the JSON key serde writes. Tuple and unit structs are left out.
  */
 export function rustStructs(source) {
-  const clean = stripComments(source);
+  const clean = stripComments(source, { rust: true });
   const out = new Map();
   const pattern = /((?:#\[[^\]]*(?:\[[^\]]*\][^\]]*)*\]\s*)*)pub(?:\([^)]*\))?\s+struct\s+(\w+)(?:<[^>{]*>)?\s*(?:where[^{]*)?\{/g;
   for (const m of clean.matchAll(pattern)) {
@@ -176,7 +183,7 @@ export function rustStructs(source) {
 
 /** `#[tauri::command] pub (async) fn name(` per file → Set of names. */
 export function rustCommandNames(source) {
-  const clean = stripComments(source);
+  const clean = stripComments(source, { rust: true });
   const names = new Set();
   const pattern = /#\[tauri::command[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*pub(?:\([^)]*\))?\s+(?:async\s+)?fn\s+(\w+)/g;
   for (const m of clean.matchAll(pattern)) names.add(m[1]);
@@ -185,7 +192,7 @@ export function rustCommandNames(source) {
 
 /** `generate_handler![ commands::x::y, … ]` → [{ module, name, path }]. */
 export function registeredCommands(mainSource) {
-  const clean = stripComments(mainSource);
+  const clean = stripComments(mainSource, { rust: true });
   const at = clean.search(/generate_handler!\s*\[/);
   if (at < 0) return [];
   const body = balanced(clean, clean.indexOf("[", at));

@@ -20,10 +20,27 @@ pub fn chunk_transcript(
 ) -> Vec<IndexedChunk> {
     let language = transcript.language.as_deref();
     let pieces = split_long_segments(&transcript.segments, language);
-    if pieces.is_empty() {
-        return Vec::new();
+    // Text above the first time ("Notes of the call") has no time, and a passage has only one:
+    // together with timed lines it would be cited at a second where nobody says it.
+    let first_timed = pieces
+        .iter()
+        .position(|piece| piece.start_ms.is_some())
+        .unwrap_or(0);
+    let (untimed, rest) = pieces.split_at(first_timed);
+    let mut chunks = chunk_pieces(transcript_id, untimed, language);
+    chunks.extend(chunk_pieces(transcript_id, rest, language));
+    for (ord, chunk) in chunks.iter_mut().enumerate() {
+        chunk.ord = ord as u32;
+        chunk.public_id = public_id(transcript_id, chunk.ord, &chunk.text);
     }
+    chunks
+}
 
+fn chunk_pieces(
+    transcript_id: &str,
+    pieces: &[CanonicalSegment],
+    language: Option<&str>,
+) -> Vec<IndexedChunk> {
     let mut chunks: Vec<IndexedChunk> = Vec::new();
     let mut start = 0usize;
     while start < pieces.len() {
@@ -67,11 +84,22 @@ pub fn chunk_transcript(
     }
 
     merge_short_tail(&mut chunks, language);
-    for (ord, chunk) in chunks.iter_mut().enumerate() {
-        chunk.ord = ord as u32;
-        chunk.public_id = public_id(transcript_id, chunk.ord, &chunk.text);
-    }
     chunks
+}
+
+/// The pieces an over-long segment is chunked in, in order; `None` when it stays whole. A
+/// transcript pasted as one paragraph is one such segment holding many chunks, so whoever shows
+/// "the lines of a chunk" must not take the whole segment.
+pub fn long_segment_pieces(text: &str, language: Option<&str>) -> Option<Vec<String>> {
+    if estimate_tokens(text, language) <= SPLIT_OVER {
+        return None;
+    }
+    // Pieces still over the cap (no sentence ends, as in auto captions) split at words.
+    let pieces: Vec<String> = split_sentences(text)
+        .into_iter()
+        .flat_map(|sentence| split_words(&sentence, SPLIT_OVER, language))
+        .collect();
+    (pieces.len() > 1).then_some(pieces)
 }
 
 fn split_long_segments(
@@ -80,20 +108,10 @@ fn split_long_segments(
 ) -> Vec<CanonicalSegment> {
     let mut out = Vec::new();
     for segment in segments {
-        if estimate_tokens(&segment.text, language) <= SPLIT_OVER {
+        let Some(sentences) = long_segment_pieces(&segment.text, language) else {
             out.push(segment.clone());
             continue;
-        }
-        let mut sentences = split_sentences(&segment.text);
-        // Pieces still over the cap (no sentence ends, as in auto captions) split at words.
-        sentences = sentences
-            .into_iter()
-            .flat_map(|sentence| split_words(&sentence, SPLIT_OVER, language))
-            .collect();
-        if sentences.len() <= 1 {
-            out.push(segment.clone());
-            continue;
-        }
+        };
         let total_chars: usize = sentences.iter().map(|item| item.chars().count()).sum();
         let start_ms = segment.start_ms;
         let end_ms = segment.end_ms;
@@ -127,6 +145,41 @@ fn split_long_segments(
         }
     }
     out
+}
+
+/// A segment as an assistant reads it: whole, or, when it is longer than a chunk, in parts of
+/// whole sentences, about `part_chars` characters each. A part's time is its share of the segment.
+pub fn reading_parts(
+    segment: &CanonicalSegment,
+    language: Option<&str>,
+    part_chars: usize,
+) -> Vec<CanonicalSegment> {
+    let mut parts: Vec<CanonicalSegment> = Vec::new();
+    let mut chars = 0usize;
+    for piece in split_long_segments(std::slice::from_ref(segment), language) {
+        let more = piece.text.chars().count() + 1;
+        match parts.last_mut() {
+            Some(part) if chars + more <= part_chars => {
+                part.text.push(' ');
+                part.text.push_str(&piece.text);
+                part.end_ms = piece.end_ms;
+                chars += more;
+            }
+            _ => {
+                parts.push(piece);
+                chars = more - 1;
+            }
+        }
+    }
+    if parts.len() > 1 {
+        for CanonicalSegment {
+            text, uncertain, ..
+        } in &mut parts
+        {
+            uncertain.retain(|span| text.contains(&span.text));
+        }
+    }
+    parts
 }
 
 /// Split `text` at word boundaries into pieces of at most `cap` estimated tokens.
@@ -279,7 +332,11 @@ fn merge_short_tail(chunks: &mut Vec<IndexedChunk>, language: Option<&str>) {
 
 pub fn estimate_tokens(text: &str, language: Option<&str>) -> u32 {
     let chars = text.chars().count() as f64;
-    let ratio = if language == Some("el") { 2.8 } else { 4.4 };
+    let ratio = match language {
+        Some("el") => 2.8,
+        Some("es" | "de" | "fr" | "pt") => 4.0,
+        _ => 4.4,
+    };
     (chars / ratio).ceil().max(1.0) as u32
 }
 

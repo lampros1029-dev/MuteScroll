@@ -4,6 +4,8 @@
 //! Commands reach the process-wide state through the functions here (`engine()`, `catalog()`,
 //! `current_settings()`), so `main.rs` stays a plain list of commands.
 
+use msd_types::texts::{texts, Texts};
+use msd_types::Lang;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -349,6 +351,16 @@ pub fn settings() -> &'static Mutex<AppSettings> {
     SETTINGS.get_or_init(|| Mutex::new(load_settings()))
 }
 
+/// The language of the app's window, dialogs and notices.
+pub fn ui_lang() -> Lang {
+    Lang::of(&current_settings().language)
+}
+
+/// The core's sentences in the language of the app.
+pub fn ui_texts() -> &'static Texts {
+    texts(ui_lang())
+}
+
 /// A copy of the current settings (for the runtime proxy, models folder, language).
 pub fn current_settings() -> AppSettings {
     settings()
@@ -368,15 +380,65 @@ fn load_settings() -> AppSettings {
         .unwrap_or_default()
 }
 
+/// Changes to the settings go one after another, from the change to the save.
+static CHANGING_SETTINGS: Mutex<()> = Mutex::new(());
+
+/// Change the settings and save them; returns the settings before and after, and whether they
+/// were saved. The new ones count
+/// at once: a save can wait seconds for a busy hard disk, and the settings are not locked
+/// meanwhile, because nearly every command reads them. When they cannot be saved, the change
+/// counts until the app closes.
+pub fn change_settings(
+    change: impl FnOnce(&AppSettings) -> Result<AppSettings, String>,
+) -> Result<(AppSettings, AppSettings, bool), String> {
+    let (before, after, saved) = change_settings_with(settings(), change, persist_settings, true)?;
+    if let Err(err) = &saved {
+        tracing::warn!("settings kept for this session only: {err}");
+    }
+    Ok((before, after, saved.is_ok()))
+}
+
+/// [`change_settings`] for a change that is worth nothing unsaved (a backup schedule): when it
+/// cannot be saved, the settings stay as they were and this fails.
+pub fn change_saved_settings(
+    change: impl FnOnce(&AppSettings) -> Result<AppSettings, String>,
+) -> Result<AppSettings, String> {
+    let (_, after, saved) = change_settings_with(settings(), change, persist_settings, false)?;
+    saved.map(|()| after)
+}
+
+type Changed = (AppSettings, AppSettings, Result<(), String>);
+
+fn change_settings_with(
+    settings: &Mutex<AppSettings>,
+    change: impl FnOnce(&AppSettings) -> Result<AppSettings, String>,
+    save: impl FnOnce(&AppSettings) -> Result<(), String>,
+    keep_unsaved: bool,
+) -> Result<Changed, String> {
+    let _one_at_a_time = CHANGING_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let busy = || "Settings are busy. Try again.".to_string();
+    let (before, after) = {
+        let mut guard = settings.lock().map_err(|_| busy())?;
+        let after = change(&guard)?;
+        (std::mem::replace(&mut *guard, after.clone()), after)
+    };
+    let saved = save(&after);
+    if saved.is_err() && !keep_unsaved {
+        *settings.lock().map_err(|_| busy())? = before.clone();
+    }
+    Ok((before, after, saved))
+}
+
 /// Re-read settings from the catalog (after a restore replaced it).
 pub fn reload_settings() {
+    let _one_at_a_time = CHANGING_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let fresh = load_settings();
     if let Ok(mut guard) = settings().lock() {
         *guard = fresh;
     }
 }
 
-pub fn persist_settings(next: &AppSettings) -> Result<(), String> {
+fn persist_settings(next: &AppSettings) -> Result<(), String> {
     let store = catalog().ok_or_else(|| "Settings could not be saved on this PC.".to_string())?;
     let guard = store
         .lock()
@@ -499,7 +561,7 @@ pub fn on_setup(app: &mut App, launch: Launch) -> Result<(), Box<dyn std::error:
     // Debug builds only: the native E2E harness's probes (no-op without MSD_TEST_SEAMS).
     crate::testseam::install();
     // Untitled imports get their title in the UI language at the time of the import (UX3-17).
-    msd_engine::set_greek_titles(|| current_settings().language == "el");
+    msd_engine::set_title_language(ui_lang);
     // The engine's background embedding thread runs below normal priority with EcoQoS (4.3).
     msd_engine::set_background_thread_init(Some(|| {
         msd_runtime::host::lower_current_thread();
@@ -523,6 +585,9 @@ pub fn on_setup(app: &mut App, launch: Launch) -> Result<(), Box<dyn std::error:
     update::restore_pending(&handle);
     update::start(handle.clone());
 
+    if !mode.headless {
+        msd_runtime::announce_start();
+    }
     std::thread::Builder::new()
         .name("msd-startup".into())
         .spawn(start_services)?;
@@ -727,6 +792,7 @@ mod services {
     pub fn allow_chat() {
         std::env::remove_var(super::HEADLESS_ENV);
         msd_runtime::set_chat_enabled(true);
+        msd_runtime::announce_start();
     }
 }
 
@@ -1202,6 +1268,45 @@ pub fn on_run_event(app: &AppHandle, event: RunEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 25 Dec: on a busy hard disk one settings save took 11.5 s, and nearly every command reads
+    /// the settings.
+    #[test]
+    fn settings_can_be_read_while_they_are_being_saved() {
+        let slot = Mutex::new(AppSettings::default());
+        let greek = |current: &AppSettings| {
+            Ok(AppSettings {
+                language: "el".into(),
+                ..current.clone()
+            })
+        };
+        let read = || slot.try_lock().map(|s| s.language.clone()).ok();
+        let (before, after, saved) = change_settings_with(
+            &slot,
+            greek,
+            |next| {
+                assert_eq!(read(), Some("el".into()), "locked, or not changed yet");
+                assert_eq!(next.language, "el");
+                Err("the disk is full".into())
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (before.language.as_str(), after.language.as_str()),
+            ("en", "el")
+        );
+        assert!(saved.is_err());
+        assert_eq!(read(), Some("el".into()), "kept for this session");
+
+        *slot.lock().unwrap() = AppSettings::default();
+        let (.., saved) =
+            change_settings_with(&slot, greek, |_| Err("the disk is full".into()), false).unwrap();
+        assert!(saved.is_err());
+        assert_eq!(read(), Some("en".into()), "back to what is saved");
+        assert!(change_settings_with(&slot, |_| Err("no".into()), |_| Ok(()), true).is_err());
+        assert_eq!(read(), Some("en".into()));
+    }
 
     #[test]
     fn a_damaged_database_header_is_seen_without_an_unclean_exit() {

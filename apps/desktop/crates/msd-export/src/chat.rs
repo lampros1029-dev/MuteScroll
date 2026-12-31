@@ -8,6 +8,6 @@ pub fn export_chat(answer: &str, hits: &[RetrieveHit], model: &str, version: &st
     format!(
         "{answer}\n\n{}\n\n{}",
         copy_cited(hits),
-        export_footer(model, version)
+        export_footer(model, version, msd_llm::Lang::En)
     )
 }

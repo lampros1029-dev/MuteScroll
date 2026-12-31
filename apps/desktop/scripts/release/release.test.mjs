@@ -9,6 +9,7 @@ import { test } from "node:test";
 import {
   ALLOWED_LICENSES,
   DESKTOP_DIR,
+  INSTALLER_LANGUAGES,
   RELEASE_REPO,
   UPDATER_TARGET,
   appVersion,
@@ -177,7 +178,10 @@ test("notices text lists components and de-duplicates licence texts", () => {
   const text = renderNotices({
     version: "1.2.3",
     generated: "2026-12-23",
-    components: [{ id: "embed", role: "embed", file: "e.gguf", license: "Apache-2.0", urls: ["https://h/e"] }],
+    components: [
+      { id: "embed", role: "embed", file: "e.gguf", license: "Apache-2.0", urls: ["https://h/e"] },
+      { id: "rerank", role: "rerank", file: "r.gguf", license: "Apache-2.0", notice: "Copyright 2026 Someone.", urls: [] },
+    ],
     crates: [
       { name: "a", version: "1", license: "MIT", texts: [{ file: "LICENSE", text: "same text" }] },
       { name: "b", version: "2", license: "MIT", texts: [{ file: "LICENSE", text: "same text" }] },
@@ -188,6 +192,7 @@ test("notices text lists components and de-duplicates licence texts", () => {
   });
   assert.match(text, /Version 1\.2\.3/);
   assert.match(text, /e\.gguf\. Licence: Apache-2\.0/);
+  assert.match(text, /r\.gguf\. Licence: Apache-2\.0\.\r?\n  Copyright 2026 Someone\./);
   assert.equal(text.split("---- Text 1 ----").length, 2);
   assert.ok(!text.includes("---- Text 2 ----"));
   assert.match(text, /Used by: a 1 \(LICENSE\); b 2 \(LICENSE\)/);
@@ -212,8 +217,13 @@ test("notices text lists components and de-duplicates licence texts", () => {
   assert.match(withRuntime, /---- Text 1 ----[\s\S]*openmp text/);
 });
 
+test("installer languages are the UI languages, in the same order", () => {
+  const ui = [...read("ui", "src", "languages.ts").matchAll(/^\s*\{ code: "(\w+)"/gm)].map((m) => m[1]);
+  assert.deepEqual(INSTALLER_LANGUAGES.map((l) => l.code), ui);
+});
+
 test("installer licence texts are current, UTF-8 with BOM and CRLF", () => {
-  for (const lang of ["en", "el"]) {
+  for (const { code: lang } of INSTALLER_LANGUAGES) {
     const md = read("resources", "legal", `eula.${lang}.md`);
     const txt = read("installer", "license", `eula.${lang}.txt`);
     assert.equal(txt, markdownToInstallerText(md), `installer/license/eula.${lang}.txt is stale: run prepare-bundle`);
@@ -223,34 +233,31 @@ test("installer licence texts are current, UTF-8 with BOM and CRLF", () => {
   }
 });
 
-test("both EULAs carry the exact PolyForm Noncommercial text from LICENSE", () => {
+test("every EULA carries the exact PolyForm Noncommercial text from LICENSE", () => {
   const license = read("LICENSE").replace(/\r\n/g, "\n");
   const poly = license.slice(license.indexOf("# PolyForm Noncommercial License 1.0.0"));
   assert.ok(poly.length > 4000);
-  for (const lang of ["en", "el"]) {
+  for (const { code: lang } of INSTALLER_LANGUAGES) {
     const md = read("resources", "legal", `eula.${lang}.md`).replace(/\r\n/g, "\n");
     assert.ok(md.startsWith("Required Notice: Copyright (c) 2026 Labros Aggelopoulos, trading as MuteScroll"), `${lang} keeps the Required Notice`);
     assert.ok(md.endsWith(poly), `${lang} ends with the official licence text`);
   }
 });
 
-const nsisFiles = () => [
-  "installer/installer.nsi",
-  "installer/hooks.nsh",
-  "installer/lang/English.nsh",
-  "installer/lang/Greek.nsh",
-];
+const languageFiles = () => INSTALLER_LANGUAGES.map((l) => `installer/lang/${l.nsis}.nsh`);
+
+const nsisFiles = () => ["installer/installer.nsi", "installer/hooks.nsh", ...languageFiles()];
 
 test("NSIS sources: BOM where makensis reads the file in place, none where the bundler adds one", () => {
   const bom = (f) => {
     const buf = readFileSync(D(f));
     return buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
   };
-  // tauri-bundler 2.13.1 includes hooks.nsh from its own path, so a Greek string needs the BOM there
+  // tauri-bundler 2.13.1 includes hooks.nsh from its own path, so a string outside ASCII needs the BOM there
   assert.ok(bom("installer/hooks.nsh"), "installer/hooks.nsh needs a BOM");
   // it copies the template and the custom language files and writes them with a BOM itself;
   // a second BOM breaks makensis ('Invalid command: "\uFEFF;"', seen on the first build)
-  for (const f of ["installer/installer.nsi", "installer/lang/English.nsh", "installer/lang/Greek.nsh"]) {
+  for (const f of ["installer/installer.nsi", ...languageFiles()]) {
     assert.ok(!bom(f), `${f} must not start with a BOM`);
   }
   assert.ok(!readFileSync(D("installer/installer.nsi")).some((b) => b > 0x7f), "template stays ASCII");
@@ -262,10 +269,8 @@ function langKeys(file) {
   );
 }
 
-test("English and Greek define the same strings, including every Tauri key", () => {
+test("every language defines the same strings, including every Tauri key", () => {
   const en = langKeys("installer/lang/English.nsh");
-  const el = langKeys("installer/lang/Greek.nsh");
-  assert.deepEqual([...el.keys()].sort(), [...en.keys()].sort());
   const tauriKeys = [
     "addOrReinstall", "alreadyInstalled", "alreadyInstalledLong", "appRunning", "noPermissionToCloseApp",
     "appRunningOkKill", "chooseMaintenanceOption", "chooseHowToInstall", "createDesktop", "dontUninstall",
@@ -287,13 +292,46 @@ test("English and Greek define the same strings, including every Tauri key", () 
     assert.ok(en.has(k), `$(${k}) is defined`);
   }
   // placeholders survive translation
-  for (const [k, v] of en) {
-    for (const ph of v.match(/\$\{\w+\}|\{\{\w+\}\}|\$\w+|\$\\n/g) ?? []) {
-      assert.ok(el.get(k).includes(ph), `Greek ${k} keeps ${ph}`);
+  const phs = (v) => v.replace(/\$\{MSD_SAFEMODE_\w+\}/, "").match(/\$\{\w+\}|\{\{\w+\}\}|\$\w+|\$\\n/g) ?? [];
+  for (const { nsis, id } of INSTALLER_LANGUAGES) {
+    const file = `installer/lang/${nsis}.nsh`;
+    const strings = langKeys(file);
+    assert.deepEqual([...strings.keys()], [...en.keys()], `${file} has the English keys in the same order`);
+    // a line with another language's id would overwrite that language
+    const ids = new Set([...read(...file.split("/")).matchAll(/\$\{LANG_(\w+)\}/g)].map((m) => m[1]));
+    assert.deepEqual([...ids], [id], `${file} uses only \${LANG_${id}}`);
+    for (const [k, v] of strings) {
+      assert.ok(v.trim(), `${nsis} ${k} is not empty`);
+      for (const ph of phs(en.get(k))) assert.ok(v.includes(ph), `${nsis} ${k} keeps ${ph}`);
     }
   }
   assert.match(en.get("deleteAppData"), /^Also delete my libraries and downloaded models \(\$MsdDataSize\)$/);
 });
+
+test("the uninstaller removes the safe mode shortcut in every language", () => {
+  const hooks = read("installer", "hooks.nsh");
+  for (const { code, nsis, id } of INSTALLER_LANGUAGES) {
+    const define = `MSD_SAFEMODE_${code.toUpperCase()}`;
+    const text = read("installer", "lang", `${nsis}.nsh`);
+    // characters Windows does not allow in a file name would leave no shortcut
+    assert.match(text, new RegExp(`^!define ${define} "MuteScroll Desktop [^"<>:/\\\\|?*]+"$`, "m"));
+    assert.ok(text.includes(`LangString msdSafeModeShortcut \${LANG_${id}} "\${${define}}"`), `${nsis}.nsh uses ${define}`);
+    assert.ok(hooks.includes(`Delete "$SMPROGRAMS\\\${${define}}.lnk"`), `hooks.nsh deletes ${define}`);
+  }
+});
+
+for (const { code, nsis } of INSTALLER_LANGUAGES.filter((l) => l.code !== "en")) {
+  test(`installer and licence summary are translated: ${nsis}`, () => {
+    const file = `installer/lang/${nsis}.nsh`;
+    assert.ok(!read(...file.split("/")).includes("; UNTRANSLATED"), `${file} is still a placeholder`);
+    const en = langKeys("installer/lang/English.nsh");
+    const left = [...langKeys(file)].filter(([k, v]) => v === en.get(k)).map(([k]) => k);
+    assert.deepEqual(left, [], `${file} still has English text`);
+    assert.ok(!read(...file.split("/")).includes("(safe mode)"), `${file}: the safe mode shortcut is still English`);
+    const summary = (lang) => read("resources", "legal", `eula.${lang}.md`).split("# PolyForm")[0];
+    assert.notEqual(summary(code), summary("en"), `resources/legal/eula.${code}.md is still English`);
+  });
+}
 
 test("installer copy follows the copy rules", () => {
   // user-facing text only: the language files and the EULAs
@@ -306,7 +344,15 @@ test("installer copy follows the copy rules", () => {
     /\baward/i,
     /\bgrok\b/i,
   ];
-  for (const f of ["installer/lang/English.nsh", "installer/lang/Greek.nsh", "resources/legal/eula.en.md", "resources/legal/eula.el.md"]) {
+  // the same claims in the other languages; for the app's own text see ui/src/copy/rules/
+  banned.push(
+    /\bcualquier (enlace|v[ií]deo|IA|asistente|modelo)/i,
+    /\b(beliebige|irgendein)[a-z]* (Link|Video|KI|Assistent|Modell)/i,
+    /n[’']importe quel(le)?s? (lien|vid[eé]o|IA|assistant|mod[eè]le)/i,
+    /\bqualquer (link|v[ií]deo|IA|assistente|modelo)/i,
+  );
+  const legal = INSTALLER_LANGUAGES.map((l) => `resources/legal/eula.${l.code}.md`);
+  for (const f of [...languageFiles(), ...legal]) {
     const text = read(...f.split("/"));
     for (const re of banned) assert.ok(!re.test(text), `${f} matches ${re}`);
   }
@@ -421,7 +467,7 @@ test(
   },
 );
 
-test("bundle config: per-user NSIS, English and Greek, branded art, no updater artifacts", () => {
+test("bundle config: per-user NSIS, six languages, branded art, no updater artifacts", () => {
   const c = conf();
   const b = c.bundle;
   assert.deepEqual(b.targets, ["nsis"]);
@@ -430,7 +476,15 @@ test("bundle config: per-user NSIS, English and Greek, branded art, no updater a
   assert.equal(b.windows.webviewInstallMode.type, "embedBootstrapper");
   const n = b.windows.nsis;
   assert.equal(n.installMode, "currentUser");
-  assert.deepEqual(n.languages, ["English", "Greek"]);
+  assert.deepEqual(n.languages, INSTALLER_LANGUAGES.map((l) => l.nsis));
+  assert.deepEqual(
+    n.customLanguageFiles,
+    Object.fromEntries(INSTALLER_LANGUAGES.map((l) => [l.nsis, `../installer/lang/${l.nsis}.nsh`])),
+  );
+  for (const { code, id } of INSTALLER_LANGUAGES) {
+    const line = `LicenseLangString MsdEulaFile \${LANG_${id}} "\${TAURIDIR}\\..\\installer\\license\\eula.${code}.txt"`;
+    assert.ok(read("installer", "installer.nsi").includes(line), `installer.nsi shows eula.${code}.txt`);
+  }
   assert.equal(n.uninstallerIcon, n.installerIcon, "the uninstaller and its language prompt carry the app icon");
   for (const p of [n.template, n.installerHooks, n.installerIcon, n.uninstallerIcon, n.headerImage, n.sidebarImage, ...Object.values(n.customLanguageFiles)]) {
     assert.ok(existsSync(confRel(p)), `${p} exists`);

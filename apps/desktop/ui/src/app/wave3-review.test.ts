@@ -94,7 +94,7 @@ describe("Repair outcomes in the UI language (UX3-06, UX3-12)", () => {
 
   it("counts one old file in the singular", () => {
     const one = moveResultText({ ok: true, kind: null, from: "C:\\a", to: "D:\\b", files: 2, bytes: 3, left_behind: 1, at: 1 }, en);
-    expect(one.body).toBe(en.repMovedDataLeftOne);
+    expect(one.body).toBe(fill(en.repMovedDataLeftOne, { count: 1 }));
     const many = moveResultText({ ok: true, kind: null, from: "C:\\a", to: "D:\\b", files: 2, bytes: 3, left_behind: 3, at: 1 }, en);
     expect(many.body).toBe(fill(en.repMovedDataLeft, { count: 3 }));
     expect(en.repMoveDataBody).not.toContain("D:.");

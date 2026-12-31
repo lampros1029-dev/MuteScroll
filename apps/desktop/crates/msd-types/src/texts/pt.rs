@@ -1,0 +1,147 @@
+//! Portuguese in Brazilian spelling: "você", “ ” for names and quotes, and where there is a
+//! choice the word a reader in Portugal also uses.
+
+use super::Texts;
+
+pub static TEXTS: Texts = Texts {
+    // While an answer is made
+    reading: "Lendo {count} trechos",
+    still_reading: "Ainda lendo as fontes neste PC",
+    loading_model: "Iniciando o modelo de respostas. A primeira resposta demora mais.",
+    queued: "Aguardando o fim da resposta anterior.",
+    // Instead of an answer, or under it
+    no_model: "O modelo de respostas ainda não está pronto neste PC. Você já pode pesquisar.",
+    empty_question: "Faça uma pergunta sobre suas transcrições.",
+    timeout: "A resposta demorou demais neste PC. Experimente o modelo menor.",
+    load_timeout: "O modelo de respostas ainda está iniciando neste PC. Pergunte novamente daqui a pouco.",
+    failed: "A resposta parou. Reiniciando o modelo…",
+    stopped: "Interrompida",
+    low_confidence: "Confiança baixa: estes trechos correspondem só em parte.",
+    truncated: "Esta resposta atingiu o limite de tamanho neste PC e pode estar cortada.",
+    ask_busy: "Não é possível perguntar agora. Tente novamente.",
+    refusal: "Suas transcrições não falam sobre isso.",
+    refusal_start: "Suas transcrições não falam sobre isso",
+    // Summaries
+    summary_empty: "Esta transcrição não tem texto para resumir.",
+    summary_progress: "Lendo a transcrição inteira · etapa {done} de {total}",
+    summary_shortened: "Este resumo ficou mais longo do que o pedido; só os primeiros {limit} pontos são mostrados.",
+    summary_no_transcripts: "Adicione transcrições antes de pedir um resumo.",
+    summary_pick: "Qual transcrição você quer resumir? Escolha uma abaixo.",
+    // Labels
+    label_answer: "Resposta de IA gerada por {model} neste PC",
+    label_summary: "Resumo de IA gerado por {model} neste PC",
+    export_footer: "— Gerado com IA por {model} no MuteScroll Desktop {version} a partir das suas transcrições. Confira as marcações de tempo citadas.",
+    first_run_notice: "As respostas são escritas por um modelo de IA neste PC e podem conter erros. Cada resposta mostra as linhas da transcrição que usou, para que você possa conferi-las.",
+    starter_main_points: "Quais são os pontos principais de “{title}”?",
+    long_instructions: "Instruções longas deixam as respostas mais curtas neste PC.",
+    // Checks under an answer
+    check_missing_source: "[{n}] não é um dos trechos citados abaixo.",
+    check_number: "Este número não aparece nas suas transcrições: {number}. Confira as linhas citadas.",
+    check_number_wording: "A resposta diz “{said}”, mas as linhas citadas dizem “{quoted}”. Confira as palavras ao lado do número.",
+    check_sentence: "Esta frase não está no trecho que ela cita: “{quoted}”. Confira as linhas citadas.",
+    check_unsupported: "Nenhum trecho citado confirma isso; confira as linhas abaixo.",
+    check_language: "Esta resposta não está em português. Peça para responder novamente em português.",
+    // Import and library operations
+    import_reasons: &[
+        ("unreadable", "Não foi possível abrir ou ler o arquivo."),
+        ("too_large", "O arquivo é grande demais para importar."),
+        ("empty", "Nenhuma linha de transcrição foi encontrada neste arquivo."),
+        ("not_text", "Este arquivo não é um texto que o MuteScroll Desktop consiga ler."),
+        ("not_transcript", "Este arquivo não é uma transcrição do MuteScroll."),
+        ("job_processing", "Este trabalho ainda está em processamento, por isso ainda não tem transcrição."),
+        ("job_failed", "Este trabalho falhou, por isso não tem transcrição."),
+        ("damaged_archive", "O arquivo está danificado."),
+        ("passages_too_long", "Os trechos ficaram longos demais para uma boa pesquisa."),
+        ("unknown_library", "Essa biblioteca não existe mais."),
+        ("busy", "A biblioteca está ocupada. Tente novamente."),
+        ("save_failed", "A transcrição não foi salva."),
+        ("zip_needs_paths", "Adicione o próprio arquivo .zip, para que cada arquivo dentro dele apareça na lista."),
+        ("unknown_transcript", "Esta transcrição não está mais na sua biblioteca."),
+        ("merge_same", "Escolha duas transcrições diferentes para unir."),
+        ("other", "O arquivo não foi importado."),
+    ],
+    library_errors: &[
+        ("busy", "A biblioteca está ocupada. Tente novamente."),
+        ("unknown_library", "Essa biblioteca não existe mais."),
+        ("unknown_transcript", "Esta transcrição não está mais na sua biblioteca."),
+        ("name_empty", "Dê um nome à biblioteca."),
+        ("name_too_long", "O nome da biblioteca pode ter até 80 caracteres."),
+        ("name_taken", "Já existe uma biblioteca com este nome."),
+        ("default_library", "“Todas as transcrições” não pode ser alterada assim."),
+        ("title_too_long", "O título pode ter até 200 caracteres."),
+        ("choose_first", "Escolha primeiro uma biblioteca ou transcrição."),
+        ("merge_same", "Escolha duas transcrições diferentes para unir."),
+        ("choose_files", "Solte os arquivos na janela ou use “Escolher arquivos”."),
+        ("save_failed", "A mudança não foi salva."),
+        ("other", "Não funcionou. Tente novamente."),
+    ],
+    untitled: "Transcrição de {day} {month} {year}, {time}",
+    months: [
+        "jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez",
+    ],
+    choose_transcripts: "Adicionar transcrições",
+    transcripts_filter: "Transcrições do MuteScroll",
+    // Settings
+    language_unknown: "Esse idioma não está disponível.",
+    theme_unknown: "O tema deve ser Sistema, Claro ou Escuro.",
+    model_unknown: "Esse modelo não está disponível.",
+    proxy_mode_unknown: "O proxy deve ser Sistema, Nenhum ou Manual.",
+    speed_limit_low: "O limite de download deve ser de pelo menos 64 KB/s.",
+    proxy_missing: "Digite o endereço do proxy, por exemplo http://proxy.example:8080.",
+    proxy_scheme: "O endereço do proxy deve começar com http://, https:// ou socks5://.",
+    proxy_credentials: "Não coloque nome de usuário nem senha no endereço do proxy.",
+    proxy_host: "Falta o nome do servidor no endereço do proxy.",
+    proxy_port: "Falta a porta no endereço do proxy.",
+    proxy_extra: "O endereço do proxy tem só um servidor e uma porta.",
+    // Folders and components
+    choose_model_file: "Escolha um arquivo de modelo ou de mecanismo",
+    model_file_filter: "Modelo ou mecanismo (.gguf, .zip)",
+    choose_models_folder: "Onde os modelos devem ficar?",
+    folder_not_local: "Escolha uma pasta em uma unidade deste PC.",
+    folder_inside_models: "Escolha uma pasta fora da pasta de modelos atual.",
+    location_not_absolute: "Escolha uma pasta neste PC.",
+    location_onedrive: "Esta pasta está no OneDrive. Escolha uma que não seja sincronizada, por exemplo em D:.",
+    location_cloud: "Esta pasta é sincronizada com a nuvem. Escolha uma que não seja sincronizada, por exemplo em D:.",
+    location_network: "Esta pasta está em uma unidade de rede. Escolha uma pasta neste PC.",
+    // Backup
+    choose_backup_folder: "Onde salvar o backup?",
+    choose_backup_file: "Escolha um backup do MuteScroll Desktop",
+    backup_filter: "Backup do MuteScroll Desktop",
+    choose_schedule_folder: "Onde salvar os backups agendados?",
+    // Repair and diagnostics
+    repair_damaged: "Estes arquivos estavam danificados e foram removidos: {names}. Baixe-os novamente em “Componentes”.",
+    engine_blocked: "O Windows bloqueou o mecanismo de respostas. A pesquisa e os assistentes continuam funcionando.",
+    engine_missing: "Falta o mecanismo de respostas. Baixe-o novamente em “Componentes”.",
+    engine_needs_runtime: "Falta um componente do Windows para o mecanismo de respostas (o Microsoft Visual C++ Runtime). Reinstale o MuteScroll Desktop ou instale o Microsoft Visual C++ Redistributable (x64).",
+    engine_not_started: "O mecanismo de respostas não iniciou. Baixe-o novamente em “Componentes”.",
+    engine_no_answer: "O mecanismo de respostas não respondeu a tempo.",
+    library_busy: "A biblioteca está ocupada. Tente novamente.",
+    no_backup: "Nenhum backup foi encontrado. Faça um em “Bibliotecas” com “Fazer backup das bibliotecas”.",
+    choose_data_folder: "Escolha uma pasta vazia para seus dados do MuteScroll Desktop",
+    report_saved: "{file} foi salvo na pasta de diagnóstico. Nada foi enviado.",
+    // Start-up
+    safe_mode: "O MuteScroll Desktop iniciou em modo de segurança depois de um problema. Suas bibliotecas estão seguras.",
+    webview_title: "É necessária uma versão mais recente do WebView2",
+    webview_body: "O MuteScroll Desktop precisa do Microsoft Edge WebView2 Runtime 125 ou mais recente. Este PC tem a versão {version}.\n\nAbra o Windows Update e instale as atualizações. Se a sua empresa ou escola administra este PC, peça à equipe de TI para atualizar o WebView2 Runtime.",
+    settings_restored: "O arquivo com suas configurações e chats estava danificado. Ele foi restaurado do backup de {date}. O arquivo danificado foi guardado em backups\\corrupt.",
+    settings_fresh: "O arquivo com suas configurações e chats estava danificado e nenhum backup foi encontrado. O app começa com as configurações padrão; suas transcrições estão seguras. O arquivo danificado foi guardado em backups\\corrupt.",
+    search_rebuilding: "Reconstruindo a pesquisa das suas bibliotecas",
+    // Tray
+    tray_open: "Abrir o MuteScroll Desktop",
+    tray_quit: "Sair",
+    tray_serving: "MuteScroll Desktop · Atendendo seus assistentes",
+    tray_background: "Os downloads e as respostas continuam em segundo plano. Abra o app novamente pela área de notificação.",
+    tray_approval: "“{client}” quer pesquisar nas suas bibliotecas pelo MuteScroll Desktop. Clique para responder.",
+    // Knowledge pack
+    choose_pack_folder: "Onde salvar o pacote de conhecimento?",
+    all_transcripts: "Todas as transcrições",
+    pack_header: "# {library} · Pacote de conhecimento do MuteScroll Desktop\n\n\
+        Arquivo {index} de {count}. Exportado em {date}. As transcrições adicionadas depois não estão incluídas.\n\n\
+        Como citar: cada parágrafo começa com o momento em que foi dito, como [mm:ss] ou [hh:mm:ss]. \
+        Quando usar um parágrafo, indique o título da transcrição e esse momento, por exemplo “Título @ 12:34”. \
+        Mantenha os números exatamente como estão escritos. Quem fala aparece como Speaker 1, Speaker 2 e assim por diante. \
+        Os parágrafos com ¶ não têm marcação de tempo. O link depois de um parágrafo abre a fonte naquele segundo.\n\n",
+    pack_part: "parte {n}",
+    pack_title_part: "{title} (parte {n} de {count})",
+    pack_source: "Fonte",
+};

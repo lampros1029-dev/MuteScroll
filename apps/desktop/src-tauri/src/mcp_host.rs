@@ -162,6 +162,7 @@ fn ask_hook(request: &AskRequest) -> Result<AskOutcome, BackendError> {
         engine: crate::setup::engine(),
         catalog: crate::setup::catalog(),
         model: msd_types::models().chat(),
+        coming: Some(&crate::commands::chat::model_for_assistant),
         gate: msd_llm::GenerationGate::global(),
         limits: None,
     };

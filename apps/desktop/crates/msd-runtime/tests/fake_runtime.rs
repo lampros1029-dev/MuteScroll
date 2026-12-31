@@ -13,8 +13,9 @@ use msd_runtime::chat::LlamaChat;
 use msd_runtime::embed::LlamaEmbedder;
 use msd_runtime::launch::{Device, ServerRole};
 use msd_runtime::memory::Guard;
+use msd_runtime::rerank::{LlamaReranker, MIN_PASSAGES};
 use msd_runtime::supervisor::{ManagedServer, ServerConfig, ServerStatus};
-use msd_types::backend::{ChatMessage, ChatModel, ChatRole, Embedder, GenParams};
+use msd_types::backend::{ChatMessage, ChatModel, ChatRole, Embedder, GenParams, Reranker};
 
 fn fake_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_msd-fake-llama-server"))
@@ -608,6 +609,73 @@ fn the_memory_guard_refuses_before_starting_anything() {
     assert_eq!(answer.unwrap_err(), err, "Ask gets the same clear message");
 }
 
+/// A chat server that needs about 1.9 GB and a ranking server that holds about 0.3 GB. The PC has
+/// `with` MB free while the ranking model is in memory (or loading), 8 GB once it is gone.
+fn chat_and_ranking(
+    name: &str,
+    model: &str,
+    with: u64,
+) -> (PathBuf, Arc<ManagedServer>, Arc<ManagedServer>) {
+    let dir = scratch(name);
+    let mut cfg = config(&dir, ServerRole::Rerank, model, Device::Cpu);
+    cfg.model_mb = 157;
+    let ranking = ManagedServer::new(cfg);
+    ranking.set_ram_probe(Some(Arc::new(|| Some(8000))));
+    let mut cfg = config(&dir, ServerRole::Chat, "chat.gguf", Device::Cpu);
+    cfg.model_mb = 1200;
+    let chat = ManagedServer::new(cfg);
+    let seen = Arc::clone(&ranking);
+    chat.set_ram_probe(Some(Arc::new(move || {
+        let held = seen.is_running() || seen.loading();
+        Some(if held { with } else { 8000 })
+    })));
+    let other = Arc::clone(&ranking);
+    chat.set_make_room(Some(Arc::new(move |short_mb| other.give_way(short_mb))));
+    (dir, chat, ranking)
+}
+
+#[test]
+fn answers_take_the_memory_of_the_ranking_model_when_it_is_short() {
+    let (_dir, chat, ranking) = chat_and_ranking("make-room", "rr.gguf", 1700);
+    ranking.ensure_running().unwrap();
+    chat.ensure_running().unwrap();
+    assert_eq!(chat.last_guard(), Some(Guard::Ok));
+    assert!(!ranking.is_running());
+    // A search while the answer model loads does not bring it straight back.
+    let err = ranking.ensure_running().unwrap_err();
+    assert!(err.contains("Not enough free memory"), "{err}");
+    chat.stop();
+}
+
+#[test]
+fn answers_also_stop_a_ranking_model_that_is_still_loading() {
+    // The fake answers /health with 503 ("loading the model") for 4 s.
+    let (_dir, chat, ranking) = chat_and_ranking("make-room-loading", "lateready.gguf", 1700);
+    assert!(ranking.ensure_running_until(&|| true).unwrap().is_none());
+    assert!(ranking.loading() && !ranking.is_running());
+    chat.ensure_running().unwrap();
+    assert!(!ranking.loading() && !ranking.is_running());
+    chat.stop();
+}
+
+#[test]
+fn the_ranking_model_stays_when_stopping_it_would_not_be_enough() {
+    let (dir, chat, ranking) = chat_and_ranking("no-room", "rr.gguf", 900);
+    ranking.ensure_running().unwrap();
+    let err = chat.ensure_running().unwrap_err();
+    assert!(err.contains("Not enough free memory"), "{err}");
+    let log = std::fs::read_to_string(dir.join("logs").join("runtime.log")).unwrap();
+    assert!(
+        log.contains("chat not loaded: needs 1900 MB of free memory, 900 MB free"),
+        "{log}"
+    );
+    assert!(
+        ranking.is_running(),
+        "1 GB is missing and it holds a third of that"
+    );
+    ranking.stop();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Wave 3: Stop during a model load, host protection, CPU prompt batches, GPU incidents, the
 // start check.
@@ -877,4 +945,231 @@ fn the_start_check_maps_exit_codes_to_kinds() {
         eprintln!("the fake links the VC++ runtime statically: {imports:?}");
     }
     assert!(!check(&exe.with_file_name("missing.exe"), limit, &in_system_dir).is_ok());
+}
+
+fn passages(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|t| t.to_string()).collect()
+}
+
+/// Rerank calls the fake server has answered.
+fn reranks(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("logs").join("llama-rerank.log"))
+        .unwrap_or_default()
+        .matches("fake: reranked")
+        .count()
+}
+
+#[test]
+fn a_search_never_waits_for_the_reranker_to_load() {
+    let dir = scratch("rerank");
+    let server = ManagedServer::new(config(&dir, ServerRole::Rerank, "rr.gguf", Device::Cpu));
+    let reranker = LlamaReranker::new(Arc::clone(&server), "fake-rerank-1");
+    let texts = passages(&["the weather in May", "the price per seat is 20", "a price"]);
+
+    // Not running: an error at once, and the load goes on by itself.
+    let asked = Instant::now();
+    assert!(reranker.rerank("price per seat", &texts).is_err());
+    assert!(
+        asked.elapsed() < Duration::from_millis(250),
+        "{:?}",
+        asked.elapsed()
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !server.is_running() || server.status().0 != ServerStatus::Ready {
+        assert!(Instant::now() < deadline, "{:?}", server.status());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // A search holding the library gets what is remembered, and nothing is asked for it.
+    assert_eq!(
+        reranker.ready_scores("price per seat", &texts).unwrap(),
+        vec![None; 3]
+    );
+    assert_eq!(reranks(&dir), 0);
+
+    // Scores come back in the order of the passages, whatever order the server answers in.
+    let scores = reranker.rerank("price per seat", &texts).unwrap();
+    assert_eq!(scores, vec![-1.0, 2.0, 0.0]);
+    assert_eq!(reranks(&dir), 1);
+
+    // The same question again is remembered, one new passage is the only one read.
+    assert_eq!(reranker.rerank("price per seat", &texts).unwrap(), scores);
+    assert_eq!(reranks(&dir), 1);
+    let more = passages(&["the price per seat is 20", "price per month"]);
+    assert_eq!(
+        reranker.rerank("price per seat", &more).unwrap(),
+        vec![2.0, 1.0]
+    );
+    let known = passages(&["a price", "never read"]);
+    assert_eq!(
+        reranker.ready_scores(" price per seat ", &known).unwrap(),
+        vec![Some(0.0), None]
+    );
+    let log = std::fs::read_to_string(dir.join("logs").join("llama-rerank.log")).unwrap();
+    assert!(log.contains("fake: reranked 1"), "{log}");
+    assert!(reranker.max_passages() >= MIN_PASSAGES);
+    server.stop();
+}
+
+#[test]
+fn a_reranker_that_misses_the_deadline_rests() {
+    let dir = scratch("rerank-slow");
+    let server = ManagedServer::new(config(
+        &dir,
+        ServerRole::Rerank,
+        "slowrerank.gguf",
+        Device::Cpu,
+    ));
+    let reranker =
+        LlamaReranker::with_deadline(Arc::clone(&server), "fake", Duration::from_millis(400));
+    server.ensure_running().unwrap();
+    let texts = passages(&["one", "two"]);
+    let asked = Instant::now();
+    assert!(reranker.rerank("one", &texts).is_err());
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
+    // The next search does not wait at all, and later ones read fewer passages.
+    let asked = Instant::now();
+    assert!(reranker
+        .rerank("two", &texts)
+        .unwrap_err()
+        .contains("resting"));
+    assert!(asked.elapsed() < Duration::from_millis(100));
+    assert!(reranker.max_passages() < 20, "{}", reranker.max_passages());
+    server.stop();
+}
+
+#[test]
+fn the_reranker_stays_off_when_memory_is_short() {
+    let dir = scratch("rerank-ram");
+    let mut cfg = config(&dir, ServerRole::Rerank, "rr.gguf", Device::Cpu);
+    cfg.model_mb = 157;
+    let server = ManagedServer::new(cfg);
+    server.set_ram_probe(Some(Arc::new(|| Some(500))));
+    assert!(server.ensure_running().is_err());
+    assert!(matches!(server.last_guard(), Some(Guard::RamLow { .. })));
+    assert!(!server.is_running());
+}
+
+#[test]
+fn a_question_ends_the_start_up_benchmark_and_waits_until_it_has_given_way() {
+    let dir = scratch("bench-gives-way");
+    // The benchmark's own load takes 4 s ("lateready").
+    let bench_model = dir.join("models").join("lateready-bench.gguf");
+    std::fs::write(&bench_model, b"GGUF fake").unwrap();
+    let server = ManagedServer::new(config(&dir, ServerRole::Chat, "answers.gguf", Device::Cpu));
+    let chat = Arc::new(LlamaChat::new(Arc::clone(&server), "Fake-2B", 4096));
+    chat.set_measuring(true);
+    assert!(!chat.is_asked());
+
+    let asking = Arc::clone(&chat);
+    let question = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        asking.stream(&ask("Budget?"), &GenParams::default(), &mut |_| true)
+    });
+    let hw = msd_hw::probe();
+    let choice = msd_hw::tier::TierChoice {
+        tier: msd_hw::tier::Tier::T1,
+        reason: String::new(),
+        gpu: None,
+    };
+    let started = Instant::now();
+    let file = msd_runtime::models::run_benchmark(
+        &fake_exe(),
+        &bench_model,
+        &hw,
+        &choice,
+        &Device::Cpu,
+        None,
+        "Fake-2B",
+        "fake",
+        &dir.join("bench-logs"),
+        None,
+        None,
+        &|| chat.is_asked(),
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the benchmark ended for the question: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        msd_runtime::models::bench_choice(&file),
+        None,
+        "nothing to store"
+    );
+    assert_eq!(
+        server.generation(),
+        0,
+        "the question loads nothing meanwhile"
+    );
+    chat.set_measuring(false);
+    let outcome = question.join().unwrap().unwrap();
+    assert!(outcome.text.contains("42,500"), "{}", outcome.text);
+    assert!(!chat.is_asked(), "answered");
+    server.stop();
+}
+
+#[test]
+fn a_question_during_the_benchmark_gets_the_model_that_is_already_loading() {
+    let dir = scratch("bench-shares-the-model");
+    // The model that answers takes 4 s to load ("lateready"), and the question comes meanwhile.
+    let name = "lateready-answers.gguf";
+    let server = ManagedServer::new(config(&dir, ServerRole::Chat, name, Device::Cpu));
+    let chat = Arc::new(LlamaChat::new(Arc::clone(&server), "Fake-2B", 4096));
+    chat.set_measuring(true);
+    let asking = Arc::clone(&chat);
+    let question = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        asking.stream(&ask("Budget?"), &GenParams::default(), &mut |_| true)
+    });
+    let choice = msd_hw::tier::TierChoice {
+        tier: msd_hw::tier::Tier::T1,
+        reason: String::new(),
+        gpu: None,
+    };
+    let file = msd_runtime::models::run_benchmark(
+        &fake_exe(),
+        &dir.join("models").join(name),
+        &msd_hw::probe(),
+        &choice,
+        &Device::Cpu,
+        None,
+        "Fake-2B",
+        "fake",
+        &dir.join("bench-logs"),
+        None,
+        Some(chat.as_ref()),
+        &|| chat.is_asked(),
+    );
+    assert_eq!(msd_runtime::models::bench_choice(&file), None);
+    assert!(chat.is_warm(), "the load was finished for the question");
+    chat.set_measuring(false);
+    let outcome = question.join().unwrap().unwrap();
+    assert!(outcome.text.contains("42,500"), "{}", outcome.text);
+    assert_eq!(server.generation(), 1, "loaded once");
+    server.stop();
+}
+
+#[test]
+fn a_question_that_waits_for_the_benchmark_can_be_stopped() {
+    let dir = scratch("bench-stop");
+    let server = ManagedServer::new(config(&dir, ServerRole::Chat, "answers.gguf", Device::Cpu));
+    let chat = LlamaChat::new(Arc::clone(&server), "Fake-2B", 4096);
+    chat.set_measuring(true);
+    let stop_at = Instant::now() + Duration::from_millis(300);
+    let outcome = chat
+        .stream_until(
+            &ask("Budget?"),
+            &GenParams::default(),
+            &|| Instant::now() >= stop_at,
+            &mut |_| true,
+        )
+        .unwrap();
+    assert!(outcome.cancelled);
+    assert!(stop_at.elapsed() < Duration::from_millis(600));
+    assert_eq!(server.generation(), 0, "nothing was loaded");
 }

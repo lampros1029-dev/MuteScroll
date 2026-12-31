@@ -12,6 +12,10 @@
 //!   other starts; a downloaded copy, which may live on another drive, is hashed at every start.
 //! - Before any server starts, the start check (plan 7.7, [`crate::startcheck`]) reads the
 //!   import tables and runs `llama-server --version`.
+//! - The reranker, when the manifest has one, runs on the CPU at below-normal priority. T2/T3 load
+//!   it last, after the embed server and the answer model's first measurement, and keep it; T1
+//!   loads it on the first search and unloads it when idle; T0 never uses it. Short memory keeps
+//!   it off, and search never waits for it to load.
 //! - A host thread keeps background servers polite (plan 4.3, [`crate::host`]).
 //! - Search never waits for any of this: empty slots mean BM25-only search.
 
@@ -36,8 +40,9 @@ use crate::chat::LlamaChat;
 use crate::embed::LlamaEmbedder;
 use crate::host;
 use crate::launch::{Device, ServerRole};
+use crate::rerank::LlamaReranker;
 use crate::startcheck::{self, StartCheck};
-use crate::supervisor::{ManagedServer, ServerConfig, ServerStatus};
+use crate::supervisor::{MakeRoom, ManagedServer, ServerConfig, ServerStatus};
 
 struct Runtime {
     data_root: PathBuf,
@@ -48,6 +53,7 @@ struct Runtime {
     benchmarking: AtomicBool,
     embed: Mutex<Option<Arc<ManagedServer>>>,
     chat: Mutex<Option<Arc<ManagedServer>>>,
+    rerank: Mutex<Option<Arc<ManagedServer>>>,
     tier: Mutex<Option<TierChoice>>,
     embed_model: Mutex<Option<String>>,
     chat_model: Mutex<Option<String>>,
@@ -60,6 +66,39 @@ fn slot() -> &'static Mutex<Option<Arc<Runtime>>> {
 }
 
 static CHAT_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// See [`chat_expected`].
+static CHAT_EXPECTED: AtomicBool = AtomicBool::new(false);
+
+/// The app has started, or starts the runtime again, and [`start_models_in`] follows.
+pub fn announce_start() {
+    if models().chat().is_none() {
+        CHAT_EXPECTED.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Whether [`start_models_in`] has run. Before it, a rebuild of a damaged library may take long.
+pub fn is_started() -> bool {
+    slot().lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Whether an installed answer model may still be published after this start: from
+/// [`announce_start`] until the runtime has published it or found that it cannot. A question asked
+/// in these seconds waits instead of hearing that there is no model.
+pub fn chat_expected() -> bool {
+    CHAT_EXPECTED.load(Ordering::SeqCst)
+}
+
+fn chat_not_expected() {
+    CHAT_EXPECTED.store(false, Ordering::SeqCst);
+}
+
+/// This runtime has no answer model to publish. One that was stopped says nothing about the next.
+fn no_chat_from(rt: &Runtime) {
+    if !stopped(rt) {
+        chat_not_expected();
+    }
+}
 
 /// Set by the app shell (`MSD_SAFE_MODE=1`): no GPU, no chat autoload (plan 7.7).
 pub const SAFE_MODE_ENV: &str = "MSD_SAFE_MODE";
@@ -132,6 +171,7 @@ pub fn start_models_with(
         benchmarking: AtomicBool::new(false),
         embed: Mutex::new(None),
         chat: Mutex::new(None),
+        rerank: Mutex::new(None),
         tier: Mutex::new(None),
         embed_model: Mutex::new(None),
         chat_model: Mutex::new(None),
@@ -141,7 +181,10 @@ pub fn start_models_with(
     std::thread::Builder::new()
         .name("msd-runtime".into())
         .spawn(move || run(worker))
-        .map_err(|e| format!("could not start the runtime thread: {e}"))?;
+        .map_err(|e| {
+            chat_not_expected();
+            format!("could not start the runtime thread: {e}")
+        })?;
     let watcher = Arc::clone(&rt);
     // Best effort: without it background work keeps its start-time priority.
     let _ = std::thread::Builder::new()
@@ -159,9 +202,10 @@ fn host_loop(rt: Arc<Runtime>) {
     let mut tick = 0u32;
     while !stopped(&rt) {
         let priority = host::background_priority(host::since_last_input());
+        // Apply on a change, and every 30 s for a server that restarted meanwhile. The reranker
+        // keeps its start-time priority: it only runs while somebody waits for a search.
         let embed = rt.embed.lock().ok().and_then(|e| e.clone());
         if let Some(server) = embed {
-            // Apply on a change, and every 30 s for a server that restarted meanwhile.
             if last_priority != Some(priority) || tick.is_multiple_of(30) {
                 server.set_background_priority(priority);
                 last_priority = Some(priority);
@@ -185,9 +229,11 @@ pub fn shutdown() {
 
 fn stop_runtime(rt: &Runtime) {
     rt.stop.store(true, Ordering::SeqCst);
+    chat_not_expected();
     models().set_chat(None);
     models().set_embedder(None);
-    for server in [rt.chat.lock(), rt.embed.lock()]
+    models().set_reranker(None);
+    for server in [rt.chat.lock(), rt.rerank.lock(), rt.embed.lock()]
         .into_iter()
         .filter_map(|g| g.ok().and_then(|mut s| s.take()))
     {
@@ -316,7 +362,7 @@ pub fn running_pids() -> Vec<u32> {
     let Some(rt) = guard.as_ref() else {
         return Vec::new();
     };
-    [&rt.embed, &rt.chat]
+    [&rt.embed, &rt.chat, &rt.rerank]
         .iter()
         .filter_map(|s| s.lock().ok().and_then(|g| g.clone()))
         .filter_map(|s| s.pid())
@@ -343,6 +389,10 @@ pub fn tier_choice() -> Option<TierChoice> {
 /// Stable embedding model id: the engine re-embeds when it changes.
 pub fn embed_model_id(c: &Component) -> String {
     format!("{}-{}", c.file.trim_end_matches(".gguf"), &c.sha256[..8])
+}
+
+pub fn rerank_model_id(c: &Component) -> String {
+    embed_model_id(c)
 }
 
 pub fn chat_model_id(c: &Component) -> String {
@@ -451,7 +501,7 @@ impl StartGate {
 }
 
 /// One line in `logs\runtime.log` (start checks; capped at 1 MB, then a fresh file).
-fn log_line(logs: &Path, line: &str) {
+pub(crate) fn log_line(logs: &Path, line: &str) {
     use std::io::Write;
     if std::fs::create_dir_all(logs).is_err() {
         return;
@@ -600,6 +650,11 @@ fn run(rt: Arc<Runtime>) {
         if chat_blocked && take_and_stop(&rt.chat) {
             models().set_chat(None);
         }
+        // A blocked reranker is no message: search works the same way without it.
+        let rerank_blocked = runtime_blocked || blocked(Role::Rerank);
+        if rerank_blocked && take_and_stop(&rt.rerank) {
+            models().set_reranker(None);
+        }
         let exe = manifest
             .by_role(Role::Runtime)
             .filter(|_| !runtime_blocked)
@@ -616,6 +671,7 @@ fn run(rt: Arc<Runtime>) {
                 match start_gate.allow(&exe, &logs, &startcheck::check_runtime) {
                     Ok(()) => Some(exe),
                     Err(message) => {
+                        no_chat_from(&rt);
                         set_message(&rt, Some(message));
                         sleep_unless_stopped(&rt, Duration::from_secs(5));
                         continue;
@@ -635,6 +691,13 @@ fn run(rt: Arc<Runtime>) {
         }
         if embed_blocked || chat_blocked {
             set_message(&rt, Some(COMPONENT_BLOCKED.into()));
+        }
+
+        let safe_mode = env_on(SAFE_MODE_ENV);
+        let chat_allowed =
+            CHAT_ENABLED.load(Ordering::SeqCst) && !env_on(HEADLESS_ENV) && choice.tier != Tier::T0;
+        if exe.is_none() || chat_c.is_none() || !chat_allowed {
+            no_chat_from(&rt);
         }
 
         // Embeddings: resident on the CPU.
@@ -681,9 +744,6 @@ fn run(rt: Arc<Runtime>) {
 
         // Chat: published once its files are verified; loads lazily except on T3.
         let have_chat = rt.chat.lock().map(|c| c.is_some()).unwrap_or(true);
-        let safe_mode = env_on(SAFE_MODE_ENV);
-        let chat_allowed =
-            CHAT_ENABLED.load(Ordering::SeqCst) && !env_on(HEADLESS_ENV) && choice.tier != Tier::T0;
         if let (Some(exe), Some(c), false, true) = (&exe, chat_c, have_chat, chat_allowed) {
             if Instant::now() >= chat_retry_at && !stopped(&rt) {
                 let model = layout.file_path(c);
@@ -708,6 +768,16 @@ fn run(rt: Arc<Runtime>) {
                     health_timeout: Duration::from_secs(300),
                     background: false,
                 });
+                // Answers come before the order of the results: when memory is short, the
+                // reranker gives its part back, and loads again at a later search if both fit.
+                let holder = Arc::downgrade(&rt);
+                let make_room: MakeRoom = Arc::new(move |short_mb| {
+                    let rerank = holder
+                        .upgrade()
+                        .and_then(|rt| rt.rerank.lock().ok().and_then(|r| r.clone()));
+                    rerank.is_some_and(|r| r.give_way(short_mb))
+                });
+                server.set_make_room(Some(Arc::clone(&make_room)));
                 let chat = Arc::new(LlamaChat::new(
                     Arc::clone(&server),
                     chat_model_id(c),
@@ -716,8 +786,10 @@ fn run(rt: Arc<Runtime>) {
                 seed_prompt_speeds(&chat, &rt.data_root, &chat_model_id(c));
                 if plan.benchmark.is_some() {
                     rt.benchmarking.store(true, Ordering::SeqCst);
+                    chat.set_measuring(true);
                 }
                 models().set_chat(Some(chat.clone()));
+                chat_not_expected();
                 if let Ok(mut m) = rt.chat_model.lock() {
                     *m = Some(chat_model_id(c));
                 }
@@ -735,6 +807,11 @@ fn run(rt: Arc<Runtime>) {
                         &chat_model_id(c),
                         &runtime_build(exe),
                         &logs,
+                        Some(make_room),
+                        Some(chat.as_ref()),
+                        // A question comes first: the benchmark ends, nothing is stored, and the
+                        // next start measures again.
+                        &|| chat.is_asked() || stopped(&rt),
                     );
                     // When neither device could be measured (the memory guard, a busy PC), the
                     // planned device stays and the benchmark runs again at the next start.
@@ -748,7 +825,8 @@ fn run(rt: Arc<Runtime>) {
                     }
                 }
                 rt.benchmarking.store(false, Ordering::SeqCst);
-                if choice.tier.eager_chat() && !safe_mode && !stopped(&rt) {
+                chat.set_measuring(false);
+                if choice.tier.eager_chat() && !safe_mode && !stopped(&rt) && !chat.is_warm() {
                     if let Err(message) = chat.warm_up() {
                         set_message(&rt, Some(message));
                         chat_retry_at = Instant::now() + Duration::from_secs(60);
@@ -757,6 +835,47 @@ fn run(rt: Arc<Runtime>) {
             }
         }
 
+        // The reranker, when there is one: published at once, loaded in the background. It comes
+        // last: at a first start the answer model is read from disk above to measure this PC, so
+        // the reranker's file is not read at the same time.
+        let have_rerank = rt.rerank.lock().map(|r| r.is_some()).unwrap_or(true);
+        let rerank_c = manifest
+            .by_role(Role::Rerank)
+            .filter(|c| !rerank_blocked && choice.tier != Tier::T0 && quick_ready(c, &layout));
+        if let (Some(exe), Some(c), false, false) = (&exe, rerank_c, have_rerank, stopped(&rt)) {
+            let server = ManagedServer::new(ServerConfig {
+                role: ServerRole::Rerank,
+                exe: exe.clone(),
+                model: layout.file_path(c),
+                logs_dir: logs.clone(),
+                ctx: 2048,
+                threads: hw.rerank_threads(),
+                preferred: Device::Cpu,
+                gpu_name: None,
+                pooling: None,
+                model_mb: c.size / (1024 * 1024),
+                health_timeout: Duration::from_secs(120),
+                background: true,
+            });
+            models().set_reranker(Some(Arc::new(LlamaReranker::new(
+                Arc::clone(&server),
+                rerank_model_id(c),
+            ))));
+            if let Ok(mut slot) = rt.rerank.lock() {
+                *slot = Some(Arc::clone(&server));
+            }
+            if choice.tier.eager_rerank() {
+                // On its own thread; a failure shows up as "fast mode" and is tried again later.
+                let _ = server.ensure_running_until(&|| true);
+            }
+        }
+
+        if let Some(server) = rt.rerank.lock().ok().and_then(|r| r.clone()) {
+            let idle = Duration::from_secs(choice.tier.chat_idle_unload_mins() * 60);
+            if !choice.tier.eager_rerank() && server.is_running() && server.idle_for() > idle {
+                server.stop();
+            }
+        }
         // Idle unload and remembering a forced CPU switch.
         if let Some(server) = rt.chat.lock().ok().and_then(|c| c.clone()) {
             let idle = Duration::from_secs(choice.tier.chat_idle_unload_mins() * 60);
@@ -941,6 +1060,11 @@ Question: In one sentence, what did Speaker 1 say about the budget?";
 
 /// Benchmark (plan 4.3): the same greedy prompt on the GPU and on the CPU. The GPU is kept only
 /// if its output is sane and its first characters agree with the CPU run, and it is faster.
+///
+/// `published` is the chat that answers questions, planned on `gpu`: the GPU half runs on its
+/// server, which stays loaded. A question that comes meanwhile gets that model as soon as it can
+/// answer. Loading a copy of its own for the measurement cost the first question a second load
+/// and a second compilation of the GPU's programs: 80 s in all on the reference PC.
 #[allow(clippy::too_many_arguments)]
 pub fn run_benchmark(
     exe: &Path,
@@ -952,8 +1076,11 @@ pub fn run_benchmark(
     model_id: &str,
     runtime: &str,
     logs: &Path,
+    make_room: Option<MakeRoom>,
+    published: Option<&LlamaChat>,
+    give_way: &dyn Fn() -> bool,
 ) -> BenchFile {
-    let measure = |device: &Device, name: Option<String>| -> Option<(BenchResult, String)> {
+    let own_server = |device: &Device, name: Option<String>| {
         let server = ManagedServer::new(ServerConfig {
             role: ServerRole::Chat,
             exe: exe.to_path_buf(),
@@ -970,6 +1097,17 @@ pub fn run_benchmark(
             health_timeout: Duration::from_secs(300),
             background: false,
         });
+        server.set_make_room(make_room.clone());
+        server
+    };
+    let measure = |device: &Device,
+                   name: Option<String>,
+                   published: Option<&LlamaChat>|
+     -> Option<(BenchResult, String)> {
+        let server = match published {
+            Some(chat) => Arc::clone(chat.server()),
+            None => own_server(device, name),
+        };
         let chat = LlamaChat::new(Arc::clone(&server), model_id, choice.tier.chat_ctx());
         if let Ok(mut o) = chat.overrides.lock() {
             *o = Some(serde_json::json!({"temperature": 0.0, "top_k": 1, "seed": 7}));
@@ -984,11 +1122,26 @@ pub fn run_benchmark(
             stop: Vec::new(),
         };
         // The first generation after a load compiles GPU pipelines; measure the second.
-        chat.warm_up().ok()?;
-        let result = chat.stream_measured(&messages, &params, &mut |_| true);
+        let warm = match published {
+            // A waiting question needs this load and these pipelines too, so neither is given up.
+            Some(answers) => answers.warm_up().map(|()| !give_way()),
+            None => chat.warm_up_until(give_way),
+        };
+        let result = match warm {
+            Ok(true) => {
+                Some(chat.stream_measured_until(&messages, &params, give_way, &mut |_| true))
+            }
+            _ => None,
+        };
         let actual = server.status().1;
-        server.stop();
-        let (outcome, timings) = result.ok()?;
+        if published.is_none() {
+            // Also after a load that was given up: it ends now and frees its memory.
+            server.stop();
+        }
+        let (outcome, timings) = result?.ok()?;
+        if outcome.cancelled {
+            return None;
+        }
         if &actual != device {
             // The memory guard or a crash moved it; it is not a measurement of `device`.
             return None;
@@ -1006,8 +1159,19 @@ pub fn run_benchmark(
             outcome.text,
         ))
     };
-    let gpu_run = measure(gpu, gpu_name);
-    let cpu_run = measure(&Device::Cpu, None);
+    let gpu_run = measure(gpu, gpu_name, published);
+    let cpu_run = if give_way() {
+        None
+    } else {
+        measure(&Device::Cpu, None, None)
+    };
+    if give_way() {
+        // Half a comparison decides nothing.
+        return BenchFile {
+            results: Vec::new(),
+            chosen: String::new(),
+        };
+    }
     let gpu_sane = gpu_run.as_ref().is_some_and(|(_, text)| sane_output(text));
     let agrees = match (&gpu_run, &cpu_run) {
         (Some((_, g)), Some((_, c))) => prefix_agrees(g, c),

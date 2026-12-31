@@ -2,7 +2,7 @@
 #   pwsh -NoProfile -File tests/installer/silent.ps1 -Installer <setup.exe> [-Root D:\msd-tmp\installer-tests]
 # Checks: /S /NS /D= installs per user without a window, a reboot or a shortcut, records the
 # version, does not start the app; a second /S of the same version repairs in place; /S
-# uninstall removes the app, keeps the data folder and every registry key goes. Fake profile and
+# uninstall removes the app, keeps the data folder and, in the registry, only its place. Fake profile and
 # test folders only (common.ps1). Exit code 1 when a check fails.
 param(
   [Parameter(Mandatory)] [string]$Installer,
@@ -45,7 +45,8 @@ try {
   $code = Uninstall-Silent $ctx
   Check "silent uninstall exits 0" ($code -eq 0) "exit $code"
   Check "install folder emptied" (-not (Test-Path "$($ctx.InstallDir)\MuteScrollDesktop.exe") -and -not (Test-Path "$($ctx.InstallDir)\uninstall.exe"))
-  Check "uninstall entry and HKCU keys removed" (-not (Test-Path $script:UninstKey) -and -not (Test-Path $script:MsdKey) -and -not (Test-Path $script:ProductKey))
+  Check "uninstall entry and the template's HKCU key removed" (-not (Test-Path $script:UninstKey) -and -not (Test-Path $script:ProductKey))
+  Check "of our HKCU key only the folder with the kept data stays" (Test-OnlyDataRootLeft $ctx)
   Check "without /DELETEAPPDATA the data folder and its marker stay" (Test-Path (Join-Path $ctx.DataRoot $script:Marker))
   Check "the bridge copy in DATA_ROOT\bin is removed" (-not (Test-Path (Join-Path $ctx.DataRoot "bin\mutescroll-desktop-mcp.exe")))
 } catch {

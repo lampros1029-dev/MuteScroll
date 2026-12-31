@@ -15,7 +15,7 @@ import { List, ListItem } from "@astryxdesign/core/List";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
-import { catalogs, useCopy, type Copy } from "../copy";
+import { catalogs, languageOf, pluralForm, useCopy, type Copy } from "../copy";
 import { kindText } from "../copy/kinds";
 import type { ImportItem, ImportReport, Library, Transcript } from "../ipc/bindings";
 import {
@@ -102,11 +102,17 @@ export function looksLikeTranscript(text: string): boolean {
   return stamped >= 2 || (stamped >= 1 && /^#\s/.test(lines[0]));
 }
 
+/** "1 passage · ready to search", "12 passages · ready to search". */
+export function passagesText(count: number, copy: Copy): string {
+  const one = pluralForm(count, languageOf(copy)) === "one";
+  return `${count} ${one ? copy.importPassageReadyOne : copy.importPassagesReady}`;
+}
+
 export function outcomeLabel(item: ImportItem, copy: Copy): string {
   switch (item.outcome) {
     case "added":
       return item.passages != null
-        ? `${item.passages} ${item.passages === 1 ? copy.importPassageReadyOne : copy.importPassagesReady}`
+        ? passagesText(item.passages, copy)
         : copy.addReady;
     case "updated":
       return item.upgraded ? copy.qaUpgraded : copy.importUpdated;
@@ -116,7 +122,7 @@ export function outcomeLabel(item: ImportItem, copy: Copy): string {
       // The UI's own sentence for the core's kind; the core's English only in the English UI.
       return (
         kindText(copy, "importReason", item.reason_kind) ??
-        (copy === catalogs.el ? null : item.reason) ??
+        (copy === catalogs.en ? item.reason : null) ??
         copy.importRejected
       );
   }
@@ -645,7 +651,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
                       <ListItem
                         key={`${item.file}-${index}`}
                         label={item.transcript?.title ?? item.file}
-                        description={row.description}
+                        // An element, not a string: Astryx cuts a string description after one line.
+                        description={<>{row.description}</>}
                         startContent={<StatusDot variant={row.variant} label={row.label} />}
                       />
                     );

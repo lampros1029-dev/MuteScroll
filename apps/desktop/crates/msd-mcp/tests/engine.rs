@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use msd_engine::{Engine, EngineOptions};
 use msd_mcp::engine_backend::{EngineBackend, EngineHandle};
+use msd_mcp::exec::run_tool;
 use msd_mcp::{pipe, DesktopServer, PipeHost, SharedPolicy};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -98,6 +99,61 @@ impl Session {
             .request("tools/call", json!({"name": tool, "arguments": arguments}))
             .await;
         response["result"].clone()
+    }
+}
+
+/// A talk pasted as one paragraph, with and without a time in front of it: an assistant gets the
+/// passage it asked for and can read to the end.
+#[test]
+fn an_assistant_reads_a_talk_pasted_as_one_paragraph() {
+    let talk: String = (0..900)
+        .map(|i| match i {
+            700 => "The bakery raised its prices to 3.20 euros in March. ".to_string(),
+            _ => format!("Remark {i} is about gardens, rivers and long walks in autumn. "),
+        })
+        .collect();
+    for body in [talk.clone(), format!("[00:00] {talk}")] {
+        let mut engine = Engine::new_with(EngineOptions {
+            embed_worker: false,
+            ..EngineOptions::default()
+        })
+        .unwrap();
+        engine.import_bytes("talk.txt", body.as_bytes()).unwrap();
+        engine.set_library_shared("lib_all", true).unwrap();
+        let backend = EngineBackend::new(EngineHandle::Shared(Arc::new(Mutex::new(engine))));
+        let call = |tool: &str, arguments: Value| {
+            run_tool(&backend, tool, arguments.as_object().unwrap())
+                .unwrap_or_else(|f| panic!("{tool}: {}", f.message))
+                .structured
+        };
+
+        let found = call("search", json!({"query": "bakery prices March"}));
+        let hit = &found["results"][0];
+        assert!(hit["text"].as_str().unwrap().contains("3.20 euros"));
+        let fetched = call("fetch", json!({"id": hit["id"]}));
+        let text = fetched["text"].as_str().unwrap();
+        assert!(text.contains("3.20 euros"), "{text}");
+        assert!(text.contains("Remark 698 is") && text.contains("Remark 702 is"));
+        assert!(text.chars().count() <= 6_000);
+
+        let mut read = String::new();
+        let mut cursor = Value::Null;
+        for _ in 0..40 {
+            let mut arguments = json!({"transcript_id": hit["transcript_id"]});
+            if !cursor.is_null() {
+                arguments["cursor"] = cursor.clone();
+            }
+            let page = call("read_transcript", arguments);
+            for segment in page["segments"].as_array().unwrap() {
+                read.push_str(segment["text"].as_str().unwrap());
+                read.push(' ');
+            }
+            cursor = page["next_cursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
+        assert_eq!(read, talk, "every word once, in order");
     }
 }
 

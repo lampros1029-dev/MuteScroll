@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use msd_types::api::{DownloadsScan, ImportItem, ImportProgress, Transcript};
+use msd_types::Lang;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_dialog::DialogExt;
 
@@ -20,6 +21,22 @@ const EXPORT_EXTENSIONS: &[&str] = &["txt", "md", "srt", "vtt", "json", "docx"];
 
 const SAMPLE_EN: &str = include_str!("../../../resources/samples/en/sample-interview.txt");
 const SAMPLE_EL: &str = include_str!("../../../resources/samples/el/sample-talk.txt");
+const SAMPLE_ES: &str = include_str!("../../../resources/samples/es/sample-talk.txt");
+const SAMPLE_DE: &str = include_str!("../../../resources/samples/de/sample-talk.txt");
+const SAMPLE_FR: &str = include_str!("../../../resources/samples/fr/sample-talk.txt");
+const SAMPLE_PT: &str = include_str!("../../../resources/samples/pt/sample-talk.txt");
+
+/// The second sample is in the language of the app, so a question in it finds something. The
+/// first one is English: together they show that one question reads both.
+fn sample_talk(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En | Lang::El => SAMPLE_EL,
+        Lang::Es => SAMPLE_ES,
+        Lang::De => SAMPLE_DE,
+        Lang::Fr => SAMPLE_FR,
+        Lang::Pt => SAMPLE_PT,
+    }
+}
 
 fn busy() -> String {
     "Import is busy. Try again.".to_string()
@@ -29,7 +46,7 @@ fn language() -> String {
     crate::setup::current_settings().language
 }
 
-/// Rejected items carry `reason_kind`; in the Greek UI the reason itself is Greek too.
+/// Rejected items carry `reason_kind`; the reason itself is in the language of the app.
 fn localized(mut items: Vec<ImportItem>) -> Vec<ImportItem> {
     let lang = language();
     for item in &mut items {
@@ -158,35 +175,28 @@ pub fn import_paste(
     )]))
 }
 
-/// The two bundled sample transcripts (English and Greek).
+/// The two bundled sample transcripts: English, and the language of the app.
 #[tauri::command(async)]
 pub fn import_sample() -> Result<Vec<ImportItem>, String> {
     let _busy = crate::headless::begin("import");
+    let talk = sample_talk(crate::setup::ui_lang());
     let guard = engine().lock().map_err(|_| busy())?;
     Ok(localized(vec![
         guard.import_file_bytes("sample-interview.txt", SAMPLE_EN.as_bytes(), None),
-        guard.import_file_bytes("sample-talk.txt", SAMPLE_EL.as_bytes(), None),
+        guard.import_file_bytes("sample-talk.txt", talk.as_bytes(), None),
     ]))
 }
 
 /// Open the system file dialog, then import what the user picked.
 #[tauri::command(async)]
 pub fn import_choose(app: AppHandle, library: Option<String>) -> Result<Vec<ImportItem>, String> {
-    let el = crate::setup::current_settings().language == "el";
+    let own = crate::setup::ui_texts();
     let mut dialog = app
         .dialog()
         .file()
-        .set_title(if el {
-            "Προσθήκη απομαγνητοφωνήσεων"
-        } else {
-            "Add transcripts"
-        })
+        .set_title(own.choose_transcripts)
         .add_filter(
-            if el {
-                "Απομαγνητοφωνήσεις MuteScroll"
-            } else {
-                "MuteScroll transcripts"
-            },
+            own.transcripts_filter,
             &["txt", "md", "srt", "vtt", "json", "docx", "zip"],
         );
     if let Some(window) = tauri::Manager::get_webview_window(&app, crate::setup::MAIN_WINDOW) {
@@ -283,6 +293,19 @@ fn msd_ingest_job_id(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_language_has_a_sample_talk_the_importer_reads() {
+        for lang in Lang::ALL {
+            let mut engine = msd_engine::Engine::new();
+            engine
+                .import_bytes("sample-talk.txt", sample_talk(lang).as_bytes())
+                .expect("sample");
+            let list = engine.list_transcripts();
+            assert_eq!(list.len(), 1, "{lang:?}");
+            assert!(!list[0].1.trim().is_empty(), "{lang:?} has a title");
+        }
+    }
 
     #[test]
     fn an_import_counts_as_busy_while_it_runs() {

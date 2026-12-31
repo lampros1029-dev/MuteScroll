@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { catalogs } from "../copy";
 import { copy } from "../copy/en";
 import { copyEl } from "../copy/el";
+import { LANGUAGE_CODES } from "../languages";
 import type { Citation, ImportItem, Library, Segment, Transcript } from "../ipc/bindings";
 import { looksLikeTranscript, markSamples, membersOf, outcomeLabel, reportCounts } from "./library";
 import {
@@ -10,6 +12,7 @@ import {
   applyDone,
   citationLabel,
   defaultScopeLabel,
+  finishedChat,
   isRefusal,
   quotedLines,
   stoppedNote,
@@ -28,7 +31,7 @@ import {
 import { articlesFor, filterArticles, shortcuts } from "./screens/Help";
 import { hoursText, librarySummary, statusText } from "./screens/Libraries";
 import { citedPassage, focusFromStamp, focusIndex, markUncertain, segmentAt } from "./screens/Reader";
-import { confidenceLabel, creatorsOf, labDetails, modeLabel } from "./screens/Search";
+import { confidenceLabel, creatorsOf, labDetails, modeLabel, refineResults } from "./screens/Search";
 
 const segments: Segment[] = [
   { idx: 0, start_ms: 0, end_ms: 4000, speaker: "Speaker 1", text: "a" },
@@ -77,11 +80,11 @@ describe("Ask", () => {
     ]);
   });
 
-  it("recognises refusals in English and Greek", () => {
-    expect(isRefusal("Your transcripts don't cover this.", copy)).toBe(true);
-    expect(isRefusal("Οι απομαγνητοφωνήσεις σου δεν καλύπτουν αυτό το θέμα.", copyEl)).toBe(true);
-    expect(isRefusal("Not found in your transcripts.", copy)).toBe(true);
-    expect(isRefusal("Pricing stays the same. [1]", copy)).toBe(false);
+  it("recognises refusals", () => {
+    expect(isRefusal("Your transcripts don't cover this.")).toBe(true);
+    expect(isRefusal("Οι απομαγνητοφωνήσεις σου δεν καλύπτουν αυτό το θέμα.")).toBe(true);
+    expect(isRefusal("Not found in your transcripts.")).toBe(true);
+    expect(isRefusal("Pricing stays the same. [1]")).toBe(false);
   });
 
   it("labels citations [n] Title @ mm:ss and copies answers with the AI label and sources", () => {
@@ -180,6 +183,18 @@ describe("Ask outcomes", () => {
     expect(applyDone(base, { citations: [], status: "answered", conversation_id: "c9" }, copy).conversationId).toBe("c9");
   });
 
+  it("a finished answer keeps the chat that is on the screen", () => {
+    const done = { citations: [], status: "answered", answer: "Partial, now whole.", conversation_id: "c9" };
+    const own = finishedChat({ id: null, turns: [base] }, "k", done, copy);
+    expect(own.id).toBe("c9");
+    expect(own.turns[0]).toMatchObject({ answer: "Partial, now whole.", status: "done" });
+    // Without an id (stopped before anything was stored) the chat stays the one it was.
+    expect(finishedChat({ id: "c9", turns: [base] }, "k", { citations: [], stopped: true }, copy).id).toBe("c9");
+    // The question is no longer on the screen: the next one belongs to the chat that is.
+    const other = { id: "c2", turns: [{ ...base, key: "history-c2-0", status: "done" as const }] };
+    expect(finishedChat(other, "k", done, copy)).toBe(other);
+  });
+
   it("shows answer checks except low confidence and Stop, which have their own lines", () => {
     const turn = applyDone(
       base,
@@ -207,6 +222,9 @@ describe("Chatbot editor", () => {
     expect(saved.instructions).toHaveLength(600);
     expect(saved.starters).toEqual(["one", "two", "three", "four"]);
     expect(saved.name).toBe("New chat profile");
+    vi.stubGlobal("window", { localStorage: { getItem: () => "de" } });
+    expect(profileForSave({ ...DEFAULT_CHATBOT, name: "" }, []).name).toBe(catalogs.de.chatbotNewName);
+    vi.unstubAllGlobals();
   });
 
   it("gives new profiles an unused id", () => {
@@ -285,15 +303,18 @@ describe("Connect", () => {
     expect(logTime(at, "en")).not.toMatch(/π\.μ\.|μ\.μ\./);
     expect(logTime(at, "en")).toMatch(/2026/);
     expect(logTime(at, "el")).toMatch(/2026/);
+    expect(logTime(at, "de")).toMatch(/24\.12\.2026/);
     expect(logTime("not a date", "en")).toBe("not a date");
   });
 });
 
 describe("Help", () => {
-  it("falls back to English where no Greek draft exists, in the same order", () => {
+  it("shows the same articles in the same order in every language", () => {
     const en = articlesFor("en");
     const el = articlesFor("el");
-    expect(el.map((article) => article.id)).toEqual(en.map((article) => article.id));
+    for (const code of LANGUAGE_CODES) {
+      expect(articlesFor(code).map((article) => article.id), code).toEqual(en.map((article) => article.id));
+    }
     expect(el.find((article) => article.id === "getting-started")?.markdown).not.toBe(
       en.find((article) => article.id === "getting-started")?.markdown,
     );
@@ -357,5 +378,19 @@ describe("Real IPC details (23 Dec)", () => {
     expect(acceptsEvent("k1", "k1", undefined)).toBe(true);
     expect(acceptsEvent("k1", "k1", "k2")).toBe(false);
     expect(acceptsEvent(null, "k1", "k1")).toBe(false);
+  });
+});
+
+describe("search refines its first results", () => {
+  const answer = (rerank_mode: string) => ({ results: [], confidence: "high", search_mode: "hybrid", rerank_mode });
+
+  it("shows the reranked order unless the list is in use or the reranker did not run", () => {
+    const quick = answer("none");
+    const better = answer("on");
+    expect(refineResults(quick, better, false)).toBe(better);
+    expect(refineResults(quick, better, true)).toBe(quick);
+    expect(refineResults(quick, answer("fast mode"), false)).toBe(quick);
+    // The quick search failed or was slower: anything is better than nothing.
+    expect(refineResults(null, better, true)).toBe(better);
   });
 });

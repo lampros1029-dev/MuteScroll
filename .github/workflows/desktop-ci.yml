@@ -45,6 +45,25 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: npm run e2e
 
+  ui-fits:
+    name: every screen fits in six languages (Windows fonts)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: apps/desktop/ui
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/ui/package-lock.json
+      - run: npm ci
+      # The runner's own Chrome (playwright.config.ts: channel "chrome").
+      - run: npx playwright test e2e/languages.spec.ts --workers=1
+
   supply-chain:
     name: cargo-deny (licences, advisories, sources)
     runs-on: ubuntu-latest

@@ -60,7 +60,7 @@ mod tests {
 }
 
 /// Turns the switch on or off; with no argument it only reads it. Returns the switch.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn assistants_set_allowed(allowed: Option<bool>) -> Result<bool, String> {
     let policy = crate::mcp_host::policy();
     if let Some(allowed) = allowed {
@@ -71,7 +71,7 @@ pub fn assistants_set_allowed(allowed: Option<bool>) -> Result<bool, String> {
 
 /// Answers "Allow «client» to search your libraries?" when `client` and `allow` are given.
 /// Always returns the current state (`allowed`, `pending`, `clients`).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn assistants_decide_client(
     client: Option<String>,
     allow: Option<bool>,

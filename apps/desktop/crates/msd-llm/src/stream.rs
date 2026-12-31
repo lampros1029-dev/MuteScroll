@@ -60,6 +60,8 @@ impl Limits {
 pub enum StopReason {
     Finished,
     User,
+    /// The model did not finish loading within [`LOAD_WAIT`].
+    LoadTimeout,
     FirstTokenTimeout,
     TotalTimeout,
 }
@@ -80,13 +82,18 @@ impl StreamResult {
 
 pub enum StreamEvent<'a> {
     Delta(&'a str),
+    /// The request waits for the model to load (sent once, after [`LOADING_NOTICE`]).
+    Loading,
+    /// The model has the request now (only after `Loading`).
+    Reading,
     /// No first token after `slow_notice`.
     Slow,
 }
 
 enum Msg {
-    /// The request reached the model (after a model load or an earlier generation).
-    Started,
+    /// The request reached the model (after a model load or an earlier generation), with the
+    /// extra first-token time of a freshly loaded model.
+    Started(Duration),
     Piece(String),
     Done(Result<GenOutcome, String>),
 }
@@ -94,6 +101,9 @@ enum Msg {
 /// Longest wait for the request to reach the model (a model load: the runtime's own health
 /// limit is 300 s). The first-token and total limits count from the request, not this wait.
 pub const LOAD_WAIT: Duration = Duration::from_secs(300);
+
+/// A warm model takes the request at once; after this long the person is told that it loads.
+pub const LOADING_NOTICE: Duration = Duration::from_millis(1500);
 
 /// Stream one reply. `on_event` sees batched text and the slow notice.
 pub fn stream_cancellable(
@@ -119,8 +129,8 @@ pub fn stream_cancellable(
             };
             let halted = || worker_halt.load(Ordering::SeqCst);
             let started_tx = tx.clone();
-            let mut on_started = || {
-                let _ = started_tx.send(Msg::Started);
+            let mut on_started = |extra: Duration| {
+                let _ = started_tx.send(Msg::Started(extra));
             };
             let result = model.stream_until_started(
                 &messages,
@@ -139,6 +149,10 @@ pub fn stream_cancellable(
     // The limits count from the request: a question asked while the model loads, or while the
     // start-up warm-up holds it, is not timed out by that wait (found by the native E2E run).
     let mut request_at: Option<Instant> = None;
+    // A freshly loaded model gets the runtime's longer first-token limit here as well: without
+    // it the first answer after a start ended at the usual 30 s (30 Dec 2026).
+    let mut cold_extra = Duration::ZERO;
+    let mut loading_sent = false;
     let mut text = String::new();
     let mut pending = String::new();
     let mut last_flush = Instant::now();
@@ -155,11 +169,14 @@ pub fn stream_cancellable(
 
     loop {
         let (clock, allowance) = match request_at {
-            Some(at) => (at.elapsed(), Duration::ZERO),
+            Some(at) => (at.elapsed(), cold_extra),
             None => (started.elapsed(), LOAD_WAIT),
         };
         let reason = if cancel.is_cancelled() {
             Some(StopReason::User)
+        } else if request_at.is_none() && clock >= limits.first_token.min(limits.total) + allowance
+        {
+            Some(StopReason::LoadTimeout)
         } else if first_token_after.is_none() && clock >= limits.first_token + allowance {
             Some(StopReason::FirstTokenTimeout)
         } else if clock >= limits.total + allowance {
@@ -179,7 +196,7 @@ pub fn stream_cancellable(
                         outcome = result.ok();
                         break;
                     }
-                    Ok(Msg::Started | Msg::Piece(_)) => {}
+                    Ok(Msg::Started(_) | Msg::Piece(_)) => {}
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
@@ -191,13 +208,26 @@ pub fn stream_cancellable(
                 first_token_after,
             });
         }
-        if !slow_sent && first_token_after.is_none() && started.elapsed() >= limits.slow_notice {
+        if request_at.is_none() && !loading_sent && clock >= LOADING_NOTICE {
+            loading_sent = true;
+            on_event(StreamEvent::Loading);
+        }
+        if !slow_sent
+            && first_token_after.is_none()
+            && request_at.is_some_and(|at| at.elapsed() >= limits.slow_notice)
+        {
             slow_sent = true;
             on_event(StreamEvent::Slow);
         }
         match rx.recv_timeout(poll) {
-            Ok(Msg::Started) => {
-                request_at.get_or_insert_with(Instant::now);
+            Ok(Msg::Started(extra)) => {
+                if request_at.is_none() {
+                    request_at = Some(Instant::now());
+                    cold_extra = extra;
+                    if loading_sent {
+                        on_event(StreamEvent::Reading);
+                    }
+                }
             }
             Ok(Msg::Piece(piece)) => {
                 if first_token_after.is_none() {
@@ -448,6 +478,8 @@ mod tests {
     struct Loading {
         load: Duration,
         think: Duration,
+        /// Extra first-token time the runtime grants a freshly loaded model.
+        cold: Duration,
     }
 
     impl ChatModel for Loading {
@@ -478,11 +510,11 @@ mod tests {
             messages: &[ChatMessage],
             params: &GenParams,
             cancelled: &dyn Fn() -> bool,
-            on_started: &mut dyn FnMut(),
+            on_started: &mut dyn FnMut(Duration),
             on_delta: &mut dyn FnMut(&str) -> bool,
         ) -> Result<GenOutcome, String> {
             std::thread::sleep(self.load);
-            on_started();
+            on_started(self.cold);
             self.stream_until(messages, params, cancelled, on_delta)
         }
     }
@@ -499,6 +531,7 @@ mod tests {
             Arc::new(Loading {
                 load: Duration::from_millis(900),
                 think: Duration::from_millis(50),
+                cold: Duration::ZERO,
             }),
             messages(),
             GenParams::default(),
@@ -514,6 +547,7 @@ mod tests {
             Arc::new(Loading {
                 load: Duration::from_millis(50),
                 think: Duration::from_millis(1500),
+                cold: Duration::ZERO,
             }),
             messages(),
             GenParams::default(),
@@ -523,6 +557,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stuck.reason, StopReason::FirstTokenTimeout);
+        // The same wait right after a model load: the runtime's extra time counts here too.
+        let cold = stream_cancellable(
+            Arc::new(Loading {
+                load: Duration::from_millis(50),
+                think: Duration::from_millis(1500),
+                cold: Duration::from_secs(5),
+            }),
+            messages(),
+            GenParams::default(),
+            &CancelToken::new(),
+            &limits,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(cold.reason, StopReason::Finished);
+        assert_eq!(cold.text, "Answer.");
+    }
+
+    #[test]
+    fn a_long_load_is_announced_once_and_then_the_reading() {
+        let mut seen = Vec::new();
+        let result = stream_cancellable(
+            Arc::new(Loading {
+                load: LOADING_NOTICE + Duration::from_millis(600),
+                think: Duration::from_millis(50),
+                cold: Duration::ZERO,
+            }),
+            messages(),
+            GenParams::default(),
+            &CancelToken::new(),
+            &Limits::cpu(),
+            &mut |event| {
+                seen.push(match event {
+                    StreamEvent::Loading => "loading",
+                    StreamEvent::Reading => "reading",
+                    StreamEvent::Slow => "slow",
+                    StreamEvent::Delta(_) => "text",
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(result.reason, StopReason::Finished);
+        assert_eq!(seen, ["loading", "reading", "text"]);
     }
 
     #[test]

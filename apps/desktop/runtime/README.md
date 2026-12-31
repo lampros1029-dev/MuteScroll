@@ -9,6 +9,7 @@ is the pin. The Windows x64 Vulkan asset and its SHA-256 are in `../resources/co
 | `llama-b13465-bin-win-vulkan-x64.zip` | GitHub release asset digest | 31,011,026 | `1cdabd06…624acd1` |
 | `embeddinggemma-2-Q8_0.gguf` | ggml-org/embeddinggemma-2-GGUF @ `6ea3e3a` (HF `lfs.oid`) | 309,855,456 | `2188ac1d…40b09135` |
 | `Qwen3.5-2B-Q4_K_M.gguf` | unsloth/Qwen3.5-2B-GGUF @ `f6d5376` (HF `lfs.oid`) | 1,280,835,840 | `aaf42c8b…14699223` |
+| `multilingual-reranker-small-v1.2-Q8_0.gguf` | Q-P1NG/multilingual-reranker-small-GGUF @ `a0e2e10` (HF `lfs.oid`) | 164,358,208 | `fdc769dc…af27478d` |
 
 ## Clean PCs need the Visual C++ runtime
 

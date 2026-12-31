@@ -19,7 +19,9 @@ pub mod verify;
 pub use download::{state_key, state_label, Control, DownloadError, DownloadJob, DownloadState};
 pub use flags::Flags;
 pub use manager::{Listener, Manager};
-pub use manifest::{Component, Kind, Layout, Manifest, Role, EMBED_ID, RUNTIME_ID, STARTER_ID};
+pub use manifest::{
+    Component, Kind, Layout, Manifest, Role, EMBED_ID, RERANK_ID, RUNTIME_ID, STARTER_ID,
+};
 pub use net::{CostProbe, NetConfig, NetCost, ProxySetting};
 pub use verify::hash_matches;
 

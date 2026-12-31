@@ -12,14 +12,17 @@ mod imp {
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW,
-        RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+        RegFlushKey, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RRF_RT_REG_SZ,
     };
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// Written through to the disk: the old data folder is deleted right after the new one is
+    /// recorded here.
     pub fn write_string(key: &str, value: &str, data: &str) -> Result<(), String> {
         let (k, v, d) = (wide(key), wide(value), wide(data));
         let mut handle: HKEY = std::ptr::null_mut();
@@ -31,7 +34,7 @@ mod imp {
                 0,
                 std::ptr::null(),
                 REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
                 std::ptr::null(),
                 &mut handle,
                 std::ptr::null_mut(),
@@ -44,7 +47,10 @@ mod imp {
         // SAFETY: `handle` is open; `d` is a NUL-terminated wide string of `len` bytes.
         let rc = unsafe { RegSetValueExW(handle, v.as_ptr(), 0, REG_SZ, d.as_ptr().cast(), len) };
         // SAFETY: `handle` was opened above and is closed once.
-        unsafe { RegCloseKey(handle) };
+        unsafe {
+            RegFlushKey(handle);
+            RegCloseKey(handle);
+        }
         if rc != ERROR_SUCCESS {
             return Err(format!("could not write the registry value (error {rc})"));
         }

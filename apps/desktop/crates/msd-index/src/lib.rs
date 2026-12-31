@@ -14,7 +14,7 @@ pub mod vectors;
 
 pub use catalog::{CatalogStore, ChatbotRecord, ConversationRecord, MessageRecord};
 pub use chunk::chunk_transcript;
-pub use fts::{query_terms, QueryTerms};
+pub use fts::{query_terms, query_terms_in, QueryTerms};
 pub use schema::{DEFAULT_LIBRARY_ID, DEFAULT_LIBRARY_NAME};
 pub use sqlite::{
     library_name_norm, query_cache_key, query_cache_key_with, ChunkFilter, ChunkRow, CorpusCounts,

@@ -1,0 +1,5 @@
+Charla de ejemplo
+
+[00:03] Speaker 1: Guardamos las palabras tal como se dijeron.
+[00:11] Speaker 1: Cada respuesta muestra dónde se dijo.
+[00:18] Speaker 2: La búsqueda encuentra el momento en que se dijo una palabra.

@@ -204,6 +204,10 @@ pub struct SearchResponse {
     /// then describes the vectors that answered this search.
     #[serde(default)]
     pub reembedding: bool,
+    /// Only with confidence `none`, when `results` is empty: up to 3 closest passages, for people
+    /// to judge themselves. Assistants do not get them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closest: Vec<SearchHit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +317,10 @@ pub struct AnswerSource {
     /// Verbatim hit lines, shown under the answer as the quoted lines.
     #[serde(default)]
     pub quote: String,
+    /// The lines of `quote` that are the best hit's, for when the rest does not fit in a prompt.
+    /// Stays inside the app's own process.
+    #[serde(skip)]
+    pub best_quote: String,
     /// `Title @ [12:34]–[13:10]`.
     #[serde(default)]
     pub citation: String,
@@ -408,7 +416,7 @@ pub struct ChatDone {
     pub low_confidence: bool,
     #[serde(default)]
     pub badges: Vec<AnswerBadge>,
-    /// `en` or `el`.
+    /// The language of the answer: a code of a language the app speaks (`en`, `el`, `es`, ...).
     #[serde(default)]
     pub language: String,
     #[serde(default)]
@@ -584,7 +592,7 @@ pub struct RuntimeStatus {
     /// Plain message for the Repair screen when something failed.
     #[serde(default)]
     pub message: Option<String>,
-    /// Stable kind of `message`, so the UI writes it in English or Greek: `low_memory`,
+    /// Stable kind of `message`, so the UI writes it in its own language: `low_memory`,
     /// `crashed`, `blocked`, `missing_dll`, `not_installed`, `exited`, `timeout`, `io`,
     /// `downloading`, `damaged` or `other`.
     #[serde(default)]
@@ -617,7 +625,7 @@ pub struct ImportItem {
     pub chunks: u64,
     #[serde(default)]
     pub injection_flag: bool,
-    /// Stable key for `reason` (wave 3), so the UI can write it in English or Greek. The list is
+    /// Stable key for `reason` (wave 3), so the UI can write it in its own language. The list is
     /// `msd_engine::kinds::IMPORT_REASON_KINDS`.
     #[serde(default)]
     pub reason_kind: Option<String>,
@@ -674,6 +682,9 @@ pub struct Passage {
     /// Verbatim lines of the hit chunk(s) only.
     #[serde(default)]
     pub quote: String,
+    /// The best hit's lines of `quote` (see [`AnswerSource::best_quote`]).
+    #[serde(skip)]
+    pub best_quote: String,
     #[serde(default)]
     pub est_tokens: u32,
     #[serde(default)]

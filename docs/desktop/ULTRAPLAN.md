@@ -447,6 +447,8 @@ Raw RRF scores do not compare across queries, so the floor uses calibrated featu
 ### 3.12 Small-to-big context expansion
 Retrieval unit: the chunk (≈ 220 tokens). Answer unit: a window of whole segments: the hit's `[seg_from, seg_to]` extended alternately left and right until +45 s each side or the per-passage token budget (T1 300, T2 450, T3 600 exact tokens). Windows from one transcript that overlap or sit within 30 s merge into one passage listing both hit ids; passage order follows the best hit's rank. `fetch(id, context_seconds)` and the chat prompt builder call the same function, so the app and assistants see the same evidence.
 
+(31 December 2026) When the best passage is a clear match (reranker score σ ≥ 0.1), passages the reranker finds fifty times less relevant are not given to the answer model (`msd-retrieve/src/rerank.rs`, `for_the_answer`). Search still shows them, and a question about one transcript keeps all of them. A question asked while the app starts waits for the installed model (90 s from the runtime's start, 35 s for an assistant) and says so; Stop works.
+
 ### 3.13 Snippets, citations, URLs
 - **Query-biased snippet** (MCP, ≤ 1,200 characters per hit): split the chunk into sentences, score each by IDF-weighted matched stems (+0.5 if it contains a query number), take the contiguous sentence window with the best score that fits (ties to earlier text). Its `start`/`end` come from the segments it covers, which is tighter than the chunk's span.
 - **Timestamp label**: Rust port of MuteScroll's `formatTimestamp(seconds, totalSeconds)` (`[MM:SS]` under 1 h, `[HH:MM:SS]` otherwise). Two TS copies exist today (`packages/shared/src/credits.ts`, `apps/web/src/lib/format.ts`).
@@ -669,6 +671,7 @@ Sanitizing before insertion: control, bidi and zero-width characters stripped; `
 - One generation at a time; a new question while one streams shows "queued" (the user can Stop the first).
 
 ### 4.7 Answer checks (deterministic; they add visible badges and never rewrite the answer)
+0. (31 December 2026) The words and numbers of an answer are never changed. A source number is: when the passage it names shares little with its sentence and another passage in the sentence's language holds most of its words and every number it states, `[n]` is pointed there. An answer with no `[n]` at all gets one after each sentence a passage clearly holds (`msd-llm/src/cite.rs`). A source opens at the line that holds the claim: by its words and numbers, and for a talk in another language by meaning (`focus.rs`).
 1. Every `[n]` must exist; invalid ones are shown struck through with "no such source".
 2. **Number check**: every number in the answer, normalized as in 3.3 (so `3,5` ≡ `3.5`), must appear in the passages it cites, else in any passage. A miss shows "Number not found in your transcripts: 35%. Check the quoted lines." This upholds "numbers are never changed".
 3. No citation and no refusal: "Not supported by a cited passage; check the lines below."
@@ -1081,7 +1084,7 @@ Safe mode: no GPU, no chat autoload (the starter model on CPU only when asked), 
 tracing with daily rotation, ≤ 7 files or 50 MB total. INFO never contains transcript text, questions, answers, tokens, or paths with the user name (`%USERPROFILE%` → `~`). A debug switch logs more, turns itself off after 24 h and says so. "Create diagnostics file" builds a zip (app version and commit; Windows build; CPU model and AVX/AVX2/AVX-512; RAM; GPU, VRAM, driver, recorded device-lost/TDR events (4.3), DXGI-to-Vulkan device mapping; tier, backend, `bench.json`; component sizes and hash status; free disk; detected assistants and entry status; Connections log counts without queries; last 3 logs; crash files), shows a preview, and opens `mailto:mutescroll.xyz@gmail.com?subject=MuteScroll Desktop <version> diagnostics`. A mailto link cannot attach files, so the app also opens Explorer with the zip selected (`explorer.exe /select,<zip>`) next to the text "Attach this file to the email". Nothing uploads automatically; no Sentry.
 
 ### 7.9 Uninstall result (tested)
-Removed: INSTALL_DIR, shortcuts, protocol handler, HKCU keys, `DATA_ROOT\bin`, the EBWebView cache, our assistant entries (restored from backups or removed by key). Kept unless the box is ticked: libraries, sources, originals, models, chats, logs. The /desktop FAQ lists every leftover path.
+Removed: INSTALL_DIR, shortcuts, protocol handler, HKCU keys (except the place of a data or models folder the user had moved, when the data stays), `DATA_ROOT\bin`, the EBWebView cache, our assistant entries (restored from backups or removed by key). Kept unless the box is ticked: libraries, sources, originals, models, chats, logs. The /desktop FAQ lists every leftover path.
 
 ### 7.10 Later channels
 Microsoft Store MSIX (v1.1, D6: binaries inside the package per policy 10.2.2, an App Execution Alias for the bridge, the generative-AI disclosure per 11.16, personal publisher name); winget manifest after v1 stabilises; ARM64 (v1.1, native aarch64 + llama.cpp cpu-arm64/vulkan-arm64).

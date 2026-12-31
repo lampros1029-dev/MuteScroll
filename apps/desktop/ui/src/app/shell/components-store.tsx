@@ -22,6 +22,7 @@ import { errorText, inTauri, invokeCommand, invokeOptional, listenEvent } from "
 import {
   applyProgress,
   isBusy,
+  isResumable,
   summarize,
   ThroughputMeter,
   toComponentRows,
@@ -189,24 +190,17 @@ export function ComponentsProvider({ children }: { children: ReactNode }) {
   );
 
   const pauseAll = useCallback(async () => {
-    for (const row of rowsRef.current) {
-      if (row.status === "downloading" || row.status === "waiting") {
-        try {
-          await invokeCommand("components_pause", { id: row.id });
-        } catch (problem) {
-          setError(errorText(problem) || "components_pause");
-        }
-      }
+    try {
+      // One command: the core also stops what waits in the queue, which the rows do not show.
+      await invokeCommand("components_pause_all");
+    } catch (problem) {
+      setError(errorText(problem) || "components_pause_all");
     }
     await refresh();
   }, [refresh]);
 
   const resumeAll = useCallback(async () => {
-    await startMany(
-      rowsRef.current
-        .filter((row) => row.status === "paused" || row.status === "failed")
-        .map((row) => row.id),
-    );
+    await startMany(rowsRef.current.filter(isResumable).map((row) => row.id));
   }, [startMany]);
 
   const moveTo = useCallback(

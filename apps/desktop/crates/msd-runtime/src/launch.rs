@@ -3,6 +3,11 @@
 //! a relative ASCII file name with the working directory set to the models folder, so a Greek
 //! profile path never reaches argv.
 
+use std::collections::VecDeque;
+
+/// Ports given out lately that [`free_port`] does not give again.
+const PORTS_REMEMBERED: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerRole {
     Embed,
@@ -116,6 +121,10 @@ impl LaunchPlan {
                 push(&mut a, "--reasoning-budget", "0".into());
                 a.push("--no-mmproj".into());
                 a.push("--cache-prompt".into());
+                // The slot itself keeps the last conversation, so a follow-up question stays fast.
+                // Without this limit the server also keeps every earlier prompt in memory: about
+                // 130 MB per question, up to 8 GB (measured on b13465, 25 Dec 2026).
+                push(&mut a, "--cache-ram", "0".into());
                 if let Some(b) = self.batch {
                     push(&mut a, "-b", b.to_string());
                 }
@@ -136,8 +145,13 @@ impl LaunchPlan {
             ServerRole::Rerank => {
                 a.push("--rerank".into());
                 push(&mut a, "-c", self.ctx.to_string());
-                push(&mut a, "-ub", "1024".into());
+                // One question with one passage must fit one physical batch.
+                push(&mut a, "-b", self.ctx.to_string());
+                push(&mut a, "-ub", self.ctx.to_string());
                 push(&mut a, "-np", "1".into());
+                // Nothing to reuse between passages; without these it keeps up to 8 GB of states.
+                a.push("--no-cache-prompt".into());
+                push(&mut a, "--cache-ram", "0".into());
             }
         }
         if let Some(ub) = self.ubatch {
@@ -187,9 +201,29 @@ pub fn spawn_args(plan: &LaunchPlan) -> Vec<String> {
 
 /// A free loopback port. The server binds it right after; a lost race shows up as a bind
 /// failure and the supervisor retries with a new port.
+///
+/// Windows may give the same free port twice until somebody binds it, and a model server takes a
+/// moment to do so. Two servers that start together would then share one address: the first to
+/// bind answers the health check of both, and refuses the other's key. So a port is not given
+/// again while the last [`PORTS_REMEMBERED`] are younger.
 pub fn free_port() -> std::io::Result<u16> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.port())
+    static GIVEN: std::sync::Mutex<VecDeque<u16>> = std::sync::Mutex::new(VecDeque::new());
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    // Held until a new one is found, so the system cannot offer the same port again.
+    let mut held = Vec::new();
+    loop {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        if given.contains(&port) && held.len() < PORTS_REMEMBERED {
+            held.push(listener);
+            continue;
+        }
+        if given.len() >= PORTS_REMEMBERED {
+            given.pop_front();
+        }
+        given.push_back(port);
+        return Ok(port);
+    }
 }
 
 /// A random 256-bit key, hex encoded. Generated per launch and never written to disk.
@@ -242,6 +276,12 @@ mod tests {
         assert!(args.contains(&"--no-mmproj".to_string()));
         assert!(args.contains(&"--no-webui".to_string()));
         assert!(!args.contains(&"--embeddings".to_string()));
+        assert!(args.contains(&"--cache-prompt".to_string()));
+        assert_eq!(
+            value(&args, "--cache-ram"),
+            Some("0"),
+            "old prompts must not pile up in memory"
+        );
         assert_eq!(value(&args, "-b"), None, "the GPU keeps the default batch");
         assert!(loopback_only(value(&args, "--host").unwrap()));
         assert!(!loopback_only("0.0.0.0"));
@@ -302,6 +342,20 @@ mod tests {
     }
 
     #[test]
+    fn the_reranker_reads_a_pair_in_one_batch_and_keeps_no_states() {
+        let mut p = plan(ServerRole::Rerank, Device::Cpu);
+        p.ctx = 2048;
+        let args = p.args();
+        assert!(args.contains(&"--rerank".to_string()));
+        assert!(args.contains(&"--no-cache-prompt".to_string()));
+        assert_eq!(value(&args, "--cache-ram"), Some("0"));
+        assert_eq!(value(&args, "-b"), Some("2048"));
+        assert_eq!(value(&args, "-ub"), Some("2048"));
+        assert_eq!(value(&args, "-dev"), Some("none"));
+        assert!(!args.contains(&"--embeddings".to_string()));
+    }
+
+    #[test]
     fn key_is_random_and_redacted() {
         let a = random_key();
         let b = random_key();
@@ -311,5 +365,17 @@ mod tests {
         assert!(p.args().contains(&p.api_key));
         assert!(!p.redacted_args().contains(&p.api_key));
         assert!(free_port().unwrap() > 0);
+        // Servers that start together never get the same address.
+        let ports: Vec<u16> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| [(); 6].map(|()| free_port().unwrap())))
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|t| t.join().unwrap())
+                .collect()
+        });
+        let distinct: std::collections::HashSet<_> = ports.iter().collect();
+        assert_eq!(distinct.len(), ports.len(), "{ports:?}");
     }
 }

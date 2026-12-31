@@ -53,6 +53,12 @@ impl Tier {
         }
     }
 
+    /// T2 and T3 (12 GB of memory or more) load the reranker at the start and keep it; T1 loads
+    /// it on the first search.
+    pub fn eager_rerank(self) -> bool {
+        matches!(self, Tier::T2 | Tier::T3)
+    }
+
     /// T3 keeps the chat model resident from the start; T1/T2 load it on the first question.
     pub fn eager_chat(self) -> bool {
         self == Tier::T3

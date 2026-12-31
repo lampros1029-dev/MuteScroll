@@ -34,7 +34,7 @@ pub struct TranscriptInfo {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SegmentInfo {
-    /// Paragraph index (used for untimed citations).
+    /// Paragraph index (used for untimed citations). The parts of a long paragraph share it.
     pub idx: u32,
     pub start_ms: Option<u64>,
     pub end_ms: Option<u64>,

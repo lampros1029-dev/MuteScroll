@@ -2,9 +2,11 @@
 //! download limit, offline mode and the first-run walkthrough. Everything stays in
 //! `catalog.sqlite` on this PC.
 
+use msd_types::texts::{texts, Texts};
+use msd_types::Lang;
 use serde::{Deserialize, Serialize};
 
-use crate::setup::{persist_settings, settings, AppSettings};
+use crate::setup::{change_settings, settings, AppSettings};
 
 /// Smallest download limit accepted (64 KB/s); `0` clears the limit.
 pub const MIN_DOWNLOAD_LIMIT_BPS: u64 = 64 * 1024;
@@ -172,42 +174,29 @@ pub struct SettingsPatch {
     pub update_checks: Option<bool>,
 }
 
-/// English or Greek, by the language the settings will have.
-fn say(el: bool, en: &str, el_text: &str) -> String {
-    if el { el_text } else { en }.to_string()
-}
-
 /// Apply a patch with validation. Pure, so it is tested without a window. Errors are in the
 /// language the settings will have.
 pub fn apply_patch(current: &AppSettings, patch: SettingsPatch) -> Result<AppSettings, String> {
     let mut next = current.clone();
-    let el = patch.language.as_deref().unwrap_or(&current.language) == "el";
+    let wanted = patch.language.as_deref().unwrap_or(&current.language);
+    let lang = Lang::from_code(wanted).unwrap_or(Lang::of(&current.language));
+    let own = texts(lang);
     if let Some(language) = patch.language {
-        if !matches!(language.as_str(), "en" | "el") {
-            return Err(
-                "Language must be English or Greek. / Η γλώσσα πρέπει να είναι Αγγλικά ή Ελληνικά."
-                    .to_string(),
-            );
+        // A plain code of a language the app speaks: "de", not "de-AT".
+        if !Lang::ALL.iter().any(|lang| lang.code() == language) {
+            return Err(own.language_unknown.into());
         }
         next.language = language;
     }
     if let Some(theme) = patch.theme {
         if !matches!(theme.as_str(), "system" | "light" | "dark") {
-            return Err(say(
-                el,
-                "Theme must be System, Light or Dark.",
-                "Το θέμα πρέπει να είναι Σύστημα, Ανοιχτό ή Σκούρο.",
-            ));
+            return Err(own.theme_unknown.to_string());
         }
         next.theme = theme;
     }
     if let Some(model) = patch.model {
         if !valid_model_choice(&model) {
-            return Err(say(
-                el,
-                "That model choice is not available.",
-                "Αυτή η επιλογή μοντέλου δεν είναι διαθέσιμη.",
-            ));
+            return Err(own.model_unknown.to_string());
         }
         next.model = model;
     }
@@ -216,11 +205,7 @@ pub fn apply_patch(current: &AppSettings, patch: SettingsPatch) -> Result<AppSet
     }
     if let Some(mode) = patch.proxy_mode {
         if !matches!(mode.as_str(), "system" | "none" | "manual") {
-            return Err(say(
-                el,
-                "Proxy must be System, None or Manual.",
-                "Ο διακομιστής μεσολάβησης πρέπει να είναι Σύστημα, Κανένας ή Χειροκίνητος.",
-            ));
+            return Err(own.proxy_mode_unknown.to_string());
         }
         next.proxy_mode = mode;
     }
@@ -229,30 +214,24 @@ pub fn apply_patch(current: &AppSettings, patch: SettingsPatch) -> Result<AppSet
         next.proxy_url = if url.is_empty() {
             None
         } else {
-            Some(validate_proxy_url(&url, el)?)
+            Some(validate_proxy_url(&url, own)?)
         };
     }
     if next.proxy_mode == "manual" && next.proxy_url.is_none() {
-        return Err(proxy_example(el));
+        return Err(own.proxy_missing.to_string());
     }
     if let Some(dir) = patch.models_dir {
         let dir = dir.trim().to_string();
         next.models_dir = if dir.is_empty() {
             None
         } else {
-            Some(validate_models_dir(&dir, el)?)
+            Some(validate_models_dir(&dir, lang)?)
         };
     }
     if let Some(limit) = patch.download_limit_bps {
         next.download_limit_bps = match limit {
             0 => None,
-            bps if bps < MIN_DOWNLOAD_LIMIT_BPS => {
-                return Err(say(
-                    el,
-                    "The download limit must be at least 64 KB/s.",
-                    "Το όριο λήψης πρέπει να είναι τουλάχιστον 64 KB/s.",
-                ))
-            }
+            bps if bps < MIN_DOWNLOAD_LIMIT_BPS => return Err(own.speed_limit_low.to_string()),
             bps => Some(bps),
         };
     }
@@ -281,71 +260,39 @@ pub fn valid_model_choice(model: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
 }
 
-fn proxy_example(el: bool) -> String {
-    say(
-        el,
-        "Enter a proxy address, for example http://proxy.example:8080.",
-        "Γράψε τη διεύθυνση του διακομιστή μεσολάβησης, για παράδειγμα http://proxy.example:8080.",
-    )
-}
-
 /// `http://host:port`, `https://host:port` or `socks5://host:port`, with no user name or password
 /// (credentials never go into settings).
-pub fn validate_proxy_url(raw: &str, el: bool) -> Result<String, String> {
-    let url = tauri::Url::parse(raw).map_err(|_| proxy_example(el))?;
+pub fn validate_proxy_url(raw: &str, own: &Texts) -> Result<String, String> {
+    let url = tauri::Url::parse(raw).map_err(|_| own.proxy_missing.to_string())?;
     if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") {
-        return Err(say(
-            el,
-            "The proxy address must start with http://, https:// or socks5://.",
-            "Η διεύθυνση του διακομιστή μεσολάβησης πρέπει να αρχίζει με http://, https:// ή socks5://.",
-        ));
+        return Err(own.proxy_scheme.to_string());
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(say(
-            el,
-            "Leave the user name and password out of the proxy address.",
-            "Μη βάζεις όνομα χρήστη και κωδικό στη διεύθυνση του διακομιστή μεσολάβησης.",
-        ));
+        return Err(own.proxy_credentials.to_string());
     }
-    let host = url.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
-        say(
-            el,
-            "The proxy address needs a host name.",
-            "Η διεύθυνση του διακομιστή μεσολάβησης χρειάζεται όνομα διακομιστή.",
-        )
-    })?;
-    let port = url.port_or_known_default().ok_or_else(|| {
-        say(
-            el,
-            "The proxy address needs a port.",
-            "Η διεύθυνση του διακομιστή μεσολάβησης χρειάζεται θύρα.",
-        )
-    })?;
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| own.proxy_host.to_string())?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| own.proxy_port.to_string())?;
     if !(url.path().is_empty() || url.path() == "/") || url.query().is_some() {
-        return Err(say(
-            el,
-            "The proxy address is only a host and a port.",
-            "Η διεύθυνση του διακομιστή μεσολάβησης έχει μόνο διακομιστή και θύρα.",
-        ));
+        return Err(own.proxy_extra.to_string());
     }
     Ok(format!("{}://{host}:{port}", url.scheme()))
 }
 
 /// An absolute local folder that is not OneDrive or a network drive.
-pub fn validate_models_dir(raw: &str, el: bool) -> Result<String, String> {
+pub fn validate_models_dir(raw: &str, lang: Lang) -> Result<String, String> {
     let path = std::path::Path::new(raw);
     if let Some(problem) = msd_diag::location_problem(path) {
-        return Err(if el {
-            problem.message_el()
-        } else {
-            problem.message()
-        }
-        .to_string());
+        return Err(problem.message(lang).to_string());
     }
     Ok(raw.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn settings_get() -> Result<Settings, String> {
     let guard = settings()
         .lock()
@@ -356,7 +303,7 @@ pub fn settings_get() -> Result<Settings, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn settings_set(
     theme: Option<String>,
     model: Option<String>,
@@ -373,42 +320,31 @@ pub fn settings_set(
     ask_on_metered: Option<bool>,
     embed_on_battery: Option<bool>,
 ) -> Result<Settings, String> {
-    let mut guard = settings()
-        .lock()
-        .map_err(|_| "Settings are busy. Try again.".to_string())?;
-    let next = apply_patch(
-        &guard,
-        SettingsPatch {
-            theme,
-            model,
-            language,
-            advanced,
-            proxy_mode,
-            proxy_url,
-            models_dir,
-            download_limit_bps,
-            offline,
-            onboarded,
-            onboarding_step,
-            update_checks,
-        },
-    )?;
-    if let Err(err) = persist_settings(&next) {
-        tracing::warn!("settings kept for this session only: {err}");
-    }
-    let language_changed = next.language != guard.language;
-    let theme_changed = next.theme != guard.theme;
-    let net_changed = next.proxy_mode != guard.proxy_mode
-        || next.proxy_url != guard.proxy_url
-        || next.download_limit_bps != guard.download_limit_bps
-        || next.offline != guard.offline;
-    let went_offline = next.offline && !guard.offline;
-    let went_online = !next.offline && guard.offline;
-    let updates_changed =
-        next.update_checks != guard.update_checks || next.offline != guard.offline;
-    *guard = next;
-    let result = Settings::from(&*guard).with_mode(crate::setup::mode().safe_mode);
-    drop(guard);
+    let patch = SettingsPatch {
+        theme,
+        model,
+        language,
+        advanced,
+        proxy_mode,
+        proxy_url,
+        models_dir,
+        download_limit_bps,
+        offline,
+        onboarded,
+        onboarding_step,
+        update_checks,
+    };
+    let (was, next, _) = change_settings(|current| apply_patch(current, patch))?;
+    let language_changed = next.language != was.language;
+    let theme_changed = next.theme != was.theme;
+    let net_changed = next.proxy_mode != was.proxy_mode
+        || next.proxy_url != was.proxy_url
+        || next.download_limit_bps != was.download_limit_bps
+        || next.offline != was.offline;
+    let went_offline = next.offline && !was.offline;
+    let went_online = !next.offline && was.offline;
+    let updates_changed = next.update_checks != was.update_checks || next.offline != was.offline;
+    let result = Settings::from(&next).with_mode(crate::setup::mode().safe_mode);
     // Group RT: the metered-connection question and background embedding on battery.
     let before = host_prefs();
     let prefs = HostPrefs {
@@ -483,11 +419,20 @@ mod tests {
             ..Default::default()
         })
         .contains("Theme"));
-        assert!(bad(SettingsPatch {
-            language: Some("fr".into()),
-            ..Default::default()
-        })
-        .contains("Language"));
+        for language in ["it", "de-AT", ""] {
+            let refused = bad(SettingsPatch {
+                language: Some(language.into()),
+                ..Default::default()
+            });
+            assert!(!refused.is_empty(), "{language}");
+        }
+        for lang in Lang::ALL {
+            let patch = SettingsPatch {
+                language: Some(lang.code().into()),
+                ..Default::default()
+            };
+            assert_eq!(apply_patch(&base, patch).unwrap().language, lang.code());
+        }
         assert!(bad(SettingsPatch {
             model: Some("../../evil".into()),
             ..Default::default()

@@ -9,8 +9,8 @@
 #   test configs, and the real assistant configs are hashed before and after (read only);
 # - /NS keeps the real Desktop and Start menu free of shortcuts;
 # - the per-user install writes HKCU\Software\MuteScroll\Desktop and the uninstall entry: the
-#   tests refuse to start when either already exists (a real install), and remove both at the end
-#   if an aborted run left them behind.
+#   tests refuse to start when either already exists (a real install, or the place of the data it
+#   kept), and only a test that was allowed to start removes what it left behind.
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
@@ -45,6 +45,7 @@ function New-InstallerTest {
     FakeHome = Join-Path $base "home"
     Report = Join-Path $base "report.txt"
     DebugPort = $DebugPort
+    OwnsKeys = $false
   }
   $ctx.Profile = Join-Path $ctx.FakeHome "profile"
   New-Item -ItemType Directory -Force (Join-Path $ctx.Profile "AppData\Roaming"), (Join-Path $ctx.Profile "AppData\Local"), (Join-Path $ctx.Profile ".codex") | Out-Null
@@ -91,12 +92,13 @@ function Get-OurProcesses {
   @(Get-Process MuteScrollDesktop, mutescroll-desktop-mcp, llama-server -ErrorAction SilentlyContinue)
 }
 
-# Refuses to run next to a real install (its registry keys or another app copy).
+# Refuses to run next to a real install (its registry keys or another app copy). From then on the
+# keys are this test's own.
 function Assert-CleanMachine($Ctx, [int]$WaitForOtherAppSeconds = 600) {
   foreach ($key in $script:MsdKey, $script:UninstKey) {
     if (Test-Path $key) {
       $where = (Get-ItemProperty $key -ErrorAction SilentlyContinue).InstallLocation
-      throw "$key exists ($where): MuteScroll Desktop is installed on this account. These tests need an account without it."
+      throw "$key exists ($where): MuteScroll Desktop is installed on this account, or was and kept its data. These tests need an account without it."
     }
   }
   $deadline = (Get-Date).AddSeconds($WaitForOtherAppSeconds)
@@ -104,6 +106,7 @@ function Assert-CleanMachine($Ctx, [int]$WaitForOtherAppSeconds = 600) {
   if ((& $others).Count) { Write-Host "waiting up to $WaitForOtherAppSeconds s for another MuteScroll Desktop to exit (single instance per user)" }
   while ((& $others).Count -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 5 }
   if ((& $others).Count) { throw "another MuteScroll Desktop is still running: $((& $others | ForEach-Object Path) -join ', ')" }
+  $Ctx.OwnsKeys = $true
 }
 
 function Get-InstallerVersion([string]$Installer) {
@@ -142,6 +145,13 @@ function Get-InstalledState($Ctx) {
     AppHash = if (Test-Path "$($Ctx.InstallDir)\MuteScrollDesktop.exe") { (Get-FileHash "$($Ctx.InstallDir)\MuteScrollDesktop.exe").Hash } else { $null }
     BridgeHash = if (Test-Path "$($Ctx.InstallDir)\mutescroll-desktop-mcp.exe") { (Get-FileHash "$($Ctx.InstallDir)\mutescroll-desktop-mcp.exe").Hash } else { $null }
   }
+}
+
+# After an uninstall that keeps the data in a folder of the user's choice: our key holds that
+# folder and nothing else, so a reinstall finds it.
+function Test-OnlyDataRootLeft($Ctx) {
+  $key = Get-Item $script:MsdKey -ErrorAction SilentlyContinue
+  return [bool]($key -and $key.ValueCount -eq 1 -and $key.GetValue("DataRoot") -eq $Ctx.DataRoot)
 }
 
 # Starts the installed app with the fake profile, its own WebView2 folder and the debugging port
@@ -201,7 +211,7 @@ function Complete-InstallerTest($Ctx) {
     }
   } catch { Note "cleanup uninstall failed: $($_.Exception.Message)" }
   foreach ($key in $script:MsdKey, $script:ProductKey, $script:UninstKey) {
-    if (Test-Path $key) { Note "removing $key left by this run"; Remove-Item -Recurse -Force $key -ErrorAction SilentlyContinue }
+    if ($Ctx.OwnsKeys -and (Test-Path $key)) { Note "removing $key left by this run"; Remove-Item -Recurse -Force $key -ErrorAction SilentlyContinue }
   }
   if (Test-Path $script:MsdRootKey) {
     $rootKey = Get-Item $script:MsdRootKey
@@ -216,7 +226,7 @@ function Complete-InstallerTest($Ctx) {
   Check "no app, bridge or runtime process is left" ($left.Count -eq 0) (($left | ForEach-Object { "$($_.Name) $($_.Id)" }) -join ", ")
   $realAfter = Get-RealConfigState
   Check "real assistant configs unchanged" ((Compare-Object $Ctx.RealBefore $realAfter | Measure-Object).Count -eq 0)
-  Check "HKCU\Software\MuteScroll\Desktop is gone" (-not (Test-Path $script:MsdKey))
+  if ($Ctx.OwnsKeys) { Check "HKCU\Software\MuteScroll\Desktop is gone" (-not (Test-Path $script:MsdKey)) }
   New-Item -ItemType Directory -Force (Split-Path $Ctx.Report) | Out-Null
   $script:Results | Set-Content -Encoding utf8 $Ctx.Report
   $passed = @($script:Results | Where-Object { $_ -like "PASS *" }).Count

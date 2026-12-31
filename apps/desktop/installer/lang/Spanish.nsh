@@ -1,0 +1,43 @@
+; MuteScroll Desktop installer strings, Spanish (lane L7 `package`).
+; Tauri's own keys (tauri-bundler 2.13.1 languages/English.nsh) plus MSD keys.
+; UTF-8 without BOM: tauri-bundler copies this file and adds the BOM makensis needs.
+
+LangString addOrReinstall ${LANG_SPANISH} "Añadir o reinstalar componentes"
+LangString alreadyInstalled ${LANG_SPANISH} "Ya está instalado"
+LangString alreadyInstalledLong ${LANG_SPANISH} "${PRODUCTNAME} ${VERSION} ya está instalado. Elige qué quieres hacer y pulsa «Siguiente» para continuar."
+LangString appRunning ${LANG_SPANISH} "{{product_name}} está abierto. Ciérralo e inténtalo de nuevo."
+LangString noPermissionToCloseApp ${LANG_SPANISH} "No hay permisos suficientes para cerrar {{product_name}}. Ciérralo tú e inténtalo de nuevo."
+LangString appRunningOkKill ${LANG_SPANISH} "{{product_name}} está abierto.$\nPulsa «Aceptar» para cerrarlo."
+LangString chooseMaintenanceOption ${LANG_SPANISH} "Elige la operación de mantenimiento."
+LangString chooseHowToInstall ${LANG_SPANISH} "Elige cómo quieres instalar ${PRODUCTNAME}."
+LangString createDesktop ${LANG_SPANISH} "Crear acceso directo en el escritorio"
+LangString dontUninstall ${LANG_SPANISH} "No desinstalar"
+LangString dontUninstallDowngrade ${LANG_SPANISH} "No desinstalar (este instalador no permite pasar a una versión anterior sin desinstalar)"
+LangString failedToKillApp ${LANG_SPANISH} "No se pudo cerrar {{product_name}}. Ciérralo tú e inténtalo de nuevo."
+LangString installingWebview2 ${LANG_SPANISH} "Instalando WebView2..."
+LangString newerVersionInstalled ${LANG_SPANISH} "Ya hay instalada una versión más reciente de ${PRODUCTNAME}. No se recomienda instalar una versión anterior. Si la necesitas, es mejor desinstalar primero la versión actual. Elige qué quieres hacer y pulsa «Siguiente» para continuar."
+LangString older ${LANG_SPANISH} "anterior"
+LangString olderOrUnknownVersionInstalled ${LANG_SPANISH} "En este PC hay instalada una versión $ExistingVersionKind de ${PRODUCTNAME}. Se recomienda desinstalarla antes de continuar. Elige qué quieres hacer y pulsa «Siguiente» para continuar."
+LangString silentDowngrades ${LANG_SPANISH} "Este instalador no permite pasar a una versión anterior, así que la instalación silenciosa no puede continuar. Usa el instalador con interfaz gráfica.$\n"
+LangString unableToUninstall ${LANG_SPANISH} "No se pudo desinstalar."
+LangString uninstallApp ${LANG_SPANISH} "Desinstalar ${PRODUCTNAME}"
+LangString uninstallBeforeInstalling ${LANG_SPANISH} "Desinstalar antes de instalar"
+LangString unknown ${LANG_SPANISH} "desconocida"
+LangString webview2AbortError ${LANG_SPANISH} "No se pudo instalar WebView2. La app no funciona sin él. Inicia el instalador de nuevo."
+LangString webview2DownloadError ${LANG_SPANISH} "Error: no se pudo descargar WebView2 - $Webview2DownloadResult"
+LangString webview2DownloadSuccess ${LANG_SPANISH} "El instalador de WebView2 se descargó correctamente"
+LangString webview2Downloading ${LANG_SPANISH} "Descargando el instalador de WebView2..."
+LangString webview2InstallError ${LANG_SPANISH} "Error: la instalación de WebView2 falló con el código $Webview2InstallExitCode"
+LangString webview2InstallSuccess ${LANG_SPANISH} "WebView2 se instaló correctamente"
+LangString deleteAppData ${LANG_SPANISH} "Eliminar también mis bibliotecas y los modelos descargados ($MsdDataSize)"
+
+; MSD keys
+LangString msdNeeds64Bit ${LANG_SPANISH} "MuteScroll Desktop necesita Windows de 64 bits. Consulta https://mutescroll.xyz/desktop"
+LangString msdElevated ${LANG_SPANISH} "Este instalador se está ejecutando como administrador. MuteScroll Desktop se instala para un solo usuario de Windows, así que podría acabar en el perfil del administrador.$\n$\n¿Reiniciar el instalador con tu propio usuario? (recomendado)"
+LangString msdDiskFull ${LANG_SPANISH} "MuteScroll Desktop necesita al menos 300 MB libres en esta unidad. Libera espacio y ejecuta el instalador de nuevo."
+; hooks.nsh deletes this shortcut by its name in every language.
+!define MSD_SAFEMODE_ES "MuteScroll Desktop (modo seguro)"
+LangString msdSafeModeShortcut ${LANG_SPANISH} "${MSD_SAFEMODE_ES}"
+LangString msdUnregisterAssistants ${LANG_SPANISH} "Quitando MuteScroll Desktop de tus asistentes"
+LangString msdAppRunning ${LANG_SPANISH} "MuteScroll Desktop está abierto. Pulsa «Aceptar» para cerrarlo y continuar."
+LangString msdDecimalSep ${LANG_SPANISH} ","

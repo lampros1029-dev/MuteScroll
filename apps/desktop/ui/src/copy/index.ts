@@ -1,26 +1,44 @@
 import { useEffect, useState } from "react";
+import { DEFAULT_LANGUAGE, isLanguage, LANGUAGE_CODES, languageInfo, type Language } from "../languages";
+import { copyDe } from "./de";
 import { copyEl } from "./el";
 import { copy as copyEn } from "./en";
+import { copyEs } from "./es";
+import { copyFr } from "./fr";
+import { copyPt } from "./pt";
 
 export type CopyKey = keyof typeof copyEn;
 export type Copy = { readonly [K in CopyKey]: string };
-export type Language = "en" | "el";
+export type { Language } from "../languages";
 
 const LANGUAGE_KEY = "ms_desktop_language";
 const LANGUAGE_EVENT = "ms-language-change";
 
-export const catalogs: Record<Language, Copy> = { en: copyEn, el: copyEl };
+export const catalogs: Record<Language, Copy> = {
+  en: copyEn,
+  el: copyEl,
+  es: copyEs,
+  de: copyDe,
+  fr: copyFr,
+  pt: copyPt,
+};
 
 export function currentLanguage(): Language {
   try {
-    return window.localStorage.getItem(LANGUAGE_KEY) === "el" ? "el" : "en";
+    const value = window.localStorage.getItem(LANGUAGE_KEY);
+    return isLanguage(value) ? value : DEFAULT_LANGUAGE;
   } catch {
-    return "en";
+    return DEFAULT_LANGUAGE;
   }
 }
 
 export function copyFor(language: Language): Copy {
   return catalogs[language];
+}
+
+/** The language of a catalog, for helpers that are handed the copy and also format dates or numbers. */
+export function languageOf(copy: Copy): Language {
+  return LANGUAGE_CODES.find((code) => catalogs[code] === copy) ?? DEFAULT_LANGUAGE;
 }
 
 /** Stores the UI language and tells every mounted screen to re-render. */
@@ -36,7 +54,7 @@ export function setLanguage(language: Language) {
   window.dispatchEvent(new CustomEvent(LANGUAGE_EVENT, { detail: language }));
 }
 
-/** The copy catalog for the UI language (English or Greek). */
+/** The copy catalog for the UI language. */
 export function useCopy(): Copy {
   const [language, setState] = useState<Language>(currentLanguage);
   useEffect(() => {
@@ -53,7 +71,7 @@ export function useCopy(): Copy {
 
 /** Locale for `Intl` dates, numbers and sizes ("1,6 GB" in Greek). */
 export function localeOf(language: Language): string {
-  return language === "el" ? "el-GR" : "en-GB";
+  return languageInfo(language).locale;
 }
 
 export function useLanguage(): Language {
@@ -70,7 +88,11 @@ export function useLanguage(): Language {
   return language;
 }
 
-/** "one" or "other" for `count` in the UI language (English and Greek both have two forms). */
+/**
+ * "one" or "other" for `count` in the UI language. The catalogs have these two forms; every other
+ * category ("many" for a million in Spanish, French and Portuguese) takes the plural. French and
+ * Portuguese use the singular for 0 and for 1.5 too.
+ */
 export function pluralForm(count: number, language: Language = currentLanguage()): "one" | "other" {
   return new Intl.PluralRules(localeOf(language)).select(count) === "one" ? "one" : "other";
 }

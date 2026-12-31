@@ -2,7 +2,7 @@
 //! sources, the in-memory vector matrix and the embed worker. See `crates/msd-engine/API.md`.
 //!
 //! Search (ULTRAPLAN 3.6–3.13): BM25 over word FTS5 (normalized body + title, stem column) and
-//! dense int8/f16 vectors → weighted RRF (k = 60) → optional rerank → per-hit floor and calibrated
+//! dense int8/f16 vectors → coverage-weighted rank fusion (k = 20) → optional rerank → per-hit floor and calibrated
 //! answerability → dedup (content hash, SimHash) → per-transcript cap with explicit-mention raise →
 //! snippets, citations and seek links. Passages for answers and MCP `fetch` are small-to-big windows.
 
@@ -16,8 +16,8 @@ use std::time::Instant;
 
 use msd_index::fts::word_tokens;
 use msd_index::{
-    query_terms, CatalogStore, ChatbotRecord, ChunkFilter, ChunkRow, ConversationRecord,
-    MessageRecord, SqliteStore,
+    query_terms, query_terms_in, CatalogStore, ChatbotRecord, ChunkFilter, ChunkRow,
+    ConversationRecord, FtsHit, MessageRecord, QueryTerms, SqliteStore,
 };
 use msd_normalize::V1Normalizer;
 use msd_retrieve::coverage::{stems_of, term_coverage};
@@ -25,26 +25,27 @@ use msd_retrieve::diversity::{
     cap_indices, collapse, explicitly_mentioned, mmr_order, DiversityItem, MMR_LAMBDA,
 };
 use msd_retrieve::floor::{
-    answerability, bucket, keep_hit, Confidence, FloorFeatures, FloorParams,
+    answerability, confidence as judge, keep_hit, Confidence, FloorFeatures, FloorParams,
 };
 use msd_retrieve::fuse::hybrid;
-use msd_retrieve::rerank::{pair_text, rerank_order, RERANK_TOP};
+use msd_retrieve::rerank::{
+    best_window, for_the_answer, rerank_head, tail_score, RERANK_CHARS, RERANK_TOP,
+};
 use msd_types::api::{
     AnswerContext, AnswerSource, EngineStats, Passage, SearchQuery, SearchResponse,
 };
-use msd_types::{IndexedChunk, Normalizer, RetrieveHit};
+use msd_types::{IndexedChunk, Normalizer, Reranker, RetrieveHit};
 
 use crate::cite_hit::{answer_source_from_passage, build_passage, search_hit_from_candidate};
 use crate::embed_queue::{
     registry_embedder, registry_reranker, spawn_worker, EmbedState, EmbedderSource, PauseReason,
-    PauseRequest, RerankerSource, Shared,
+    PauseRequest, QueryVector, RerankerSource, Shared, QUERY_CACHE_SIZE,
 };
 
 /// Candidates read from each list (ULTRAPLAN 3.6, 3.7).
 const LIST_DEPTH: usize = 100;
 pub const DEFAULT_LIMIT: usize = 10;
 pub const MAX_LIMIT: usize = 50;
-const QUERY_CACHE_SIZE: usize = 2_000;
 pub const NO_MATCH_NOTE: &str = "No passage in these libraries matched closely. Tell the user their transcripts do not appear to cover this.";
 
 /// How the engine gets models and whether it embeds in the background.
@@ -121,7 +122,9 @@ pub(crate) struct Candidate {
     pub bm25_rank: Option<u32>,
     pub dense_rank: Option<u32>,
     pub cos: Option<f32>,
-    pub rrf: f64,
+    /// What the list is ordered by: the fusion's score, or its mix with the reranker's order.
+    pub score: f64,
+    /// σ(cross-encoder score), for the passages the reranker read.
     pub ce: Option<f32>,
     pub coverage: f64,
 }
@@ -137,6 +140,49 @@ pub(crate) struct SearchRun {
     pub rerank_mode: String,
     /// The keyword search hit its deadline; its list is what it had scanned.
     pub keyword_partial: bool,
+}
+
+/// The first stages of one search ([`Engine::retrieve`]): the keyword list, the dense list and
+/// their fusion, before reranking, the floor, de-duplication, MMR and the per-transcript cap.
+pub(crate) struct Retrieved {
+    pub filter: ChunkFilter,
+    /// Detected query language.
+    pub language: Option<String>,
+    pub terms: QueryTerms,
+    /// Keyword list in BM25 order (at most [`LIST_DEPTH`]).
+    pub bm25: Vec<FtsHit>,
+    /// Term coverage of each keyword hit, by chunk row id (its vote in the fusion).
+    pub keyword_coverage: HashMap<i64, f64>,
+    /// Dense list: chunk row id and cosine, best first (at most [`LIST_DEPTH`]).
+    pub dense: Vec<(i64, f32)>,
+    pub query_vec: Option<Vec<f32>>,
+    /// Passages the dense list was taken from.
+    pub passages: usize,
+    pub mode: &'static str,
+    /// The fused list in fused order (at most [`LIST_DEPTH`]).
+    pub candidates: Vec<Candidate>,
+    pub keyword_partial: bool,
+}
+
+/// Evaluation switches for one search (`msd-eval`). The default is what the app does; the app
+/// itself never passes anything else. The per-transcript cap is already part of the request
+/// (`SearchQuery::max_per_transcript`).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EvalSwitches {
+    /// Reorder the de-duplicated list by maximal marginal relevance (ULTRAPLAN 3.11).
+    pub mmr: bool,
+    /// Floor settings for this search instead of the engine's (`EngineOptions::floor`).
+    pub floor: Option<FloorParams>,
+}
+
+impl Default for EvalSwitches {
+    fn default() -> Self {
+        Self {
+            mmr: true,
+            floor: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -231,11 +277,139 @@ impl Drop for Engine {
     }
 }
 
-/// Share of the query's content stems found in a passage or its transcript's title (0 to 1).
-fn row_coverage(row: &msd_index::ChunkRow, content_stems: &[String]) -> f64 {
-    let mut stems = stems_of(&row.chunk.text, row.language.as_deref());
-    stems.extend(stems_of(&row.title, row.language.as_deref()));
-    term_coverage(content_stems, &stems)
+/// The question's content stems, per language of the passage they are looked for in.
+struct Asked<'a> {
+    query: &'a str,
+    /// The stems in the question's own language, or `None` when its words do not tell which.
+    own: Option<&'a [String]>,
+    by_language: HashMap<Option<String>, Vec<String>>,
+}
+
+impl<'a> Asked<'a> {
+    fn new(query: &'a str, terms: &'a QueryTerms) -> Self {
+        let known = msd_normalize::lang::detect_question(query).is_some();
+        Self {
+            query,
+            own: known.then_some(terms.content_stems.as_slice()),
+            by_language: HashMap::new(),
+        }
+    }
+
+    /// Share of the question's content stems found in a passage or its transcript's title
+    /// (0 to 1). A question of unknown language is read in the passage's.
+    fn coverage(&mut self, row: &msd_index::ChunkRow) -> f64 {
+        let language = row.language.as_deref();
+        let mut stems = stems_of(&row.chunk.text, language);
+        stems.extend(stems_of(&row.title, language));
+        if let Some(own) = self.own {
+            return term_coverage(own, &stems, language);
+        }
+        let query = self.query;
+        let asked = self
+            .by_language
+            .entry(row.language.clone())
+            .or_insert_with(|| query_terms(query, language).content_stems);
+        term_coverage(asked, &stems, language)
+    }
+}
+
+/// The answerability features of one search (ULTRAPLAN 3.10). `candidates` is the ranked list the
+/// floor judges: the fused order.
+pub(crate) fn floor_features(
+    bm25: &[FtsHit],
+    dense: &[(i64, f32)],
+    dense_searched: bool,
+    candidates: &[Candidate],
+    query_tokens: usize,
+    query: &str,
+    passages: usize,
+) -> FloorFeatures {
+    let max_cos = dense_searched.then(|| dense.first().map(|(_, c)| *c).unwrap_or(0.0));
+    let cos_gap = if dense.is_empty() {
+        0.0
+    } else {
+        let top10: Vec<f32> = dense.iter().take(10).map(|(_, c)| *c).collect();
+        dense[0].1 - top10.iter().sum::<f32>() / top10.len() as f32
+    };
+    let coverage_top1 = bm25
+        .first()
+        .and_then(|hit| candidates.iter().find(|c| c.row.chunk_id == hit.chunk_id))
+        .map(|c| c.coverage)
+        .unwrap_or(0.0)
+        .max(candidates.first().map(|c| c.coverage).unwrap_or(0.0));
+    let top5_bm25: HashSet<i64> = bm25.iter().take(5).map(|hit| hit.chunk_id).collect();
+    let agree5 = dense
+        .iter()
+        .take(5)
+        .filter(|(id, _)| top5_bm25.contains(id))
+        .count() as u32;
+    // The passage the best cosine belongs to decides whether question and talk share a language.
+    let foreign = dense
+        .first()
+        .and_then(|(id, _)| candidates.iter().find(|c| c.row.chunk_id == *id))
+        .and_then(|c| c.row.language.as_deref())
+        .is_some_and(|talk| match msd_normalize::lang::detect_question(query) {
+            Some(question) => talk != question,
+            // "OKR 2026" says nothing about its language, only that it is not written in Greek.
+            None => talk == "el" && query.chars().any(char::is_alphabetic),
+        });
+    FloorFeatures {
+        max_cos,
+        cos_gap,
+        coverage_top1,
+        agree5,
+        query_tokens: query_tokens as u32,
+        foreign,
+        passages,
+    }
+}
+
+/// The search behind one question ([`Engine::retrieve_for_answer`]).
+pub(crate) fn answer_request(question: &str, scope: &AnswerScope) -> SearchQuery {
+    SearchQuery {
+        query: follow_up_query(question, scope.previous_question.as_deref()),
+        libraries: scope.libraries.clone(),
+        transcript_id: scope.transcript_id.clone(),
+        shared_only: scope.shared_only,
+        limit: Some((scope.max_sources.max(1) * 2) as u32),
+        max_per_transcript: scope.max_per_transcript,
+        ..Default::default()
+    }
+}
+
+/// The parts of the first `count` candidates the reranker reads, in fused order.
+fn rerank_parts(candidates: &[Candidate], content_stems: &[String], count: usize) -> Vec<String> {
+    candidates
+        .iter()
+        .take(count.min(RERANK_TOP))
+        .map(|c| {
+            best_window(
+                &c.row.chunk.text,
+                content_stems,
+                c.row.language.as_deref(),
+                RERANK_CHARS,
+            )
+            .to_string()
+        })
+        .collect()
+}
+
+/// The reranker's reading for one search, taken from the engine and done without it.
+///
+/// Reading takes a second or two on a processor, and everything in the app shares one engine
+/// behind a lock. So a caller takes the job under the lock, runs it without, then searches: the
+/// reranker remembers its scores, and the search uses what it remembers and asks for nothing new.
+pub struct RerankJob {
+    reranker: Arc<dyn Reranker>,
+    query: String,
+    passages: Vec<String>,
+}
+
+impl RerankJob {
+    /// A failure is not reported here: the search that follows keeps the fused order and says so.
+    pub fn run(self) {
+        let _ = self.reranker.rerank(&self.query, &self.passages);
+    }
 }
 
 impl Engine {
@@ -247,7 +421,7 @@ impl Engine {
     pub fn new_with(options: EngineOptions) -> Result<Self, String> {
         let store = SqliteStore::open_in_memory()?;
         let catalog = CatalogStore::open_in_memory().ok();
-        Self::assemble(store, catalog, None, options)
+        Self::assemble(store, None, catalog, None, options)
     }
 
     /// Open (or create) the library under `data_root` (see `msd_types::paths`).
@@ -262,9 +436,18 @@ impl Engine {
         let sources = msd_types::paths::sources_dir(root);
         std::fs::create_dir_all(&sources).map_err(|err| err.to_string())?;
         let store = SqliteStore::open(msd_types::paths::corpus_db(root))?;
+        // After the line above, which creates or upgrades the file. Without a second connection
+        // the library still works; searches then wait for what is being written.
+        let reader = SqliteStore::open_reader(msd_types::paths::corpus_db(root)).ok();
         let catalog = CatalogStore::open(msd_types::paths::catalog_db(root))?;
         let warm = options.embed_worker;
-        let engine = Self::assemble(store, Some(catalog), Some(root.to_path_buf()), options)?;
+        let engine = Self::assemble(
+            store,
+            reader,
+            Some(catalog),
+            Some(root.to_path_buf()),
+            options,
+        )?;
         if warm {
             let corpus = msd_types::paths::corpus_db(root);
             let shared = Arc::downgrade(&engine.shared);
@@ -296,11 +479,12 @@ impl Engine {
 
     fn assemble(
         store: SqliteStore,
+        reader: Option<SqliteStore>,
         catalog: Option<CatalogStore>,
         data_root: Option<PathBuf>,
         options: EngineOptions,
     ) -> Result<Self, String> {
-        let shared = Arc::new(Shared::new(store, options.embedder)?);
+        let shared = Arc::new(Shared::new(store, reader, options.embedder)?);
         if options.embed_worker && data_root.is_some() {
             // `open_with` starts the warm-up thread, which sets this back (before the worker
             // starts, so it cannot load vectors ahead of the warm-up).
@@ -339,11 +523,20 @@ impl Engine {
         })
     }
 
+    /// The connection that writes. A write can wait seconds for a busy hard disk, so anything
+    /// that only reads takes [`Self::read`].
     pub(crate) fn store(&self) -> Result<MutexGuard<'_, SqliteStore>, String> {
         self.shared
             .store
             .lock()
             .map_err(|_| "The library is busy. Try again.".to_string())
+    }
+
+    /// The connection that reads: no write holds it up, and it sees every finished write.
+    pub(crate) fn read(&self) -> Result<MutexGuard<'_, SqliteStore>, String> {
+        self.shared
+            .read()
+            .ok_or_else(|| "The library is busy. Try again.".to_string())
     }
 
     pub fn data_root(&self) -> Option<&Path> {
@@ -398,7 +591,7 @@ impl Engine {
     pub fn stats(&self) -> EngineStats {
         let embedder = (self.shared.embedder)();
         let model_id = embedder.as_ref().map(|e| e.model_id());
-        let (counts, pending) = match self.store() {
+        let (counts, pending) = match self.read() {
             Ok(store) => {
                 let counts = store.counts(model_id.as_deref()).unwrap_or_default();
                 let pending = match &model_id {
@@ -501,19 +694,23 @@ impl Engine {
             return Some((hit, model_id));
         }
         let stored = self
-            .store()
+            .read()
             .ok()
             .and_then(|store| store.query_cache_get(&key).ok().flatten())
             .filter(|v| v.len() == embedder.dim());
-        if let Some(vector) = stored {
-            if let Ok(mut cache) = self.query_cache.lock() {
-                cache.put(key, vector.clone());
-            }
-            return Some((vector, model_id));
-        }
-        let vector = embedder.embed_query(query).ok()?;
-        if let Ok(store) = self.store() {
-            let _ = store.query_cache_put(&key, &model_id, &vector, QUERY_CACHE_SIZE);
+        let vector = match stored {
+            Some(vector) => vector,
+            None => embedder.embed_query(query).ok()?,
+        };
+        // Saved after the search, by the worker: a search never waits for the disk. A vector
+        // that was read back is saved again, which marks it as used.
+        self.shared.save_query_vector_later(QueryVector {
+            key: key.clone(),
+            model_id: model_id.clone(),
+            vector: vector.clone(),
+        });
+        if self._worker.is_none() {
+            self.shared.save_query_vectors();
         }
         if let Ok(mut cache) = self.query_cache.lock() {
             cache.put(key, vector.clone());
@@ -526,16 +723,14 @@ impl Engine {
         if let Ok(mut cache) = self.query_cache.lock() {
             *cache = QueryCache::default();
         }
-        if let Ok(store) = self.store() {
-            let _ = store.query_cache_clear(None);
-        }
+        self.shared.forget_query_vectors();
     }
 
     /// Cached query vectors held in memory and on disk (tests, diagnostics counts).
     pub fn query_cache_len(&self) -> (usize, usize) {
         let memory = self.query_cache.lock().map(|c| c.map.len()).unwrap_or(0);
         let disk = self
-            .store()
+            .read()
             .ok()
             .and_then(|store| store.query_cache_len().ok())
             .unwrap_or(0);
@@ -562,24 +757,36 @@ impl Engine {
     /// Full search with filters. Unknown libraries, transcripts or creators are errors that name
     /// the valid choices.
     pub fn search_with(&self, request: &SearchQuery) -> Result<SearchResponse, String> {
+        self.search_switched(request, &EvalSwitches::default())
+    }
+
+    /// [`Engine::search_with`] with evaluation switches (see [`Engine::eval_search`]).
+    pub(crate) fn search_switched(
+        &self,
+        request: &SearchQuery,
+        switches: &EvalSwitches,
+    ) -> Result<SearchResponse, String> {
         let started = Instant::now();
         let limit = request
             .limit
             .map(|value| value as usize)
             .unwrap_or(DEFAULT_LIMIT)
             .clamp(1, MAX_LIMIT);
-        let run = self.run_search(request, limit)?;
+        let run = self.run_search_switched(request, limit, switches)?;
         let none = run.confidence == Confidence::None;
-        let results = if none {
-            Vec::new()
-        } else {
-            let store = self.store()?;
-            run.results
-                .iter()
-                .map(|(candidate, also)| {
-                    search_hit_from_candidate(&store, candidate, also, &request.query)
-                })
-                .collect()
+        let (results, closest) = {
+            // Released before the re-embedding check below, which takes the same lock.
+            let store = self.read()?;
+            let hit = |candidate: &Candidate, also: &[String]| {
+                search_hit_from_candidate(&store, candidate, also, &request.query)
+            };
+            if none {
+                let closest = run.closest.iter().map(|c| hit(c, &[])).collect();
+                (Vec::new(), closest)
+            } else {
+                let results = run.results.iter().map(|(c, also)| hit(c, also)).collect();
+                (results, Vec::new())
+            }
         };
         Ok(SearchResponse {
             results,
@@ -591,6 +798,7 @@ impl Engine {
             took_ms: started.elapsed().as_millis() as u64,
             keyword_partial: run.keyword_partial,
             reembedding: self.shared.reembed_progress().is_some(),
+            closest,
         })
     }
 
@@ -606,7 +814,7 @@ impl Engine {
         if run.confidence == Confidence::None {
             return Vec::new();
         }
-        let Ok(store) = self.store() else {
+        let Ok(store) = self.read() else {
             return Vec::new();
         };
         run.results
@@ -743,42 +951,34 @@ impl Engine {
         Ok(filter)
     }
 
-    pub(crate) fn run_search(
-        &self,
-        request: &SearchQuery,
-        limit: usize,
-    ) -> Result<SearchRun, String> {
+    /// Stage one of every search: the keyword list, the dense list and their fusion. Shared by
+    /// [`Engine::run_search`] and the evaluation export ([`Engine::eval_candidates`]), so the
+    /// two cannot drift.
+    pub(crate) fn retrieve(&self, request: &SearchQuery) -> Result<Retrieved, String> {
         let query = request.query.trim();
-        let (filter, language, bm25, allowed, keyword_partial) = {
-            let store = self.store()?;
+        let (filter, language, terms, bm25, keyword_partial) = {
+            let store = self.read()?;
             let filter = self.resolve_filter(&store, request)?;
-            let language = store.query_language(query)?;
+            let languages = store.query_languages(query)?;
+            let terms = query_terms_in(query, &languages);
             // ULTRAPLAN 3.6: 1.5 s for the first query after start (cold cache), 250 ms after.
             let deadline = if self.searched.swap(true, Ordering::Relaxed) {
                 msd_index::FTS_DEADLINE
             } else {
                 msd_index::FTS_FIRST_DEADLINE
             };
-            let (bm25, partial) = store.search_fts_deadline(
-                query,
-                language.as_deref(),
-                &filter,
-                LIST_DEPTH,
-                deadline,
-            )?;
-            (filter, language, bm25, None::<HashSet<i64>>, partial)
+            let (bm25, partial) = store.search_fts_terms(&terms, &filter, LIST_DEPTH, deadline)?;
+            let language = languages.into_iter().next();
+            (filter, language, terms, bm25, partial)
         };
-        let terms = query_terms(query, language.as_deref());
 
         // Dense list.
         let mut dense: Vec<(i64, f32)> = Vec::new();
         let mut query_vec: Option<Vec<f32>> = None;
+        let mut passages = 0usize;
         if !query.is_empty() {
             if let Some((vector, model_id)) = self.query_vector(query) {
-                let allowed = match allowed {
-                    Some(set) => Some(set),
-                    None => self.store()?.allowed_chunk_ids(&filter)?,
-                };
+                let allowed = self.read()?.allowed_chunk_ids(&filter)?;
                 if let Ok(guard) = self.shared.vectors.read() {
                     // The current model's vectors, or during a shadow re-embed the previous
                     // model's when both share a vector space (ULTRAPLAN 3.7).
@@ -787,6 +987,7 @@ impl Engine {
                             && index.dim() == vector.len()
                     }) {
                         dense = index.search(&vector, allowed.as_ref(), LIST_DEPTH);
+                        passages = allowed.as_ref().map_or(index.len(), HashSet::len);
                     }
                 }
                 query_vec = Some(vector);
@@ -803,10 +1004,11 @@ impl Engine {
         let dense_ids: Vec<i64> = dense.iter().map(|(id, _)| *id).collect();
         let dense_cos: HashMap<i64, f32> = dense.iter().copied().collect();
         // The keyword hits' rows come first: their vote is the share of the query they contain.
-        let mut rows = self.store()?.chunks_by_rowids(&bm25_ids)?;
-        let mut coverages: HashMap<i64, f64> = rows
+        let mut rows = self.read()?.chunks_by_rowids(&bm25_ids)?;
+        let mut asked = Asked::new(query, &terms);
+        let coverages: HashMap<i64, f64> = rows
             .iter()
-            .map(|(id, row)| (*id, row_coverage(row, &terms.content_stems)))
+            .map(|(id, row)| (*id, asked.coverage(row)))
             .collect();
         let vote = |id: i64| {
             if terms.content_stems.is_empty() {
@@ -825,14 +1027,15 @@ impl Engine {
                 .map(|item| item.id)
                 .filter(|id| !rows.contains_key(id))
                 .collect();
-            rows.extend(self.store()?.chunks_by_rowids(&wanted)?);
+            rows.extend(self.read()?.chunks_by_rowids(&wanted)?);
             for item in fused.iter().take(LIST_DEPTH) {
                 let Some(row) = rows.remove(&item.id) else {
                     continue;
                 };
                 let coverage = coverages
-                    .remove(&item.id)
-                    .unwrap_or_else(|| row_coverage(&row, &terms.content_stems));
+                    .get(&item.id)
+                    .copied()
+                    .unwrap_or_else(|| asked.coverage(&row));
                 let cos = dense_cos.get(&item.id).copied().or_else(|| {
                     let vector = query_vec.as_ref()?;
                     self.shared
@@ -847,32 +1050,117 @@ impl Engine {
                     bm25_rank: item.ranks[0],
                     dense_rank: item.ranks[1],
                     cos,
-                    rrf: item.score,
+                    score: item.score,
                     ce: None,
                     coverage,
                 });
             }
         }
+        Ok(Retrieved {
+            filter,
+            language,
+            terms,
+            bm25,
+            keyword_coverage: coverages,
+            dense,
+            query_vec,
+            passages,
+            mode,
+            candidates,
+            keyword_partial,
+        })
+    }
+
+    /// What the reranker would read for this search, or `None` when it would not run.
+    pub fn rerank_job(&self, request: &SearchQuery) -> Option<RerankJob> {
+        if request.rerank == Some(false) {
+            return None;
+        }
+        let reranker = (self.reranker)()?;
+        let found = self.retrieve(request).ok()?;
+        let passages = rerank_parts(
+            &found.candidates,
+            &found.terms.content_stems,
+            reranker.max_passages(),
+        );
+        (!passages.is_empty()).then(|| RerankJob {
+            reranker,
+            query: request.query.trim().to_string(),
+            passages,
+        })
+    }
+
+    pub(crate) fn run_search(
+        &self,
+        request: &SearchQuery,
+        limit: usize,
+    ) -> Result<SearchRun, String> {
+        self.run_search_switched(request, limit, &EvalSwitches::default())
+    }
+
+    pub(crate) fn run_search_switched(
+        &self,
+        request: &SearchQuery,
+        limit: usize,
+        switches: &EvalSwitches,
+    ) -> Result<SearchRun, String> {
+        let query = request.query.trim();
+        let Retrieved {
+            filter,
+            language,
+            terms,
+            bm25,
+            dense,
+            query_vec,
+            passages,
+            mode,
+            mut candidates,
+            keyword_partial,
+            ..
+        } = self.retrieve(request)?;
+
+        // Answerability, judged on the fused order: the same with and without a reranker.
+        let floor = switches.floor.unwrap_or(self.floor);
+        let features = floor_features(
+            &bm25,
+            &dense,
+            query_vec.is_some(),
+            &candidates,
+            terms.content_stems.len(),
+            &request.query,
+            passages,
+        );
+        let p = if candidates.is_empty() {
+            0.0
+        } else {
+            answerability(&features, &floor)
+        };
+        let confidence = if candidates.is_empty() {
+            Confidence::None
+        } else {
+            judge(&features, &floor)
+        };
 
         // Optional rerank.
         let mut rerank_mode = "none".to_string();
         if request.rerank != Some(false) && !candidates.is_empty() {
             if let Some(reranker) = (self.reranker)() {
-                let pairs: Vec<String> = candidates
-                    .iter()
-                    .map(|c| pair_text(&c.row.title, &c.row.chunk.text, 1_400))
-                    .collect();
-                let order: Vec<usize> = (0..candidates.len()).collect();
-                match rerank_order(reranker.as_ref(), query, &pairs, &order, RERANK_TOP) {
-                    Ok((new_order, sig)) => {
-                        for (index, score) in sig.into_iter().enumerate() {
-                            candidates[index].ce = score;
-                        }
-                        let mut reordered = Vec::with_capacity(candidates.len());
+                let parts = rerank_parts(&candidates, &terms.content_stems, RERANK_TOP);
+                match rerank_head(reranker.as_ref(), query, &parts) {
+                    Ok(ranked) => {
                         let mut slots: Vec<Option<Candidate>> =
                             candidates.into_iter().map(Some).collect();
-                        for index in new_order {
-                            if let Some(candidate) = slots[index].take() {
+                        let mut reordered = Vec::with_capacity(slots.len());
+                        for item in ranked {
+                            if let Some(mut candidate) = slots[item.index].take() {
+                                candidate.ce = Some(item.ce);
+                                candidate.score = item.score;
+                                reordered.push(candidate);
+                            }
+                        }
+                        for (position, slot) in slots.into_iter().enumerate() {
+                            if let Some(mut candidate) = slot {
+                                candidate.score = tail_score(position);
                                 reordered.push(candidate);
                             }
                         }
@@ -883,54 +1171,18 @@ impl Engine {
                 }
             }
         }
-        let closest: Vec<Candidate> = candidates.iter().take(3).cloned().collect();
-
-        // Answerability features.
-        let max_cos = query_vec
-            .as_ref()
-            .map(|_| dense.first().map(|(_, c)| *c).unwrap_or(0.0));
-        let cos_gap = if dense.is_empty() {
-            0.0
-        } else {
-            let top10: Vec<f32> = dense.iter().take(10).map(|(_, c)| *c).collect();
-            dense[0].1 - top10.iter().sum::<f32>() / top10.len() as f32
-        };
-        let coverage_top1 = bm25
-            .first()
-            .and_then(|hit| candidates.iter().find(|c| c.row.chunk_id == hit.chunk_id))
-            .map(|c| c.coverage)
-            .unwrap_or(0.0)
-            .max(candidates.first().map(|c| c.coverage).unwrap_or(0.0));
-        let top5_bm25: HashSet<i64> = bm25_ids.iter().take(5).copied().collect();
-        let agree5 = dense_ids
+        let mut told: HashSet<_> = HashSet::new();
+        let closest: Vec<Candidate> = candidates
             .iter()
-            .take(5)
-            .filter(|id| top5_bm25.contains(id))
-            .count() as u32;
-        let features = FloorFeatures {
-            max_cos,
-            cos_gap,
-            coverage_top1,
-            agree5,
-            max_ce: candidates.iter().filter_map(|c| c.ce).reduce(f32::max),
-            query_tokens: terms.content_stems.len() as u32,
-        };
-        let p = if candidates.is_empty() {
-            0.0
-        } else {
-            answerability(&features, &self.floor)
-        };
-        let confidence = if candidates.is_empty() {
-            Confidence::None
-        } else {
-            bucket(p, &self.floor)
-        };
+            .filter(|c| told.insert(content_key(&c.row.chunk.text)))
+            .take(3)
+            .cloned()
+            .collect();
 
         // Per-hit floor.
-        let floor = self.floor;
         let kept: Vec<Candidate> = candidates
             .into_iter()
-            .filter(|c| keep_hit(c.cos, c.coverage, c.ce, &floor))
+            .filter(|c| keep_hit(c.cos, c.coverage, passages, &floor))
             .collect();
         let confidence = if kept.is_empty() {
             Confidence::None
@@ -955,7 +1207,11 @@ impl Engine {
             .collect();
 
         // MMR (λ 0.75) on the 256-d prefixes over the post-rerank list (ULTRAPLAN 3.11).
-        let deduped = self.mmr(deduped, query_vec.is_some());
+        let deduped = if switches.mmr {
+            self.mmr(deduped, query_vec.is_some())
+        } else {
+            deduped
+        };
 
         // Per-transcript cap: lifted for a transcript filter, raised for explicit mentions.
         let cap = if filter.transcript_ids.is_some() {
@@ -1012,8 +1268,7 @@ impl Engine {
         })
     }
 
-    /// Reorder by maximal marginal relevance. The score is the cross-encoder's when it ran,
-    /// else RRF; hits without a vector are never penalized, so a keyword-only list keeps its
+    /// Reorder by maximal marginal relevance over the list's own score; hits without a vector are never penalized, so a keyword-only list keeps its
     /// order.
     fn mmr(
         &self,
@@ -1023,17 +1278,7 @@ impl Engine {
         if !dense || list.len() <= 2 {
             return list;
         }
-        let use_ce = list.iter().all(|(c, _)| c.ce.is_some());
-        let scores: Vec<f64> = list
-            .iter()
-            .map(|(c, _)| {
-                if use_ce {
-                    f64::from(c.ce.unwrap_or(0.0))
-                } else {
-                    c.rrf
-                }
-            })
-            .collect();
+        let scores: Vec<f64> = list.iter().map(|(c, _)| c.score).collect();
         let vectors: Vec<Option<Vec<f32>>> = match self.shared.vectors.read() {
             Ok(guard) => list
                 .iter()
@@ -1053,7 +1298,7 @@ impl Engine {
 
     /// Small-to-big window around one chunk (MCP `fetch`, the reader, citations).
     pub fn get_passage(&self, chunk_id: &str, window: PassageWindow) -> Result<Passage, String> {
-        let store = self.store()?;
+        let store = self.read()?;
         let row = store
             .chunk_by_public_id(chunk_id)?
             .ok_or_else(|| "This passage id is no longer valid. Run search again.".to_string())?;
@@ -1072,23 +1317,21 @@ impl Engine {
         question: &str,
         scope: &AnswerScope,
     ) -> Result<AnswerContext, String> {
-        let retrieval_query = follow_up_query(question, scope.previous_question.as_deref());
-        let request = SearchQuery {
-            query: retrieval_query.clone(),
-            libraries: scope.libraries.clone(),
-            transcript_id: scope.transcript_id.clone(),
-            shared_only: scope.shared_only,
-            limit: Some((scope.max_sources.max(1) * 2) as u32),
-            max_per_transcript: scope.max_per_transcript,
-            ..Default::default()
-        };
+        let request = answer_request(question, scope);
+        let retrieval_query = request.query.clone();
         let limit = scope.max_sources.max(1) * 2;
         let run = self.run_search(&request, limit)?;
-        let store = self.store()?;
+        let store = self.read()?;
         let refuse = run.confidence == Confidence::None;
         let mut sources: Vec<AnswerSource> = Vec::new();
         if !refuse {
-            let hits: Vec<&Candidate> = run.results.iter().map(|(c, _)| c).collect();
+            let mut hits: Vec<&Candidate> = run.results.iter().map(|(c, _)| c).collect();
+            // A question about one transcript has no other talk to be mixed up with.
+            if scope.transcript_id.is_none() {
+                let scores: Vec<Option<f32>> = hits.iter().map(|hit| hit.ce).collect();
+                let mut keep = for_the_answer(&scores).into_iter();
+                hits.retain(|_| keep.next().unwrap_or(true));
+            }
             for passage in crate::cite_hit::merged_passages(&store, &hits, scope.window)? {
                 if sources.len() >= scope.max_sources {
                     break;
@@ -1105,7 +1348,7 @@ impl Engine {
                     &candidate.row,
                     std::slice::from_ref(&candidate.row.chunk.public_id),
                     scope.window,
-                    candidate.rrf,
+                    candidate.score,
                 )?;
                 closest.push(answer_source_from_passage(index as u32 + 1, &passage));
             }
@@ -1124,7 +1367,7 @@ impl Engine {
 
     /// Every chunk of one transcript in order, each as a passage with its own lines (summaries).
     pub fn all_chunks(&self, transcript_id: &str) -> Result<Vec<Passage>, String> {
-        let store = self.store()?;
+        let store = self.read()?;
         if store.transcript_row(transcript_id)?.is_none() {
             return Err(format!(
                 "Unknown transcript \"{}\".",
@@ -1151,7 +1394,7 @@ impl Engine {
     }
 
     pub fn fetch_chunk(&self, public_id: &str) -> Option<IndexedChunk> {
-        self.store().ok()?.fetch_chunk(public_id).ok().flatten()
+        self.read().ok()?.fetch_chunk(public_id).ok().flatten()
     }
 
     // ------------------------------------------------------------ catalog delegation (L3 uses these)
@@ -1221,7 +1464,7 @@ impl Engine {
 
     /// Every transcript with segments (backups). Heavy on large libraries.
     pub fn stored_transcripts(&self) -> Vec<msd_types::CanonicalTranscript> {
-        self.store()
+        self.read()
             .ok()
             .and_then(|store| store.list().ok())
             .unwrap_or_default()
@@ -1238,7 +1481,7 @@ impl Engine {
     /// Free space inside `corpus.sqlite` (bytes). After the schema v3 upgrade of an older
     /// library this is the old vector space; [`Engine::compact`] gives it back to the disk.
     pub fn free_bytes(&self) -> Result<u64, String> {
-        self.store()?.free_bytes()
+        self.read()?.free_bytes()
     }
 
     /// `VACUUM` the corpus (idle time only: it blocks search while it runs).
@@ -1252,37 +1495,12 @@ pub fn follow_up_query(question: &str, previous: Option<&str>) -> String {
     let Some(previous) = previous.map(str::trim).filter(|p| !p.is_empty()) else {
         return question.trim().to_string();
     };
-    let normalized = V1Normalizer.normalize(question);
-    let words = word_tokens(&normalized);
-    const DEICTIC: &[&str] = &[
-        "it",
-        "that",
-        "this",
-        "those",
-        "these",
-        "he",
-        "she",
-        "they",
-        "them",
-        "there",
-        "αυτο",
-        "αυτα",
-        "αυτοσ",
-        "αυτη",
-        "εκεινοσ",
-        "εκεινη",
-        "εκεινο",
-        "εκει",
-        "ιδιο",
-    ];
-    let content = words
-        .iter()
-        .filter(|w| {
-            !msd_normalize::noise::is_stopword(w, Some("en"))
-                && !msd_normalize::noise::is_stopword(w, Some("el"))
-        })
-        .count();
-    if content <= 6 || words.iter().any(|w| DEICTIC.contains(&w.as_str())) {
+    use msd_normalize::noise::{is_stopword, refers_back};
+    let words = word_tokens(&V1Normalizer.normalize(question));
+    // English and Greek are read together, as people mix the two.
+    let own = msd_normalize::lang::detect_latin(question).filter(|language| *language != "en");
+    let content = words.iter().filter(|w| !is_stopword(w, own)).count();
+    if content <= 6 || words.iter().any(|w| refers_back(w, own)) {
         format!("{previous} {}", question.trim())
     } else {
         question.trim().to_string()
@@ -1308,8 +1526,9 @@ pub(crate) fn sanitize_name(raw: &str) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
-    use msd_types::{Embedder, Reranker};
+    use msd_types::Embedder;
 
     /// Bag-of-words hash embedder: texts that share words get close vectors.
     pub(crate) struct WordHashEmbedder {
@@ -1507,7 +1726,7 @@ mod tests {
             store.pending_embedding_count("hash-v2").unwrap(),
             store.counts(None).unwrap().chunks
         );
-        let engine = Engine::assemble(store, None, None, options_with(Some(second))).unwrap();
+        let engine = Engine::assemble(store, None, None, None, options_with(Some(second))).unwrap();
         assert_eq!(engine.search_mode(), "keyword_only");
         engine.embed_pending().unwrap();
         assert_eq!(engine.search_mode(), "hybrid");
@@ -1568,8 +1787,14 @@ mod tests {
         assert_eq!(response.confidence, "none");
         assert!(response.results.is_empty());
         assert_eq!(response.note.as_deref(), Some(NO_MATCH_NOTE));
-        assert_eq!(engine.search("zebra").confidence, "none");
-        assert_eq!(engine.search("kept the words").confidence, "high");
+        // One word of five ("weather") is no confident match, but a person may want to see it.
+        assert_eq!(response.closest.len(), 1);
+        let nothing = engine.search("zebra");
+        assert_eq!(nothing.confidence, "none");
+        assert!(nothing.closest.is_empty());
+        let found = engine.search("kept the words");
+        assert_eq!(found.confidence, "high");
+        assert!(found.closest.is_empty());
     }
 
     #[test]
@@ -1587,12 +1812,126 @@ mod tests {
         assert_eq!(response.rerank_mode, "on");
         assert!(response.results[0].text.contains("second"));
         assert!(response.results[0].rerank_score.is_some());
+        // Search shows both; the answer is written from the one that has to do with it.
+        assert_eq!(response.results.len(), 2);
+        let context = engine
+            .answer_context("pricing", None, None, None, "t2", false)
+            .unwrap();
+        assert_eq!(context.sources.len(), 1);
+        assert_eq!(context.sources[0].n, 1);
+        assert!(context.sources[0].text.contains("second"));
         let mut no_rerank = SearchQuery {
             query: "pricing".into(),
             ..Default::default()
         };
         no_rerank.rerank = Some(false);
         assert_eq!(engine.search_with(&no_rerank).unwrap().rerank_mode, "none");
+    }
+
+    /// A reranker behind a server: remembers what it read, and reads `max` passages at first,
+    /// all of them once it has found itself quick.
+    struct Recorder {
+        max: usize,
+        read: Mutex<Vec<(String, Vec<String>)>>,
+    }
+    impl Reranker for Recorder {
+        fn model_id(&self) -> String {
+            "recorder".into()
+        }
+        fn rerank(&self, query: &str, passages: &[String]) -> Result<Vec<f32>, String> {
+            self.read
+                .lock()
+                .unwrap()
+                .push((query.to_string(), passages.to_vec()));
+            Ok(vec![0.0; passages.len()])
+        }
+        fn max_passages(&self) -> usize {
+            if self.read.lock().unwrap().is_empty() {
+                self.max
+            } else {
+                usize::MAX
+            }
+        }
+        fn ready_scores(
+            &self,
+            query: &str,
+            passages: &[String],
+        ) -> Result<Vec<Option<f32>>, String> {
+            let read = self.read.lock().unwrap();
+            Ok(passages
+                .iter()
+                .map(|p| {
+                    read.iter()
+                        .any(|(q, texts)| q == query && texts.contains(p))
+                        .then_some(0.0)
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn a_search_reads_nothing_itself_and_uses_what_the_job_read() {
+        let recorder = Arc::new(Recorder {
+            max: 2,
+            read: Mutex::new(Vec::new()),
+        });
+        let mut options = options_with(None);
+        let source = Arc::clone(&recorder);
+        options.reranker = Arc::new(move || Some(source.clone() as Arc<dyn Reranker>));
+        let mut engine = Engine::new_with(options).unwrap();
+        for (name, text) in [
+            ("a.txt", "Pricing starts at ten."),
+            ("b.txt", "Pricing for teams is thirty."),
+            ("c.txt", "Pricing changed in the autumn."),
+        ] {
+            engine
+                .import_bytes(name, format!("[00:01] {text}\n").as_bytes())
+                .unwrap();
+        }
+        let request = SearchQuery {
+            query: " pricing ".into(),
+            ..Default::default()
+        };
+        // Nothing read yet: the search keeps its order and does not wait.
+        assert_eq!(
+            engine.search_with(&request).unwrap().rerank_mode,
+            "fast mode"
+        );
+        // Taking the job reads nothing; running it needs no engine.
+        let job = engine.rerank_job(&request).expect("a reranker is there");
+        assert!(recorder.read.lock().unwrap().is_empty());
+        job.run();
+        let response = engine.search_with(&request).unwrap();
+        assert_eq!(response.rerank_mode, "on");
+        let scored = |r: &SearchResponse| {
+            let hits = r.results.iter();
+            hits.filter(|hit| hit.rerank_score.is_some()).count()
+        };
+        assert_eq!((response.results.len(), scored(&response)), (3, 2));
+        {
+            // Now it would read all three, and still the search asked for nothing.
+            let read = recorder.read.lock().unwrap();
+            assert_eq!(read.len(), 1);
+            assert_eq!(read[0].1.len(), 2, "no more than this PC reads in time");
+        }
+        // The same for a question in the chat.
+        let job = engine.answer_rerank_job("pricing?", None, None, None, "t2", false);
+        job.expect("a reranker is there").run();
+        engine
+            .answer_context("pricing?", None, None, None, "t2", false)
+            .unwrap();
+        assert_eq!(recorder.read.lock().unwrap().len(), 2);
+        // Nothing to read: no job.
+        let off = SearchQuery {
+            rerank: Some(false),
+            ..request
+        };
+        assert!(engine.rerank_job(&off).is_none());
+        let nothing = SearchQuery {
+            query: "zebra".into(),
+            ..Default::default()
+        };
+        assert!(engine.rerank_job(&nothing).is_none());
     }
 
     #[test]
@@ -2030,6 +2369,87 @@ mod tests {
         let engine = Engine::open_with(&root, options_with(Some(embedder.clone()))).unwrap();
         assert_eq!(engine.query_cache_len(), (0, 0));
         assert_ne!(std::fs::read_to_string(&secret_file).unwrap(), secret);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An engine with its worker, as the app has, and one embedded transcript.
+    fn app_engine(root: &Path, model: &str) -> Engine {
+        let options = EngineOptions {
+            embed_worker: true,
+            ..options_with(Some(WordHashEmbedder::new(model)))
+        };
+        let mut engine = Engine::open_with(root, options).unwrap();
+        engine.import_bytes("interview.txt", INTERVIEW).unwrap();
+        wait_until("the passages were not embedded", || {
+            let stats = engine.stats();
+            stats.vectors > 0 && stats.vectors == stats.chunks
+        });
+        engine
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 25 Dec: on a hard disk that was reading a 1.3 GB model, one search waited 10.9 s for its
+    /// own query vector to be saved, and an import or an embedding batch could hold it up the
+    /// same way. Whatever is being written, reading the library does not wait for it.
+    #[test]
+    fn reading_the_library_never_waits_for_a_write() {
+        let root = temp_root("read-while-writing");
+        let engine = app_engine(&root, "m-read");
+        let id = engine.list_transcripts()[0].0.clone();
+        let shared = Arc::clone(&engine.shared);
+        let writing = shared.store.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let response = engine.search("kept the words");
+            let libraries = engine.list_libraries().map(|l| l.len());
+            let transcripts = engine.transcripts(None).map(|t| t.len());
+            let transcript = engine.transcript(&id).map(|t| t.is_some());
+            let lines = engine.read_transcript(&id).map(|l| l.len());
+            let chunks = engine.stats().chunks;
+            let _ = tx.send((response, libraries, transcripts, transcript, lines, chunks));
+            engine
+        });
+        let read = rx.recv_timeout(Duration::from_secs(20));
+        drop(writing);
+        let engine = reader.join().unwrap();
+        let (response, libraries, transcripts, transcript, lines, chunks) =
+            read.expect("a search waited for a write");
+        assert_eq!(response.search_mode, "hybrid");
+        assert!(!response.results.is_empty());
+        assert_eq!(
+            (libraries, transcripts, transcript),
+            (Ok(1), Ok(1), Ok(true))
+        );
+        assert!(lines.is_some_and(|n| n > 0) && chunks > 0);
+        drop((engine, shared));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The worker saves the query vectors a search found; a search the library forgot since
+    /// (an import or a delete drops them) is not saved after all.
+    #[test]
+    fn query_vectors_are_saved_after_the_search_and_not_once_forgotten() {
+        let root = temp_root("query-later");
+        let engine = app_engine(&root, "m-later");
+        let on_disk = || engine.store().unwrap().query_cache_len().unwrap();
+        engine.search("weather");
+        wait_until("the query vector was not saved", || on_disk() == 1);
+        {
+            // Nothing can be written while this is held, so this one is still waiting.
+            let _writing = engine.shared.store.lock().unwrap();
+            engine.search("kept the words");
+        }
+        engine.invalidate_query_cache();
+        engine.shared.save_query_vectors();
+        assert_eq!(on_disk(), 0);
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }

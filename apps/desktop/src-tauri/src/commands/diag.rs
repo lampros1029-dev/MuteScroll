@@ -1,6 +1,7 @@
 //! "Create diagnostics file" (D20 override): a redacted zip in `DATA_ROOT\diagnostics`.
 //! Nothing uploads and nothing opens mail; Help shows the file in Explorer.
 
+use msd_types::texts::fill;
 use std::path::Path;
 
 use msd_diag::{check_writable, quick_self_test, write_diagnostics_zip, DiagBundleInput, Redactor};
@@ -10,7 +11,7 @@ use serde_json::{json, Value};
 use tauri::AppHandle;
 use tauri_plugin_opener::OpenerExt;
 
-use crate::setup::{current_settings, data_root, engine, mode, models_dir_override};
+use crate::setup::{current_settings, data_root, engine, mode, models_dir_override, ui_texts};
 
 /// File names and sizes under a folder (no contents), newest components first.
 fn folder_listing(dir: &Path, depth: usize) -> Vec<Value> {
@@ -188,15 +189,9 @@ pub fn diag_create(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if current_settings().language == "el" {
-        report.notes.push(format!(
-            "Αποθηκεύτηκε το {file_name} στον φάκελο διαγνωστικών. Δεν στάλθηκε τίποτα."
-        ));
-    } else {
-        report.notes.push(format!(
-            "Saved {file_name} in the diagnostics folder. Nothing was sent."
-        ));
-    }
+    report
+        .notes
+        .push(fill(ui_texts().report_saved, &[("file", &file_name)]));
     report.notes.extend(bundle.entries.iter().cloned());
     report.path = Some(bundle.path.to_string_lossy().into_owned());
     tracing::info!(bytes = bundle.bytes, "diagnostics file written");

@@ -531,6 +531,45 @@ fn visible_transcript(
     }
 }
 
+/// Position of the line a passage begins in. A long paragraph comes as several lines with one
+/// number and, without timestamps, only the passage's own words tell which of them it is.
+fn first_line_of(segments: &[SegmentInfo], passage: &Passage) -> usize {
+    let first = segments
+        .iter()
+        .position(|segment| segment.idx >= passage.seg_from)
+        .unwrap_or(0);
+    let parts: Vec<&str> = segments[first..]
+        .iter()
+        .take_while(|segment| segment.idx == passage.seg_from)
+        .map(|segment| segment.text.as_str())
+        .collect();
+    if parts.len() < 2 {
+        return first;
+    }
+    let paragraph = parts.join(" ");
+    let mut words = passage.snippet.trim();
+    // A passage that goes on in the next paragraph is found by its beginning.
+    let at = loop {
+        if let Some(at) = paragraph.find(words) {
+            break at;
+        }
+        let half = words.chars().count() / 2;
+        if half < 12 {
+            return first;
+        }
+        words = words
+            .char_indices()
+            .nth(half)
+            .map_or(words, |(i, _)| &words[..i]);
+    };
+    let mut end = 0;
+    let before = parts.iter().take_while(|part| {
+        end += part.len() + 1;
+        end <= at
+    });
+    first + before.count()
+}
+
 fn fetch(backend: &dyn LibraryBackend, args: &Map<String, Value>) -> Outcome {
     check_keys("fetch", args, &["id", "context_seconds"])?;
     let id = req_str(args, "id", 200)?;
@@ -547,7 +586,8 @@ fn fetch(backend: &dyn LibraryBackend, args: &Map<String, Value>) -> Outcome {
     // nearby paragraphs. Closest lines are kept first when the text cap is reached.
     let center_from = passage.start_ms;
     let center_to = passage.end_ms.or(passage.start_ms);
-    let mut window: Vec<(u64, usize)> = Vec::new();
+    let hit_line = first_line_of(&segments, &passage);
+    let mut window: Vec<(u64, usize, usize)> = Vec::new();
     for (position, segment) in segments.iter().enumerate() {
         let distance = match (center_from, center_to, segment.start_ms) {
             (Some(from), Some(to), Some(start)) => {
@@ -563,19 +603,19 @@ fn fetch(backend: &dyn LibraryBackend, args: &Map<String, Value>) -> Outcome {
             }
             _ => {
                 let paragraphs = (context_ms / 15_000).max(1) as i64;
-                let delta = segment.idx as i64 - passage.seg_from as i64;
+                let delta = position as i64 - hit_line as i64;
                 if delta < -paragraphs || delta > paragraphs + 2 {
                     continue;
                 }
                 delta.unsigned_abs() * 15_000
             }
         };
-        window.push((distance, position));
+        window.push((distance, position.abs_diff(hit_line), position));
     }
     window.sort();
     let mut kept: Vec<usize> = Vec::new();
     let mut used = 0usize;
-    for (_, position) in &window {
+    for (_, _, position) in &window {
         let line = line_for(&segments[*position], duration);
         let cost = line.chars().count() + 1;
         if used + cost > FETCH_TEXT_MAX_CHARS && !kept.is_empty() {

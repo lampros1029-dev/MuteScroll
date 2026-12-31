@@ -63,6 +63,7 @@ fn main() {
             commands::components::components_list,
             commands::components::components_start,
             commands::components::components_pause,
+            commands::components::components_pause_all,
             commands::components::components_resume,
             commands::components::components_cancel,
             commands::components::components_verify,

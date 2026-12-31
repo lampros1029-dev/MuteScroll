@@ -1,7 +1,9 @@
-//! Stem column: Greek-script tokens → Snowball-like Greek; Latin → Porter2 English
-//! when the transcript language is `en` or unknown. Other tokens stay unchanged.
+//! Stem column: Greek-script tokens → Snowball-like Greek; Latin → Porter2 English when the
+//! transcript language is `en` or unknown, a light stemmer for Spanish, German, French and
+//! Portuguese. Other tokens stay unchanged.
 
 use crate::lang::is_greek_script_token;
+use crate::stem_latin;
 
 pub fn stem_token(token: &str, language: Option<&str>) -> String {
     if token.is_empty() {
@@ -13,12 +15,17 @@ pub fn stem_token(token: &str, language: Option<&str>) -> String {
     if is_greek_script_token(token) {
         return stem_greek(token);
     }
-    if token.chars().all(|ch| ch.is_ascii_alphabetic())
-        && (language.is_none() || language == Some("en") || language == Some("und"))
-    {
-        return porter2(token);
+    if !token.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        return token.to_string();
     }
-    token.to_string()
+    match language {
+        None | Some("en" | "und") => porter2(token),
+        Some("es") => stem_latin::spanish(token),
+        Some("de") => stem_latin::german(token),
+        Some("fr") => stem_latin::french(token),
+        Some("pt") => stem_latin::portuguese(token),
+        Some(_) => token.to_string(),
+    }
 }
 
 pub fn stem_all(tokens: &[String], language: Option<&str>) -> Vec<String> {

@@ -303,7 +303,7 @@ impl DownloadError {
         }
     }
 
-    /// Stable kind of this error for the UI (which shows its own English or Greek text).
+    /// Stable kind of this error for the UI (which shows its own text).
     pub fn kind(&self) -> &'static str {
         match self {
             DownloadError::Offline => "offline",

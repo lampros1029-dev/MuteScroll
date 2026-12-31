@@ -127,7 +127,7 @@ export function DesktopView({ release, gate }: { readonly release: DesktopReleas
             What gets downloaded
           </h2>
           <p className="section-lede">
-            The installer comes from GitHub. On first run the app downloads three files, about {total} in all, and
+            The installer comes from GitHub. On first run the app downloads four files, about {total} in all, and
             checks each file&apos;s SHA-256 before it uses it.
           </p>
         </div>

@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { InternationalizationProvider } from "@astryxdesign/core/i18n";
+import deDE from "@astryxdesign/core/locales/de-DE.generated.js";
 import elGR from "@astryxdesign/core/locales/el-GR.generated.js";
+import esES from "@astryxdesign/core/locales/es-ES.generated.js";
+import frFR from "@astryxdesign/core/locales/fr-FR.generated.js";
+import ptBR from "@astryxdesign/core/locales/pt-BR.generated.js";
 import { Theme } from "@astryxdesign/core/theme";
 import { defaultThemeSlug, themes } from "../astryx-themes";
 import { toSettingsView } from "../ipc/adapters";
 import type { Settings } from "../ipc/bindings";
 import { invokeCommand } from "../ipc/client";
+import type { AstryxLocale } from "../languages";
 import { LibraryProvider, useLibrary } from "./library";
 import { Onboarding, restoreOnboardingStep, storedOnboardingStep, type OnboardingExit } from "./screens/Onboarding";
 import { Splash, type HealthResult } from "./screens/Splash";
@@ -114,7 +119,13 @@ function Phases({ onThemeChange }: { onThemeChange: (theme: ThemeMode) => void }
 }
 
 /** Astryx's own strings (skip link, dialogs, menus, file input) follow the UI language. */
-const ASTRYX_MESSAGES = { "el-GR": elGR };
+const ASTRYX_MESSAGES: Record<Exclude<AstryxLocale, "en">, typeof elGR> = {
+  "el-GR": elGR,
+  "es-ES": esES,
+  "de-DE": deDE,
+  "fr-FR": frFR,
+  "pt-BR": ptBR,
+};
 
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>(storedTheme);

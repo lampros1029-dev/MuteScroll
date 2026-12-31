@@ -78,12 +78,12 @@ describe("/desktop/notices content", () => {
   it("lists each runtime and model file with version, file, licence and pinned source", async () => {
     vi.stubEnv("DESKTOP_BETA", "true");
     await renderPage();
-    const models = section(/^Runtime and models \(3\)$/);
+    const models = section(/^Runtime and models \(4\)$/);
     for (const component of DESKTOP_COMPONENTS) {
       const block = within(models).getByRole("heading", { level: 3, name: component.madeFrom }).closest("section");
       if (block === null) throw new Error(component.id);
       const text = block.textContent ?? "";
-      for (const expected of [component.name, component.version, component.file, component.license]) {
+      for (const expected of [component.name, component.version, component.file, component.license, component.notice ?? ""]) {
         expect(text, component.id).toContain(expected);
       }
       const hrefs = within(block as HTMLElement)

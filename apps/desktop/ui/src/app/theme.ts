@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
+import { isLanguage, languageInfo, pickLanguage, type AstryxLocale, type Language } from "../languages";
 
 export type ThemeMode = "system" | "light" | "dark";
-export type UiLanguage = "en" | "el";
+export type UiLanguage = Language;
 
 const THEME_KEY = "ms_desktop_theme";
 /** Same key and event as `src/copy/index.ts`, so every screen switches together. */
@@ -32,21 +33,18 @@ export function saveTheme(theme: ThemeMode) {
   }
 }
 
-/** Windows UI language through WebView2 (`navigator.languages`). */
+/** Windows UI language through WebView2 (`navigator.languages`): the first one the app has, else English. */
 export function systemLanguage(): UiLanguage {
   if (typeof navigator === "undefined") {
-    return "en";
+    return pickLanguage([]);
   }
-  const list = navigator.languages?.length ? navigator.languages : [navigator.language];
-  return list.some((tag) => typeof tag === "string" && tag.toLowerCase().startsWith("el"))
-    ? "el"
-    : "en";
+  return pickLanguage(navigator.languages?.length ? navigator.languages : [navigator.language]);
 }
 
 function readStoredLanguage(): UiLanguage | null {
   try {
     const value = window.localStorage.getItem(LANGUAGE_KEY);
-    return value === "el" || value === "en" ? value : null;
+    return isLanguage(value) ? value : null;
   } catch {
     return null;
   }
@@ -108,10 +106,10 @@ export function useUiLanguage(): UiLanguage {
 
 /** Locale for `Intl` numbers and sizes ("1,6 GB" in Greek). */
 export function localeFor(language: UiLanguage): string {
-  return language === "el" ? "el-GR" : "en-GB";
+  return languageInfo(language).locale;
 }
 
-/** Locale for Astryx's own strings (skip link, dialogs, menus): its shipped Greek catalog, else English. */
-export function astryxLocale(language: UiLanguage): "el-GR" | "en" {
-  return language === "el" ? "el-GR" : "en";
+/** Locale for Astryx's own strings (skip link, dialogs, menus): the catalog it ships for the language. */
+export function astryxLocale(language: UiLanguage): AstryxLocale {
+  return languageInfo(language).astryxLocale;
 }

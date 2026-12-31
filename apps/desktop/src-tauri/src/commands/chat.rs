@@ -13,9 +13,11 @@
 //! embedding pauses; it resumes when the last answer ends, except in safe mode, where it stays
 //! off.
 
+use msd_types::texts::texts;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use msd_engine::Engine;
 use msd_index::{CatalogStore, MessageRecord};
@@ -32,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::commands::chatbot::profile_for;
-use crate::setup::{catalog, engine};
+use crate::setup::{catalog, engine, ui_lang};
 
 pub const EVENT_SOURCES: &str = "chat://sources";
 pub const EVENT_STATUS: &str = "chat://status";
@@ -80,11 +82,18 @@ pub struct AskArgs {
     pub runtime: Option<RuntimeHints>,
 }
 
+/// Waits for the answer model of a start that is a few seconds old; the callback runs once when
+/// there is something to wait for. See [`model_of_this_start`].
+pub type ComingModel<'a> =
+    dyn Fn(&CancelToken, &mut dyn FnMut()) -> Option<Arc<dyn ChatModel>> + 'a;
+
 /// Process state one question uses. Tests pass their own engine and catalog.
 pub struct AskEnv<'a> {
     pub engine: &'a Mutex<Engine>,
     pub catalog: Option<&'a Mutex<CatalogStore>>,
     pub model: Option<Arc<dyn ChatModel>>,
+    /// Asked when there is no `model`.
+    pub coming: Option<&'a ComingModel<'a>>,
     pub gate: &'a GenerationGate,
     pub limits: Option<Limits>,
 }
@@ -151,10 +160,7 @@ fn busy_done(request_id: &str, lang: Lang, error: &str) -> ChatDone {
         request_id: request_id.to_string(),
         kind: "answer".into(),
         status: "failed".into(),
-        text: match lang {
-            Lang::En => "Ask is busy. Try again.".into(),
-            Lang::El => "Η ερώτηση δεν μπορεί να γίνει τώρα. Δοκίμασε ξανά.".into(),
-        },
+        text: texts(lang).ask_busy.into(),
         language: lang.code().into(),
         error: Some(error.to_string()),
         ..ChatDone::default()
@@ -288,11 +294,11 @@ pub fn persist_turn(
 }
 
 fn pick_text(lang: Lang, empty: bool) -> &'static str {
-    match (lang, empty) {
-        (Lang::En, true) => "Add transcripts before asking for a summary.",
-        (Lang::El, true) => "Πρόσθεσε απομαγνητοφωνήσεις πριν ζητήσεις περίληψη.",
-        (Lang::En, false) => "Which transcript should I summarize? Pick one below.",
-        (Lang::El, false) => "Ποια απομαγνητοφώνηση να συνοψίσω; Διάλεξε μία παρακάτω.",
+    let own = texts(lang);
+    if empty {
+        own.summary_no_transcripts
+    } else {
+        own.summary_pick
     }
 }
 
@@ -396,13 +402,36 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
             .unwrap_or_default(),
         None => profile_for(args.chatbot.as_deref()),
     };
-    let lang = msd_llm::lang::resolve(&profile.language, &question);
-    let runtime = match &env.model {
+    let app_language = ui_lang();
+    let lang = msd_llm::lang::resolve(&profile.language, &question, app_language);
+    // A Stop works from here on, also while the model starts or the passages are looked up.
+    let cancel = CancelToken::new();
+    let _known = env.gate.announce(&request_id, &cancel);
+    // Assistants summarize with their own tools; their `ask` stays on shared passages.
+    let summary = !args.shared_only
+        && (args.summary || (!question.is_empty() && is_summary_intent(&question)));
+    // The app stays open (tray) while this answer waits, is queued or streams.
+    let _busy = crate::headless::begin(if summary { "summary" } else { "answer" });
+    let model = env.model.clone().or_else(|| {
+        let coming = env.coming?;
+        coming(&cancel, &mut || {
+            sink.emit(
+                EVENT_STATUS,
+                to_value(&ChatStatus {
+                    request_id: request_id.clone(),
+                    kind: "loading".into(),
+                    text: texts(lang).loading_model.into(),
+                    done: None,
+                    total: None,
+                }),
+            )
+        })
+    });
+    let runtime = match &model {
         Some(_) => args.runtime.clone().unwrap_or_else(RuntimeHints::current),
         None => RuntimeHints::default(),
     };
-    let tier = env
-        .model
+    let tier = model
         .as_ref()
         .map(|model| runtime.tier_for(model.context_tokens()))
         .unwrap_or(Tier::T2);
@@ -418,9 +447,45 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
         None if !profile.library_ids.is_empty() => Some(profile.library_ids.clone()),
         None => None,
     };
-    // Assistants summarize with their own tools; their `ask` stays on shared passages.
-    let summary = !args.shared_only
-        && (args.summary || (!question.is_empty() && is_summary_intent(&question)));
+
+    let stopped = || {
+        let done = ChatDone {
+            request_id: request_id.clone(),
+            kind: if summary { "summary" } else { "answer" }.into(),
+            status: "stopped".into(),
+            language: lang.code().into(),
+            chatbot_id: profile.id.clone(),
+            ..ChatDone::default()
+        }
+        .finish_fields();
+        sink.emit(EVENT_DONE, to_value(&done));
+        done
+    };
+
+    if cancel.is_cancelled() {
+        return stopped();
+    }
+
+    let previous = history.last().map(|turn| turn.question.clone());
+    // The reranker reads first, without the lock, so the rest of the app goes on meanwhile.
+    if !summary {
+        let job = env.engine.lock().ok().and_then(|guard| {
+            guard.answer_rerank_job(
+                &question,
+                previous.as_deref(),
+                libraries.clone(),
+                args.transcript_id.as_deref(),
+                tier.code(),
+                args.shared_only,
+            )
+        });
+        if let Some(job) = job {
+            job.run();
+            if cancel.is_cancelled() {
+                return stopped();
+            }
+        }
+    }
 
     // Retrieval (engine lock held only here).
     let plan = {
@@ -480,7 +545,6 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
                 ),
             }
         } else {
-            let previous = history.last().map(|turn| turn.question.clone());
             let ctx = guard.answer_context(
                 &question,
                 previous.as_deref(),
@@ -499,13 +563,7 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
     let mut done = match plan {
         Plan::Done(done) => done,
         plan => {
-            let cancel = CancelToken::new();
-            let queued_text = match lang {
-                Lang::En => "Waiting for the previous answer to finish.",
-                Lang::El => "Περιμένει να τελειώσει η προηγούμενη απάντηση.",
-            };
-            // The app stays open (tray) while this answer is queued or streams.
-            let _busy = crate::headless::begin(if summary { "summary" } else { "answer" });
+            let queued_text = texts(lang).queued;
             let mut on_queued = || {
                 sink.emit(
                     EVENT_STATUS,
@@ -519,17 +577,7 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
                 )
             };
             let Some(_slot) = env.gate.enter(&request_id, &cancel, &mut on_queued) else {
-                let done = ChatDone {
-                    request_id: request_id.clone(),
-                    kind: if summary { "summary" } else { "answer" }.into(),
-                    status: "stopped".into(),
-                    language: lang.code().into(),
-                    chatbot_id: profile.id.clone(),
-                    ..ChatDone::default()
-                }
-                .finish_fields();
-                sink.emit(EVENT_DONE, to_value(&done));
-                return done;
+                return stopped();
             };
             let _embed_pause = EmbedPause::for_engine(env.engine);
             let mut on_event = |event: Event<'_>| match event {
@@ -579,7 +627,11 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
                     req.pp_tps = runtime.pp_tps;
                     req.limits = env.limits;
                     req.conversation_id = args.conversation_id.clone();
-                    msd_llm::answer(&req, ctx.into(), env.model.clone(), &cancel, &mut on_event)
+                    req.app_language = app_language;
+                    req.search_model = msd_types::models()
+                        .embedder()
+                        .map(msd_llm::answer::SearchModel);
+                    msd_llm::answer(&req, ctx.into(), model.clone(), &cancel, &mut on_event)
                 }
                 Plan::Summary { transcript, parts } => {
                     let mut req = SummaryRequest::new(
@@ -593,7 +645,7 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
                     req.tier = Some(tier);
                     req.limits = env.limits;
                     req.conversation_id = args.conversation_id.clone();
-                    msd_llm::summarize(&req, &parts, env.model.clone(), &cancel, &mut on_event)
+                    msd_llm::summarize(&req, &parts, model.clone(), &cancel, &mut on_event)
                 }
                 Plan::Done(done) => done,
             }
@@ -654,6 +706,7 @@ pub async fn chat_ask(
             engine: engine(),
             catalog: catalog(),
             model: msd_types::models().chat(),
+            coming: Some(&model_of_this_start),
             gate: GenerationGate::global(),
             limits: None,
         };
@@ -673,6 +726,8 @@ pub fn chat_stop(request_id: Option<String>) -> Result<bool, String> {
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatModelStatus {
     pub ready: bool,
+    /// The app has just started: a question waits, and whether a model is installed is not known.
+    pub starting: bool,
     pub model: Option<String>,
     pub label: Option<String>,
     pub context_tokens: Option<u32>,
@@ -681,13 +736,88 @@ pub struct ChatModelStatus {
     pub queued: usize,
 }
 
-#[tauri::command]
+/// How long a question waits for the installed answer model once the runtime has started …
+const MODEL_WAIT: Duration = Duration::from_secs(90);
+/// … and in all, also while a damaged library is rebuilt before that. The question could not look
+/// up its passages earlier anyway.
+const START_WAIT: Duration = Duration::from_secs(600);
+/// An assistant gives up after `msd_mcp::server::ASK_DEADLINE` (55 s): the answer needs its part.
+const ASSISTANT_WAIT: Duration = Duration::from_secs(35);
+
+/// The app is a few seconds old and its installed answer model is not published yet: wait for it,
+/// so that the first question gets its answer and not "not ready". Ends with a Stop, with the
+/// model, or when the runtime says that none is coming.
+pub fn model_of_this_start(
+    cancel: &CancelToken,
+    waiting: &mut dyn FnMut(),
+) -> Option<Arc<dyn ChatModel>> {
+    wait_for_model(
+        cancel,
+        waiting,
+        &|| msd_types::models().chat(),
+        &msd_runtime::chat_expected,
+        &msd_runtime::is_started,
+        (MODEL_WAIT, START_WAIT),
+    )
+}
+
+/// The same for a question from an assistant, which does not wait as long as a person.
+pub fn model_for_assistant(
+    cancel: &CancelToken,
+    waiting: &mut dyn FnMut(),
+) -> Option<Arc<dyn ChatModel>> {
+    wait_for_model(
+        cancel,
+        waiting,
+        &|| msd_types::models().chat(),
+        &msd_runtime::chat_expected,
+        &msd_runtime::is_started,
+        (ASSISTANT_WAIT, ASSISTANT_WAIT),
+    )
+}
+
+fn wait_for_model(
+    cancel: &CancelToken,
+    waiting: &mut dyn FnMut(),
+    published: &dyn Fn() -> Option<Arc<dyn ChatModel>>,
+    expected: &dyn Fn() -> bool,
+    started: &dyn Fn() -> bool,
+    (limit, in_all): (Duration, Duration),
+) -> Option<Arc<dyn ChatModel>> {
+    let began = Instant::now();
+    let mut since_start = began;
+    let mut told = false;
+    loop {
+        if !started() {
+            since_start = Instant::now();
+        }
+        let over = since_start.elapsed() >= limit || began.elapsed() >= in_all;
+        // Asked before looking: the model is published first and only then no longer expected.
+        let more = expected();
+        if let Some(model) = published() {
+            return Some(model);
+        }
+        if !more || cancel.is_cancelled() || over {
+            return None;
+        }
+        if !told {
+            told = true;
+            waiting();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[tauri::command(async)]
 pub fn chat_status() -> Result<ChatModelStatus, String> {
     let model = msd_types::models().chat();
     let gate = GenerationGate::global();
     let runtime = RuntimeHints::current();
+    let starting = model.is_none() && msd_runtime::chat_expected();
     Ok(ChatModelStatus {
-        ready: model.is_some(),
+        // A question asked in the first seconds of a start waits for the model by itself.
+        ready: model.is_some() || starting,
+        starting,
         model: model
             .as_ref()
             .map(|m| msd_llm::display_model_name(&m.model_id())),
@@ -861,7 +991,7 @@ pub fn export_conversation(
     ))
 }
 
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn chat_list(chatbot: Option<String>) -> Result<Vec<ChatTurn>, String> {
     let Some(store) = catalog() else {
         return Ok(Vec::new());
@@ -871,7 +1001,7 @@ pub fn chat_list(chatbot: Option<String>) -> Result<Vec<ChatTurn>, String> {
 }
 
 /// Messages of one conversation (the latest when no id is given).
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn chat_get(conversation_id: Option<String>) -> Result<Vec<ChatMessageView>, String> {
     let Some(store) = catalog() else {
         return Ok(Vec::new());
@@ -884,7 +1014,7 @@ pub fn chat_get(conversation_id: Option<String>) -> Result<Vec<ChatMessageView>,
 }
 
 /// Delete one conversation (the latest when no id is given), or every chat with `all`.
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn chat_delete(conversation_id: Option<String>, all: Option<bool>) -> Result<bool, String> {
     let Some(store) = catalog() else {
         return Ok(true);
@@ -900,7 +1030,7 @@ pub fn chat_delete(conversation_id: Option<String>, all: Option<bool>) -> Result
     Ok(true)
 }
 
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn chat_export(conversation_id: Option<String>) -> Result<String, String> {
     let Some(store) = catalog() else {
         return Ok(String::new());
@@ -1004,6 +1134,7 @@ mod tests {
             model,
             gate: &gate,
             limits: None,
+            coming: None,
         };
         let sink = Collect::default();
         let done = run_ask(&env, args("What is the price per seat?", "r1"), &sink);
@@ -1056,6 +1187,7 @@ mod tests {
                 model,
                 gate: &gate,
                 limits: None,
+                coming: None,
             };
             let ask = |question: &str, id: &str, conversation: Option<String>| AskArgs {
                 conversation_id: conversation,
@@ -1122,6 +1254,51 @@ mod tests {
         );
     }
 
+    /// Someone presses Stop while the reranker reads the passages.
+    struct StoppedWhileReading(Arc<GenerationGate>);
+    impl msd_types::Reranker for StoppedWhileReading {
+        fn model_id(&self) -> String {
+            "slow".into()
+        }
+        fn rerank(&self, _: &str, passages: &[String]) -> Result<Vec<f32>, String> {
+            assert!(self.0.stop(Some("r1")), "the question is known already");
+            Ok(vec![0.0; passages.len()])
+        }
+    }
+
+    #[test]
+    fn stop_reaches_a_question_whose_passages_are_still_being_read() {
+        let fake = Arc::new(FakeChatModel::new("m", 4096).with_replies(["Made up."]));
+        let (_, store, model) = setup(Some(fake.clone()));
+        let gate = Arc::new(GenerationGate::default());
+        let reranker: Arc<dyn msd_types::Reranker> =
+            Arc::new(StoppedWhileReading(Arc::clone(&gate)));
+        let mut engine = Engine::new_with(msd_engine::EngineOptions {
+            embedder: Arc::new(|| None),
+            reranker: Arc::new(move || Some(Arc::clone(&reranker))),
+            embed_worker: false,
+            ..Default::default()
+        })
+        .unwrap();
+        engine.import_bytes("talk.txt", talk().as_bytes()).unwrap();
+        let engine = Mutex::new(engine);
+        let env = AskEnv {
+            engine: &engine,
+            catalog: Some(&store),
+            model,
+            gate: &gate,
+            limits: None,
+            coming: None,
+        };
+        let sink = Collect::default();
+        let done = run_ask(&env, args("What is the price per seat?", "r1"), &sink);
+        assert_eq!(done.status, "stopped");
+        assert_eq!(sink.names(), vec![EVENT_DONE.to_string()]);
+        assert_eq!(fake.call_count(), 0);
+        assert!(list_turns(&store.lock().unwrap(), None).unwrap().is_empty());
+        assert!(!gate.stop(Some("r1")), "forgotten once it is over");
+    }
+
     #[test]
     fn refusal_and_no_model_need_no_model_call() {
         let fake = Arc::new(FakeChatModel::new("m", 4096).with_replies(["Made up."]));
@@ -1133,6 +1310,7 @@ mod tests {
             model,
             gate: &gate,
             limits: None,
+            coming: None,
         };
         let done = run_ask(
             &env,
@@ -1149,6 +1327,89 @@ mod tests {
     }
 
     #[test]
+    fn a_question_in_the_first_seconds_waits_for_the_installed_model() {
+        let fake = Arc::new(
+            FakeChatModel::new("qwen3.5-2b", 8192)
+                .with_replies(["It costs 20 euros per seat [1]."]),
+        );
+        let (engine, store, model) = setup(Some(fake.clone()));
+        let gate = GenerationGate::default();
+        let looks = AtomicU64::new(0);
+        let coming = |cancel: &CancelToken, waiting: &mut dyn FnMut()| {
+            wait_for_model(
+                cancel,
+                waiting,
+                &|| {
+                    (looks.fetch_add(1, Ordering::SeqCst) >= 3)
+                        .then(|| model.clone())
+                        .flatten()
+                },
+                &|| true,
+                &|| true,
+                (Duration::from_secs(20), Duration::from_secs(20)),
+            )
+        };
+        let env = AskEnv {
+            engine: &engine,
+            catalog: Some(&store),
+            model: None,
+            gate: &gate,
+            limits: None,
+            coming: Some(&coming),
+        };
+        let sink = Collect::default();
+        let done = run_ask(&env, args("What is the price per seat?", "early"), &sink);
+        assert_eq!(done.status, "answered", "{}", done.text);
+        assert_eq!(
+            sink.names().iter().filter(|n| *n == EVENT_STATUS).count(),
+            2,
+            "one for the start of the model, one for reading: {:?}",
+            sink.names()
+        );
+        assert_eq!(sink.names()[0], EVENT_STATUS);
+    }
+
+    #[test]
+    fn the_wait_for_the_model_ends_with_a_stop_or_when_none_is_coming() {
+        let limit = Duration::from_secs(20);
+        let mut told = 0;
+        let began = Instant::now();
+        let none = wait_for_model(
+            &CancelToken::new(),
+            &mut || told += 1,
+            &|| None,
+            &|| false,
+            &|| true,
+            (limit, limit),
+        );
+        assert!(none.is_none());
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let mut waits = |cancel: &CancelToken, started: bool, limits| {
+            wait_for_model(
+                cancel,
+                &mut || told += 1,
+                &|| None,
+                &|| true,
+                &|| started,
+                limits,
+            )
+            .is_none()
+        };
+        assert!(waits(&cancel, true, (limit, limit)));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        // Over the limit: the question is answered with "not ready" as before.
+        let short = Duration::from_millis(250);
+        let late = CancelToken::new();
+        assert!(waits(&late, true, (short, limit)));
+        // Before the runtime has started only the limit in all counts.
+        let rebuilt = Instant::now();
+        assert!(waits(&late, false, (short, short * 4)));
+        assert!(rebuilt.elapsed() >= short * 4);
+        assert_eq!(told, 2);
+    }
+
+    #[test]
     fn summaries_pick_the_transcript_and_report_progress() {
         let fake = Arc::new(FakeChatModel::new("qwen3.5-2b", 8192).with_reply_fn(|_| {
             "The talk is about prices. The price is 20 euros per seat [1].".into()
@@ -1161,6 +1422,7 @@ mod tests {
             model,
             gate: &gate,
             limits: None,
+            coming: None,
         };
         let sink = Collect::default();
         let done = run_ask(&env, args("Summarize this transcript", "s1"), &sink);
@@ -1231,6 +1493,7 @@ mod tests {
             model,
             gate: &gate,
             limits: None,
+            coming: None,
         };
         let key = &engine as *const Mutex<Engine> as usize;
         type Seen = (bool, usize, Vec<msd_engine::PauseReason>);
@@ -1312,6 +1575,7 @@ mod tests {
             model: None,
             gate: &gate,
             limits: None,
+            coming: None,
         };
         let mut ask = args("What is the price per seat?", "cid-1");
         ask.persist = false;
@@ -1352,6 +1616,7 @@ mod tests {
             model,
             gate: &gate,
             limits: None,
+            coming: None,
         };
         let done = run_ask(&env, args("What is the price per seat?", "r-stop"), &NoSink);
         let finished = std::time::Instant::now();
@@ -1414,6 +1679,7 @@ mod tests {
             model: Some(model),
             gate: &gate,
             limits: None,
+            coming: None,
         };
 
         struct Timed {

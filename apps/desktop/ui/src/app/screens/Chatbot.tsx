@@ -9,11 +9,12 @@ import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { fill, useCopy, type Copy } from "../../copy";
+import { copyFor, currentLanguage, fill, useCopy, useLanguage, type Copy } from "../../copy";
 import { copy as englishCopy } from "../../copy/en";
 import type { ChatbotProfile } from "../../ipc/bindings";
 import { toChatbot, toChatbots } from "../../ipc/adapters";
 import { errorText, invokeCommand } from "../../ipc/client";
+import { isLanguage, LANGUAGE_CODES, languageLabel } from "../../languages";
 import { useLibrary } from "../library";
 
 export const DEFAULT_CHATBOT_ID = "ask-my-transcripts";
@@ -100,13 +101,30 @@ function padStarters(starters: string[]): string[] {
 export function profileForSave(profile: ChatbotProfile, starters: string[]): ChatbotProfile {
   return {
     ...profile,
-    name: profile.name.trim() || englishCopy.chatbotNewName,
+    name: profile.name.trim() || copyFor(currentLanguage()).chatbotNewName,
     instructions: profile.instructions.slice(0, MAX_INSTRUCTIONS),
     starters: starters
       .map((item) => item.trim())
       .filter(Boolean)
       .slice(0, MAX_STARTERS),
     libraries: profile.libraries ?? [],
+  };
+}
+
+/**
+ * What Save stores for the default profile: the core's own English text wherever the person left
+ * the default as the editor showed it (`shown`), so those fields go on following the app language
+ * and the transcripts. Every other profile is stored as it is.
+ */
+export function keepCoreDefaults(profile: ChatbotProfile, shown: ChatbotProfile): ChatbotProfile {
+  if (profile.id !== DEFAULT_CHATBOT_ID) {
+    return profile;
+  }
+  return {
+    ...profile,
+    name: profile.name === shown.name ? CORE_DEFAULT_NAME : profile.name,
+    description: profile.description === shown.description ? CORE_DEFAULT_DESCRIPTION : profile.description,
+    starters: sameList(profile.starters, shown.starters) ? CORE_DEFAULT_STARTERS : profile.starters,
   };
 }
 
@@ -120,6 +138,7 @@ export function newChatbotId(existing: ChatbotProfile[]): string {
 
 export function Chatbot() {
   const copy = useCopy();
+  const uiLanguage = useLanguage();
   const { libraries: allLibraries, transcripts } = useLibrary();
   const titles = starterTitles(transcripts);
   const libraries = allLibraries.filter((item) => !item.is_default);
@@ -132,6 +151,8 @@ export function Chatbot() {
   const [failed, setFailed] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const touched = useRef(false);
+  /** The untouched default profile as the editor shows it: Save stores only what differs from it. */
+  const shownDefault = useRef(profile);
 
   const voiceOptions = [
     { value: "neutral", label: copy.chatbotVoiceNeutral },
@@ -141,8 +162,7 @@ export function Chatbot() {
   ];
   const languageOptions = [
     { value: "auto", label: copy.chatbotLanguageAuto },
-    { value: "en", label: copy.onboardingEnglish },
-    { value: "el", label: copy.onboardingGreek },
+    ...LANGUAGE_CODES.map((code) => ({ value: code, label: languageLabel(code, uiLanguage) })),
   ];
   const lengthOptions = [
     { value: "short", label: copy.chatbotLengthShort },
@@ -162,10 +182,17 @@ export function Chatbot() {
     setFailed(null);
   }
 
+  function localize(item: ChatbotProfile): ChatbotProfile {
+    if (item.id === DEFAULT_CHATBOT_ID) {
+      shownDefault.current = localizeChatbot(DEFAULT_CHATBOT, copy, titles);
+    }
+    return localizeChatbot(item, copy, titles);
+  }
+
   function reload(selectId?: string) {
     return invokeCommand<unknown>("chatbot_list").then((raw) => {
       const list = toChatbots(raw, DEFAULT_CHATBOT);
-      const next = (list.length > 0 ? list : [DEFAULT_CHATBOT]).map((item) => localizeChatbot(item, copy, titles));
+      const next = (list.length > 0 ? list : [DEFAULT_CHATBOT]).map(localize);
       setProfiles(next);
       return next.find((item) => item.id === selectId) ?? next[0] ?? DEFAULT_CHATBOT;
     });
@@ -295,7 +322,7 @@ export function Chatbot() {
         value={profile.language}
         width="100%"
         onChange={(value) => {
-          if (value === "auto" || value === "en" || value === "el") {
+          if (value === "auto" || isLanguage(value)) {
             update("language", value);
           }
         }}
@@ -343,10 +370,10 @@ export function Chatbot() {
         size="lg"
         onClick={() => {
           touched.current = true;
-          const nextProfile = profileForSave(profile, starters);
+          const nextProfile = keepCoreDefaults(profileForSave(profile, starters), shownDefault.current);
           void invokeCommand<unknown>("chatbot_save", { ...nextProfile, profile: nextProfile })
             .then((raw) => {
-              const savedProfile = toChatbot(raw, nextProfile) ?? nextProfile;
+              const savedProfile = localize(toChatbot(raw, nextProfile) ?? nextProfile);
               applyProfile({ ...nextProfile, ...savedProfile });
               setProfiles((current) => {
                 const exists = current.some((item) => item.id === savedProfile.id);

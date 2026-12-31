@@ -59,9 +59,9 @@ describe("formatting", () => {
     expect(() => formatBytes(-1)).toThrow(RangeError);
   });
 
-  it("totals the first-run download at about 1.6 GB", () => {
-    expect(componentsTotalBytes()).toBe(31_011_026 + 309_855_456 + 1_280_835_840);
-    expect(formatBytes(componentsTotalBytes())).toBe("1.6 GB");
+  it("totals the first-run download at about 1.8 GB", () => {
+    expect(componentsTotalBytes()).toBe(31_011_026 + 309_855_456 + 1_280_835_840 + 164_358_208);
+    expect(formatBytes(componentsTotalBytes())).toBe("1.8 GB");
   });
 
   it("writes dates like the legal pages", () => {
@@ -185,6 +185,7 @@ describe("components table", () => {
         const urls = /^urls\s*=\s*\[([^\]]*)\]/m.exec(block)?.[1];
         return {
           id: field("id"),
+          purpose: field("purpose"),
           sizeBytes: size === undefined ? undefined : Number(size),
           sha256: field("sha256"),
           license: field("license"),
@@ -193,6 +194,7 @@ describe("components table", () => {
           version: field("version"),
           file: field("file"),
           licenseUrl: field("license_url"),
+          notice: field("notice"),
           urls: urls === undefined ? undefined : [...urls.matchAll(/"([^"]*)"/g)].map((match) => match[1]),
         };
       });
@@ -205,6 +207,7 @@ describe("components table", () => {
     for (const component of DESKTOP_COMPONENTS) {
       const row = pinned.find((item) => item.id === component.id);
       expect(row, component.id).toBeDefined();
+      expect(row?.purpose, `${component.id} purpose`).toBe(component.purpose);
       expect(row?.sizeBytes, `${component.id} size`).toBe(component.sizeBytes);
       expect(row?.sha256, `${component.id} sha256`).toBe(component.sha256);
       expect(row?.license, `${component.id} license`).toBe(component.license);
@@ -214,6 +217,7 @@ describe("components table", () => {
       expect(row?.version, `${component.id} version`).toBe(component.version);
       expect(row?.file, `${component.id} file`).toBe(component.file);
       expect(row?.licenseUrl, `${component.id} license_url`).toBe(component.licenseUrl);
+      expect(row?.notice, `${component.id} notice`).toBe(component.notice);
       expect(row?.urls, `${component.id} urls`).toEqual(component.urls);
     }
   });

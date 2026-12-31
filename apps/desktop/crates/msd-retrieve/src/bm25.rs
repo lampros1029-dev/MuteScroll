@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use msd_normalize::noise::{STOPWORDS_EL, STOPWORDS_EN};
+use msd_normalize::noise::STOPWORDS_EN;
 use msd_normalize::{stem_token, tokens, V1Normalizer};
 use msd_types::{IndexedChunk, Normalizer, RetrieveHit};
 
@@ -142,12 +142,8 @@ fn doc_terms(text: &str, title: &str, language: Option<&str>) -> Vec<String> {
 }
 
 fn stopwords(language: Option<&str>) -> HashSet<&'static str> {
-    let list = if language == Some("el") {
-        STOPWORDS_EL
-    } else {
-        STOPWORDS_EN
-    };
-    list.iter().copied().collect()
+    let list = msd_normalize::noise::stopwords(language.unwrap_or("en"));
+    list.unwrap_or(STOPWORDS_EN).iter().copied().collect()
 }
 
 #[cfg(test)]

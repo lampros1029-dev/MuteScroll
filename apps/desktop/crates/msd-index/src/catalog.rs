@@ -79,6 +79,12 @@ impl CatalogStore {
         let conn = Connection::open(&path).map_err(|err| err.to_string())?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|err| err.to_string())?;
+        // As in the corpus. SQLite's default flushes the disk on every save, and on a hard disk
+        // that was loading a model one such flush took 11.5 s (25 Dec measurement): a question
+        // is saved just when its answer model loads. After a power cut the last few saves may be
+        // missing; the file stays intact.
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|err| err.to_string())?;
         Self::init(conn, path)
     }
 
