@@ -13,14 +13,29 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "../../../../../..");
 const formatters = await import(pathToFileURL(join(repo, "apps/api-mcp/dist/export/formatters.js")).href);
+const { parseExportOptions } = await import(pathToFileURL(join(repo, "apps/api-mcp/dist/export/options.js")).href);
 const out = join(here, "exports");
+const options = join(here, "options");
 mkdirSync(out, { recursive: true });
+mkdirSync(options, { recursive: true });
+
+/** Export settings of the website (apps/web/src/lib/transcript/export-settings.ts) as the API reads them. */
+const OPTIONS = {
+  "no-times": { timestamps: "off" },
+  "no-times-details": { timestamps: "off", details: "on" },
+  "no-times-bare": { timestamps: "off", details: "off", speakers: "off" },
+  paragraphs: { layout: "paragraphs", details: "on" },
+  "paragraphs-no-times": { layout: "paragraphs", timestamps: "off", details: "on" },
+  details: { details: "on" },
+  bare: { details: "off", speakers: "off" },
+};
 
 /** Fixed sample transcriptions (operator-authored text; no third-party speech). */
 const samples = [
   {
     job: "job_0f1e2d3c-4b5a-4968-8776-655443322110",
     source_url: "https://www.youtube.com/watch?v=Abc123XyZ_0",
+    options: true,
     transcription: {
       metadata: { platform: "youtube", content_type: "video", title: "Pricing interview", author: "Ada Lovelace", duration_seconds: 125 },
       language: "en",
@@ -38,6 +53,7 @@ const samples = [
   {
     job: "job_11111111-2222-4333-8444-555555555555",
     source_url: null,
+    options: true,
     transcription: {
       metadata: { platform: "upload", content_type: "audio", title: "Ομιλία για την οικονομία", author: null, duration_seconds: 64.5 },
       language: "el",
@@ -116,7 +132,7 @@ function formatDuration(seconds) {
 }
 
 for (const sample of samples) {
-  const t = { ...sample.transcription, transcript_text: "", on_screen_references: [], credits_charged: 1 };
+  const t = { ...sample.transcription, transcript_text: "", on_screen_references: [], partial: null, credits_charged: 1 };
   t.transcript_text = transcriptText(t);
   const base = `transcript-${sample.job}`;
   for (const format of formatters.EXPORT_FORMATS) {
@@ -127,6 +143,17 @@ for (const sample of samples) {
   const view = { ...t, metadata: { ...t.metadata, source_url: sample.source_url } };
   writeFileSync(join(out, `rest-${sample.job}.json`), `${JSON.stringify({ status: "completed", job_id: sample.job, transcription: view }, null, 2)}\n`);
   writeFileSync(join(out, `copy-${sample.job}.md`), copyMarkdown(t, sample.source_url));
+  // The website's export settings: every way a person can change what the file holds.
+  if (sample.options) {
+    for (const [name, query] of Object.entries(OPTIONS)) {
+      const parsed = parseExportOptions(new URLSearchParams(query));
+      if (!parsed.ok) throw new Error(`${name}: ${parsed.parameter}`);
+      for (const format of ["txt", "md", "docx"]) {
+        const rendered = formatters.renderExport(format, t, parsed.options);
+        writeFileSync(join(options, `${name}-${sample.job}.${format}`), Buffer.from(rendered.body, rendered.encoding ?? "utf8"));
+      }
+    }
+  }
   writeFileSync(
     join(out, `${base}.expected.json`),
     `${JSON.stringify(

@@ -11,11 +11,10 @@ use std::sync::{Mutex, OnceLock};
 
 use msd_index::{CatalogStore, ChatbotRecord};
 use msd_llm::budget::Tier;
-use msd_llm::lang::Lang;
 use msd_llm::profile::{Profile, DEFAULT_ID};
 use serde::{Deserialize, Serialize};
 
-use crate::setup::catalog;
+use crate::setup::{catalog, ui_texts};
 
 const LIBRARIES_KEY: &str = "chatbot.libraries.";
 const DELETED_KEY: &str = "chatbot.deleted.";
@@ -139,14 +138,8 @@ pub fn instructions_warning(profile: &Profile) -> Option<String> {
     if tokens <= tier.budget().persona {
         return None;
     }
-    Some(
-        match msd_llm::lang::resolve(&profile.language, &profile.instructions) {
-            Lang::El => {
-                "Οι μεγάλες οδηγίες μικραίνουν τις απαντήσεις σε αυτόν τον υπολογιστή.".into()
-            }
-            Lang::En => "Long instructions shorten answers on this PC.".into(),
-        },
-    )
+    // Shown in the app next to the instructions, so in the app's own language.
+    Some(ui_texts().long_instructions.into())
 }
 
 fn record_to_profile(record: &ChatbotRecord, library_ids: Vec<String>) -> Profile {

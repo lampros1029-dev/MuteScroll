@@ -416,7 +416,7 @@ pub struct ChatDone {
     pub low_confidence: bool,
     #[serde(default)]
     pub badges: Vec<AnswerBadge>,
-    /// `en` or `el`.
+    /// The language of the answer: a code of a language the app speaks (`en`, `el`, `es`, ...).
     #[serde(default)]
     pub language: String,
     #[serde(default)]
@@ -592,7 +592,7 @@ pub struct RuntimeStatus {
     /// Plain message for the Repair screen when something failed.
     #[serde(default)]
     pub message: Option<String>,
-    /// Stable kind of `message`, so the UI writes it in English or Greek: `low_memory`,
+    /// Stable kind of `message`, so the UI writes it in its own language: `low_memory`,
     /// `crashed`, `blocked`, `missing_dll`, `not_installed`, `exited`, `timeout`, `io`,
     /// `downloading`, `damaged` or `other`.
     #[serde(default)]
@@ -625,7 +625,7 @@ pub struct ImportItem {
     pub chunks: u64,
     #[serde(default)]
     pub injection_flag: bool,
-    /// Stable key for `reason` (wave 3), so the UI can write it in English or Greek. The list is
+    /// Stable key for `reason` (wave 3), so the UI can write it in its own language. The list is
     /// `msd_engine::kinds::IMPORT_REASON_KINDS`.
     #[serde(default)]
     pub reason_kind: Option<String>,

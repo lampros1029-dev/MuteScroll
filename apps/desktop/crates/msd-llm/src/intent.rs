@@ -2,8 +2,10 @@
 //! runs map-reduce over the whole transcript instead of top-k passages.
 //! Also: which transcript a question names (§3.11), and the follow-up retrieval rule (§3.14).
 
-use msd_normalize::noise::is_stopword;
+use msd_normalize::noise::{is_stopword, refers_back};
 use msd_normalize::{normalize_text, tokens};
+
+use crate::lang::{self, Lang};
 
 /// Folded (lower case, Greek accents dropped, final sigma as σ) markers.
 const SUMMARY_MARKERS: &[&str] = &[
@@ -30,22 +32,86 @@ const SUMMARY_MARKERS: &[&str] = &[
     "ποια θεματα",
 ];
 
-const DEICTIC: &[&str] = &[
-    "it",
-    "that",
-    "this",
-    "those",
-    "these",
-    "they",
-    "them",
-    "he",
-    "she",
-    "αυτο",
-    "αυτα",
-    "εκεινο",
-    "εκεινοσ",
-    "εκεινη",
-    "το ιδιο",
+/// The same in Spanish, Portuguese, German and French. Read only at the start of a word, and
+/// not in an English or Greek question: "when did they resume the project" asks for no summary.
+const OTHER_SUMMARY_MARKERS: &[&str] = &[
+    // Spanish and Portuguese
+    "resumen",
+    "resume el",
+    "resume la",
+    "resume este",
+    "resume esta",
+    "resume los",
+    "resume las",
+    "resume lo",
+    "resumir",
+    "resumeme",
+    "resumelo",
+    "resumela",
+    "resuma",
+    "resumo",
+    "sintesis",
+    "sintese",
+    "puntos principales",
+    "puntos clave",
+    "ideas principales",
+    "que temas",
+    "todos los temas",
+    "pontos principais",
+    "principais pontos",
+    "pontos chave",
+    "pontos-chave",
+    "ideias principais",
+    "quais temas",
+    "quais assuntos",
+    "que assuntos",
+    "todos os temas",
+    "todos os assuntos",
+    // German
+    "zusammenfass",
+    "fasse das",
+    "fasse die",
+    "fasse den",
+    "fasse mir",
+    "fasse bitte",
+    "fasse es",
+    "fass das",
+    "fass die",
+    "fass den",
+    "fass mir",
+    "fass bitte",
+    "fass es",
+    "fassen sie",
+    "uberblick",
+    "hauptpunkte",
+    "kernpunkte",
+    "wichtigsten punkte",
+    "kernaussagen",
+    "welche themen",
+    "alle themen",
+    // French
+    "resumer",
+    "resumez",
+    "un resume",
+    "le resume",
+    "resume le",
+    "resume l'",
+    "resume ce",
+    "resume moi",
+    "resume-moi",
+    "resume de",
+    "resume du",
+    "synthese",
+    "points principaux",
+    "principaux points",
+    "points cles",
+    "points essentiels",
+    "idees principales",
+    "quels sujets",
+    "quels themes",
+    "tous les sujets",
+    "tous les themes",
+    "vue d'ensemble",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +120,8 @@ pub enum AskIntent {
     Summary,
 }
 
-/// Lower case, Greek tonos and dialytika dropped, final sigma folded.
+/// Lower case, Greek tonos and dialytika dropped, final sigma folded, Latin accents dropped,
+/// `ß` as `ss`, one kind of apostrophe.
 pub fn fold(text: &str) -> String {
     text.to_lowercase()
         .chars()
@@ -67,28 +134,77 @@ pub fn fold(text: &str) -> String {
             'ύ' | 'ϋ' | 'ΰ' => 'υ',
             'ώ' => 'ω',
             'ς' => 'σ',
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            '\u{2019}' => '\'',
             other => other,
         })
-        .collect()
+        .collect::<String>()
+        .replace('ß', "ss")
+        .replace('œ', "oe")
 }
 
 pub fn is_summary_intent(question: &str) -> bool {
     classify_intent(question) == AskIntent::Summary
 }
 
+/// The language a summary request is in: what its words say, else English for "Recap" or
+/// "Summary", else `None`.
+pub fn summary_language(question: &str) -> Option<Lang> {
+    let folded = fold(question);
+    lang::detect_known(question).or_else(|| {
+        SUMMARY_MARKERS
+            .iter()
+            .any(|marker| folded.contains(marker))
+            .then_some(Lang::En)
+    })
+}
+
 pub fn classify_intent(question: &str) -> AskIntent {
     let folded = fold(question);
-    if SUMMARY_MARKERS.iter().any(|marker| folded.contains(marker)) {
+    let starts_a_word = |marker: &str| {
+        folded.match_indices(marker).any(|(at, _)| {
+            !folded[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        })
+    };
+    let language = lang::detect_known(question);
+    // "Résumé" alone, or in a question that is French, is a summary; "resume tips" is about a CV.
+    let resume = || {
+        folded.trim_matches(|ch: char| !ch.is_alphanumeric()) == "resume"
+            || (language == Some(Lang::Fr) && starts_a_word("resume"))
+    };
+    if SUMMARY_MARKERS.iter().any(|marker| folded.contains(marker))
+        || (!matches!(language, Some(Lang::En | Lang::El))
+            && (OTHER_SUMMARY_MARKERS.iter().any(|m| starts_a_word(m)) || resume()))
+    {
         AskIntent::Summary
     } else {
         AskIntent::Question
     }
 }
 
+/// The language of a text when it is one with its own word lists: neither English nor Greek.
+fn other_language(text: &str) -> Option<&'static str> {
+    lang::detect_known(text)
+        .filter(|lang| !matches!(lang, Lang::En | Lang::El))
+        .map(Lang::code)
+}
+
+/// The words of a text that carry its meaning. English and Greek function words are read
+/// together, as people mix the two.
 fn content_tokens(text: &str) -> Vec<String> {
-    tokens(&normalize_text(text, None))
+    let own = other_language(text);
+    tokens(&normalize_text(text, own))
         .into_iter()
-        .filter(|token| !is_stopword(token, None))
+        .filter(|token| !is_stopword(token, own))
         .collect()
 }
 
@@ -102,7 +218,16 @@ pub fn match_title<'a>(question: &str, titles: &'a [(String, String)]) -> Option
         if folded_title.chars().count() < 3 {
             continue;
         }
-        for (open, close) in [("«", "»"), ("\"", "\""), ("“", "”")] {
+        for (open, close) in [
+            ("«", "»"),
+            ("« ", " »"),
+            ("«\u{a0}", "\u{a0}»"),
+            ("«\u{202f}", "\u{202f}»"),
+            ("\"", "\""),
+            ("“", "”"),
+            ("„", "“"),
+            ("‚", "‘"),
+        ] {
             let needle = format!("{open}{folded_title}{close}");
             if folded_question.contains(&needle)
                 && quoted.is_none_or(|(_, len)| folded_title.len() > len)
@@ -141,19 +266,10 @@ pub fn retrieval_query(question: &str, previous: Option<&str>) -> String {
     let Some(previous) = previous.map(str::trim).filter(|p| !p.is_empty()) else {
         return question.to_string();
     };
-    let folded = fold(question);
-    let words: Vec<String> = folded
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect();
-    let deictic = DEICTIC.iter().any(|marker| {
-        if marker.contains(' ') {
-            folded.contains(marker)
-        } else {
-            words.iter().any(|w| w == marker)
-        }
-    });
+    let own = other_language(question);
+    let deictic = tokens(&normalize_text(question, own))
+        .iter()
+        .any(|word| refers_back(word, own));
     if content_tokens(question).len() <= 6 || deictic {
         format!("{previous} {question}")
     } else {
@@ -164,6 +280,63 @@ pub fn retrieval_query(question: &str, previous: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_summaries_in_the_other_languages() {
+        for question in [
+            "Hazme un resumen de la charla",
+            "¿Cuáles son los puntos principales de «Precios»?",
+            "Resume esta transcripción",
+            "Fasse das Gespräch zusammen",
+            "Kannst du das Transkript zusammenfassen?",
+            "Was sind die wichtigsten Punkte?",
+            "Résume la réunion",
+            "Quels sont les points clés de « Réunion » ?",
+            "Fais un résumé de cette transcription",
+            "Faça um resumo da conversa",
+            "Resume los puntos de la charla",
+            "Résumé ?",
+            "Résume-moi la vidéo",
+            "Quais são os pontos principais?",
+        ] {
+            assert!(is_summary_intent(question), "{question}");
+        }
+        for question in [
+            "When did they resume the project after the delay?",
+            "Presumably the price went up, but when?",
+            "resume tips",
+            "Best resume format for designers",
+            "Πώς γράφω ένα καλό resume;",
+            "Wer ist der Verfasser des Buches?",
+            "¿Cuánto cuesta el plan anual?",
+            "Combien coûte l'abonnement annuel ?",
+            "Quanto custa o plano anual?",
+        ] {
+            assert!(!is_summary_intent(question), "{question}");
+        }
+    }
+
+    #[test]
+    fn follow_ups_are_seen_in_the_other_languages() {
+        let previous = Some("¿Qué dijeron del servidor nuevo?");
+        let long = "¿Y por qué decidió el equipo técnico comprar eso durante la reunión semanal de marzo pasado?";
+        assert!(retrieval_query(long, previous).starts_with("¿Qué dijeron"));
+        let unrelated = "¿Por qué decidió el equipo técnico comprar servidores durante la reunión semanal de marzo pasado?";
+        assert_eq!(retrieval_query(unrelated, previous), unrelated);
+    }
+
+    #[test]
+    fn titles_in_german_and_french_quotes_are_found() {
+        let titles = vec![
+            ("a".to_string(), "Réunion budget".to_string()),
+            ("b".to_string(), "Preise für Größen".to_string()),
+        ];
+        assert_eq!(match_title("Résume « Réunion budget »", &titles), Some("a"));
+        assert_eq!(
+            match_title("Fasse „Preise für Größen“ zusammen", &titles),
+            Some("b")
+        );
+    }
 
     #[test]
     fn detects_english_and_greek_summaries() {

@@ -38,7 +38,7 @@ pub struct MoveRequest {
     pub pid: u32,
 }
 
-/// What the UI shows after a move (`kind` is a stable id for English and Greek text).
+/// What the UI shows after a move (`kind` is a stable id for the page's own text).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveResult {
     pub ok: bool,

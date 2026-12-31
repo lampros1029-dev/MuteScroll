@@ -3,6 +3,8 @@
 //! OneDrive (and other cloud-synced folders) and network drives are refused: SQLite WAL files
 //! and half-synced zips corrupt there. Also reports free space for diagnostics.
 
+use msd_types::texts::texts;
+use msd_types::Lang;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,31 +16,14 @@ pub enum LocationProblem {
 }
 
 impl LocationProblem {
-    pub fn message(&self) -> &'static str {
+    /// What to tell the person, in the language of the app.
+    pub fn message(&self, lang: Lang) -> &'static str {
+        let own = texts(lang);
         match self {
-            Self::NotAbsolute => "Choose a folder on this PC.",
-            Self::OneDrive => {
-                "This folder is in OneDrive. Choose a folder that is not synced, for example on D:."
-            }
-            Self::CloudFiles => {
-                "This folder is synced to the cloud. Choose a folder that is not synced, for example on D:."
-            }
-            Self::Network => "This folder is on a network drive. Choose a folder on this PC.",
-        }
-    }
-
-    pub fn message_el(&self) -> &'static str {
-        match self {
-            Self::NotAbsolute => "Διάλεξε έναν φάκελο σε αυτόν τον υπολογιστή.",
-            Self::OneDrive => {
-                "Αυτός ο φάκελος είναι στο OneDrive. Διάλεξε έναν φάκελο που δεν συγχρονίζεται, για παράδειγμα στο D:."
-            }
-            Self::CloudFiles => {
-                "Αυτός ο φάκελος συγχρονίζεται με το cloud. Διάλεξε έναν φάκελο που δεν συγχρονίζεται, για παράδειγμα στο D:."
-            }
-            Self::Network => {
-                "Αυτός ο φάκελος είναι σε δίσκο δικτύου. Διάλεξε έναν φάκελο σε αυτόν τον υπολογιστή."
-            }
+            Self::NotAbsolute => own.location_not_absolute,
+            Self::OneDrive => own.location_onedrive,
+            Self::CloudFiles => own.location_cloud,
+            Self::Network => own.location_network,
         }
     }
 }
@@ -277,6 +262,8 @@ mod tests {
             Some(LocationProblem::OneDrive)
         );
         assert!(free_bytes(Path::new(r"D:\msd-tmp")).is_some_and(|free| free > 0));
-        assert!(LocationProblem::Network.message().contains("network drive"));
+        assert!(LocationProblem::Network
+            .message(Lang::En)
+            .contains("network drive"));
     }
 }

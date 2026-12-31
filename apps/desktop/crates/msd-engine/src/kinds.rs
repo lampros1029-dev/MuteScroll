@@ -1,170 +1,30 @@
 //! Stable kinds for import reasons and library-operation errors (R3-M3), so the UI can write
-//! them in English or Greek. The engine's own messages stay plain English; `kind_text` gives
-//! the sentence for a kind in either language (the Greek needs the operator's review, D24).
+//! them in its language. The engine's own messages stay plain English; the sentences for a kind
+//! are in `msd_types::texts` (`import_reasons`, `library_errors`), one list per language.
 //!
 //! The classifier works on the English message. A test reads the source of every file that
 //! produces these messages and checks that each literal maps to a known kind, so a new message
 //! cannot silently fall through to `other`.
 
-/// `(kind, English, Greek)` for import reasons (`ImportItem.reason_kind`).
-pub const IMPORT_REASON_KINDS: &[(&str, &str, &str)] = &[
-    (
-        "unreadable",
-        "The file could not be opened or read.",
-        "Δεν ήταν δυνατό να ανοίξει ή να διαβαστεί το αρχείο.",
-    ),
-    (
-        "too_large",
-        "The file is too large to import.",
-        "Το αρχείο είναι πολύ μεγάλο για εισαγωγή.",
-    ),
-    (
-        "empty",
-        "No transcript lines were found in this file.",
-        "Δεν βρέθηκαν γραμμές απομαγνητοφώνησης σε αυτό το αρχείο.",
-    ),
-    (
-        "not_text",
-        "This file is not text that MuteScroll Desktop can read.",
-        "Αυτό το αρχείο δεν είναι κείμενο που μπορεί να διαβάσει το MuteScroll Desktop.",
-    ),
-    (
-        "not_transcript",
-        "This file is not a MuteScroll transcript.",
-        "Αυτό το αρχείο δεν είναι απομαγνητοφώνηση του MuteScroll.",
-    ),
-    (
-        "job_processing",
-        "This job is still processing, so it has no transcript yet.",
-        "Αυτή η εργασία είναι ακόμη σε εξέλιξη, οπότε δεν έχει ακόμη απομαγνητοφώνηση.",
-    ),
-    (
-        "job_failed",
-        "This job failed, so it has no transcript.",
-        "Αυτή η εργασία απέτυχε, οπότε δεν έχει απομαγνητοφώνηση.",
-    ),
-    (
-        "damaged_archive",
-        "The file or archive is damaged.",
-        "Το αρχείο ή το συμπιεσμένο αρχείο είναι κατεστραμμένο.",
-    ),
-    (
-        "passages_too_long",
-        "Passages came out too long to search well.",
-        "Τα αποσπάσματα βγήκαν πολύ μεγάλα για καλή αναζήτηση.",
-    ),
-    (
-        "unknown_library",
-        "That library is no longer there.",
-        "Αυτή η βιβλιοθήκη δεν υπάρχει πια.",
-    ),
-    (
-        "busy",
-        "The library is busy. Try again.",
-        "Η βιβλιοθήκη είναι απασχολημένη. Δοκιμάστε ξανά.",
-    ),
-    (
-        "save_failed",
-        "The transcript was not saved.",
-        "Η απομαγνητοφώνηση δεν αποθηκεύτηκε.",
-    ),
-    (
-        "zip_needs_paths",
-        "Add the zip file itself so each file in it is reported.",
-        "Προσθέστε το ίδιο το αρχείο zip, ώστε να αναφερθεί κάθε αρχείο που περιέχει.",
-    ),
-    (
-        "unknown_transcript",
-        "This transcript is no longer in your library.",
-        "Αυτή η απομαγνητοφώνηση δεν υπάρχει πια στη βιβλιοθήκη σας.",
-    ),
-    (
-        "merge_same",
-        "Choose two different transcripts to merge.",
-        "Επιλέξτε δύο διαφορετικές απομαγνητοφωνήσεις για συγχώνευση.",
-    ),
-    (
-        "other",
-        "The file was not imported.",
-        "Το αρχείο δεν εισήχθη.",
-    ),
-];
+use msd_types::texts::{kind_text, texts};
+use msd_types::Lang;
 
-/// `(kind, English, Greek)` for library and transcript operations (rename, delete, share,
-/// membership, titles, merge).
-pub const LIBRARY_ERROR_KINDS: &[(&str, &str, &str)] = &[
-    (
-        "busy",
-        "The library is busy. Try again.",
-        "Η βιβλιοθήκη είναι απασχολημένη. Δοκιμάστε ξανά.",
-    ),
-    (
-        "unknown_library",
-        "That library is no longer there.",
-        "Αυτή η βιβλιοθήκη δεν υπάρχει πια.",
-    ),
-    (
-        "unknown_transcript",
-        "This transcript is no longer in your library.",
-        "Αυτή η απομαγνητοφώνηση δεν υπάρχει πια στη βιβλιοθήκη σας.",
-    ),
-    (
-        "name_empty",
-        "Give the library a name.",
-        "Δώστε ένα όνομα στη βιβλιοθήκη.",
-    ),
-    (
-        "name_too_long",
-        "Library names can be up to 80 characters.",
-        "Τα ονόματα βιβλιοθηκών μπορούν να έχουν έως 80 χαρακτήρες.",
-    ),
-    (
-        "name_taken",
-        "A library with this name already exists.",
-        "Υπάρχει ήδη βιβλιοθήκη με αυτό το όνομα.",
-    ),
-    (
-        "default_library",
-        "\"All transcripts\" cannot be changed this way.",
-        "Οι «Όλες οι απομαγνητοφωνήσεις» δεν αλλάζουν με αυτόν τον τρόπο.",
-    ),
-    (
-        "title_too_long",
-        "Titles can be up to 200 characters.",
-        "Οι τίτλοι μπορούν να έχουν έως 200 χαρακτήρες.",
-    ),
-    (
-        "choose_first",
-        "Choose a library or transcript first.",
-        "Επιλέξτε πρώτα μια βιβλιοθήκη ή μια απομαγνητοφώνηση.",
-    ),
-    (
-        "merge_same",
-        "Choose two different transcripts to merge.",
-        "Επιλέξτε δύο διαφορετικές απομαγνητοφωνήσεις για συγχώνευση.",
-    ),
-    (
-        "choose_files",
-        "Drop the files on the window or choose them with Add files.",
-        "Αφήστε τα αρχεία στο παράθυρο ή επιλέξτε τα με την Προσθήκη αρχείων.",
-    ),
-    (
-        "save_failed",
-        "The change was not saved.",
-        "Η αλλαγή δεν αποθηκεύτηκε.",
-    ),
-    (
-        "other",
-        "That did not work. Try again.",
-        "Αυτό δεν λειτούργησε. Δοκιμάστε ξανά.",
-    ),
-];
+/// Every kind an import reason can have (`ImportItem.reason_kind`).
+pub fn import_reason_kinds() -> impl Iterator<Item = &'static str> {
+    texts(Lang::En).import_reasons.iter().map(|(kind, _)| *kind)
+}
+
+/// Every kind a library or transcript operation (rename, delete, share, membership, titles,
+/// merge) can fail with.
+pub fn library_error_kinds() -> impl Iterator<Item = &'static str> {
+    texts(Lang::En).library_errors.iter().map(|(kind, _)| *kind)
+}
 
 fn has(message: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| message.contains(needle))
 }
 
-/// Kind of an import rejection reason (see [`IMPORT_REASON_KINDS`]).
+/// Kind of an import rejection reason (see [`import_reason_kinds`]).
 pub fn import_reason_kind(reason: &str) -> &'static str {
     let r = reason;
     if has(r, &["Open a zip archive with import_paths"]) {
@@ -241,7 +101,7 @@ pub fn import_reason_kind(reason: &str) -> &'static str {
     }
 }
 
-/// Kind of a library or transcript operation error (see [`LIBRARY_ERROR_KINDS`]).
+/// Kind of a library or transcript operation error (see [`library_error_kinds`]).
 pub fn library_error_kind(message: &str) -> &'static str {
     let m = message;
     if has(m, &["is busy"]) {
@@ -280,34 +140,20 @@ pub fn library_error_kind(message: &str) -> &'static str {
     }
 }
 
-/// The sentence for a kind in `lang` (`el` for Greek, anything else English).
-pub fn kind_text(table: &[(&str, &str, &str)], kind: &str, lang: &str) -> String {
-    let row = table
-        .iter()
-        .find(|(k, _, _)| *k == kind)
-        .or_else(|| table.iter().find(|(k, _, _)| *k == "other"));
-    match row {
-        Some((_, en, el)) => if lang == "el" { el } else { en }.to_string(),
-        None => String::new(),
-    }
-}
-
 /// A library error message in the user's language: English keeps the engine's own words
-/// (they name the library or the limit); Greek uses the kind's sentence.
+/// (they name the library or the limit); the other languages use the kind's sentence.
 pub fn localize_library_error(message: &str, lang: &str) -> String {
-    if lang == "el" {
-        kind_text(LIBRARY_ERROR_KINDS, library_error_kind(message), "el")
-    } else {
-        message.to_string()
+    match Lang::of(lang) {
+        Lang::En => message.to_string(),
+        other => kind_text(texts(other).library_errors, library_error_kind(message)).to_string(),
     }
 }
 
 /// The import reason in the user's language (same rule as [`localize_library_error`]).
 pub fn localize_import_reason(reason: &str, lang: &str) -> String {
-    if lang == "el" {
-        kind_text(IMPORT_REASON_KINDS, import_reason_kind(reason), "el")
-    } else {
-        reason.to_string()
+    match Lang::of(lang) {
+        Lang::En => reason.to_string(),
+        other => kind_text(texts(other).import_reasons, import_reason_kind(reason)).to_string(),
     }
 }
 
@@ -467,30 +313,25 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_has_english_and_greek_and_is_unique() {
-        for table in [IMPORT_REASON_KINDS, LIBRARY_ERROR_KINDS] {
-            let mut keys: Vec<&str> = table.iter().map(|(k, _, _)| *k).collect();
+    fn every_kind_is_unique_and_has_a_sentence() {
+        // The same kinds are in every language: `msd_types::texts` tests that.
+        for mut keys in [
+            import_reason_kinds().collect::<Vec<_>>(),
+            library_error_kinds().collect::<Vec<_>>(),
+        ] {
             let before = keys.len();
             keys.sort();
             keys.dedup();
             assert_eq!(keys.len(), before, "kinds are unique");
             assert!(keys.contains(&"other"));
-            for (kind, en, el) in table {
-                assert!(!en.is_empty() && !el.is_empty(), "{kind}");
-                assert!(
-                    el.chars().any(|c| ('\u{0370}'..='\u{03ff}').contains(&c)),
-                    "{kind}: Greek text"
-                );
-            }
         }
         // Every kind a classifier can return is in its table.
-        let import_keys: Vec<&str> = IMPORT_REASON_KINDS.iter().map(|(k, _, _)| *k).collect();
         for message in [
             "x",
             "File is larger than 50 MB.",
             "DOCX zip data is truncated.",
         ] {
-            assert!(import_keys.contains(&import_reason_kind(message)));
+            assert!(import_reason_kinds().any(|kind| kind == import_reason_kind(message)));
         }
         assert_eq!(
             localize_import_reason("File is larger than 50 MB.", "en"),
@@ -503,10 +344,6 @@ mod tests {
         assert_eq!(
             localize_library_error("Titles can be up to 200 characters.", "el"),
             "Οι τίτλοι μπορούν να έχουν έως 200 χαρακτήρες."
-        );
-        assert_eq!(
-            kind_text(LIBRARY_ERROR_KINDS, "nope", "en"),
-            "That did not work. Try again."
         );
     }
 }

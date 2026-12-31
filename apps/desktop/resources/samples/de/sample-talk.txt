@@ -1,0 +1,5 @@
+Beispielgespräch
+
+[00:03] Speaker 1: Wir haben die Wörter so behalten, wie sie gesagt wurden.
+[00:11] Speaker 1: Jede Antwort zeigt, wo es gesagt wurde.
+[00:18] Speaker 2: Die Suche findet den Moment, in dem ein Wort gesagt wurde.

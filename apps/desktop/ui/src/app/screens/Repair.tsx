@@ -15,6 +15,7 @@ import { copyFor, fill as fillCopy, useCopy, type Copy } from "../../copy";
 import { kindText } from "../../copy/kinds";
 import type { CommandName, OptionalCommandName, RepairOutcome } from "../../ipc/bindings";
 import { errorText, invokeCommand, invokeOptional } from "../../ipc/client";
+import { isLanguage } from "../../languages";
 import { formatBytes } from "../shell/format";
 import { fill, shellCatalogs, useShellStrings, type ShellKey, type ShellStrings } from "../shell/strings";
 import { isThemeMode, saveLanguage, saveTheme, useUiLanguage, type ThemeMode, type UiLanguage } from "../theme";
@@ -111,11 +112,11 @@ export function runtimeProblemText(
   problem: string | null,
   kind: string | null,
   s: ShellStrings,
-  language: string,
+  language: UiLanguage,
 ): string | null {
   // The copy catalogs carry every `RuntimeStatus.message_kind` with its next step (twin test).
   if (kind && kind !== "other") {
-    const text = kindText(copyFor(language === "el" ? "el" : "en"), "runtime", kind);
+    const text = kindText(copyFor(language), "runtime", kind);
     if (text) {
       return text;
     }
@@ -218,7 +219,7 @@ export function Repair({
   async function applyStoredSettings() {
     try {
       const settings = await invokeCommand<Record<string, unknown> | null>("settings_get");
-      if (settings && (settings.language === "en" || settings.language === "el")) {
+      if (settings && isLanguage(settings.language)) {
         saveLanguage(settings.language);
       }
       if (settings && isThemeMode(settings.theme)) {
@@ -254,7 +255,8 @@ export function Repair({
   /** The row's own text, plus the outcome of the action it ran (next to its button). */
   function rowDescription(body: string, action: string) {
     if (!outcome || outcomeFor !== action) {
-      return body;
+      // An element, not a string: Astryx cuts a string description after one line.
+      return <>{body}</>;
     }
     return (
       <VStack gap={1}>

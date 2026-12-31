@@ -85,7 +85,8 @@ impl Engine {
             stage.query_vec.is_some(),
             &stage.candidates,
             stage.terms.content_stems.len(),
-            stage.language.as_deref(),
+            &request.query,
+            stage.passages,
         );
         let keyword = stage
             .bm25

@@ -1,6 +1,8 @@
 //! Tray icon with Open and Quit. The window closes to the tray while downloads or answers run;
 //! in headless mode the tray says the app is serving assistants.
 
+use msd_types::texts::{fill, texts};
+use msd_types::Lang;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::AppHandle;
@@ -14,33 +16,23 @@ pub struct TrayLabels {
 }
 
 pub fn labels(language: &str) -> TrayLabels {
-    if language == "el" {
-        TrayLabels {
-            open: "Άνοιγμα του MuteScroll Desktop",
-            quit: "Έξοδος",
-        }
-    } else {
-        TrayLabels {
-            open: "Open MuteScroll Desktop",
-            quit: "Quit",
-        }
+    let own = texts(Lang::of(language));
+    TrayLabels {
+        open: own.tray_open,
+        quit: own.tray_quit,
     }
 }
 
 pub fn tray_tooltip(headless: bool, language: &str) -> &'static str {
-    match (headless, language == "el") {
-        (true, false) => "MuteScroll Desktop · Serving your assistants",
-        (true, true) => "MuteScroll Desktop · Εξυπηρετεί τους βοηθούς σου",
-        (false, _) => "MuteScroll Desktop",
+    if headless {
+        texts(Lang::of(language)).tray_serving
+    } else {
+        "MuteScroll Desktop"
     }
 }
 
 pub fn downloads_continue_notice(language: &str) -> &'static str {
-    if language == "el" {
-        "Οι λήψεις και οι απαντήσεις συνεχίζονται στο παρασκήνιο. Άνοιξέ το ξανά από την περιοχή ειδοποιήσεων."
-    } else {
-        "Downloads and answers continue in the background. Open it again from the notification area."
-    }
+    texts(Lang::of(language)).tray_background
 }
 
 /// An assistant's self-reported name, safe to show: no control characters, one line, at most
@@ -66,13 +58,10 @@ pub fn display_client_name(raw: &str) -> String {
 
 /// The notification shown when an assistant asks to search and no window is in view.
 pub fn approval_notice(language: &str, client: &str) -> String {
-    if language == "el" {
-        format!(
-            "Το «{client}» ζήτησε από το MuteScroll Desktop να ψάξει στις βιβλιοθήκες σου. Κάνε κλικ για να απαντήσεις."
-        )
-    } else {
-        format!("«{client}» asked MuteScroll Desktop to search your libraries. Click to answer.")
-    }
+    fill(
+        texts(Lang::of(language)).tray_approval,
+        &[("client", client)],
+    )
 }
 
 /// Create the tray icon. Safe to call once per process.
@@ -138,9 +127,9 @@ mod tests {
         assert_eq!(display_client_name("\t"), "An assistant");
         let long = "x".repeat(80);
         assert_eq!(display_client_name(&long).chars().count(), 49);
-        for language in ["en", "el"] {
-            let text = approval_notice(language, "Claude").to_lowercase();
-            assert!(!text.contains("any "), "{text}");
+        for lang in Lang::ALL {
+            let text = approval_notice(lang.code(), "Claude");
+            assert!(text.contains("Claude") && !text.contains("any "), "{text}");
         }
     }
 }

@@ -9,11 +9,12 @@ import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { fill, useCopy, type Copy } from "../../copy";
+import { copyFor, currentLanguage, fill, useCopy, useLanguage, type Copy } from "../../copy";
 import { copy as englishCopy } from "../../copy/en";
 import type { ChatbotProfile } from "../../ipc/bindings";
 import { toChatbot, toChatbots } from "../../ipc/adapters";
 import { errorText, invokeCommand } from "../../ipc/client";
+import { isLanguage, LANGUAGE_CODES, languageLabel } from "../../languages";
 import { useLibrary } from "../library";
 
 export const DEFAULT_CHATBOT_ID = "ask-my-transcripts";
@@ -100,7 +101,7 @@ function padStarters(starters: string[]): string[] {
 export function profileForSave(profile: ChatbotProfile, starters: string[]): ChatbotProfile {
   return {
     ...profile,
-    name: profile.name.trim() || englishCopy.chatbotNewName,
+    name: profile.name.trim() || copyFor(currentLanguage()).chatbotNewName,
     instructions: profile.instructions.slice(0, MAX_INSTRUCTIONS),
     starters: starters
       .map((item) => item.trim())
@@ -120,6 +121,7 @@ export function newChatbotId(existing: ChatbotProfile[]): string {
 
 export function Chatbot() {
   const copy = useCopy();
+  const uiLanguage = useLanguage();
   const { libraries: allLibraries, transcripts } = useLibrary();
   const titles = starterTitles(transcripts);
   const libraries = allLibraries.filter((item) => !item.is_default);
@@ -141,8 +143,7 @@ export function Chatbot() {
   ];
   const languageOptions = [
     { value: "auto", label: copy.chatbotLanguageAuto },
-    { value: "en", label: copy.onboardingEnglish },
-    { value: "el", label: copy.onboardingGreek },
+    ...LANGUAGE_CODES.map((code) => ({ value: code, label: languageLabel(code, uiLanguage) })),
   ];
   const lengthOptions = [
     { value: "short", label: copy.chatbotLengthShort },
@@ -295,7 +296,7 @@ export function Chatbot() {
         value={profile.language}
         width="100%"
         onChange={(value) => {
-          if (value === "auto" || value === "en" || value === "el") {
+          if (value === "auto" || isLanguage(value)) {
             update("language", value);
           }
         }}

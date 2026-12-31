@@ -10,6 +10,8 @@
 //! connection; Settings' `ask_on_metered` turns the question off. `components_network` tells the
 //! UI what the connection costs before anything downloads.
 
+use msd_types::texts::texts;
+use msd_types::Lang;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -21,7 +23,8 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::headless::{self, BusyGuard};
 use crate::setup::{
-    change_settings, current_settings, data_root, models_dir_override, AppSettings, MAIN_WINDOW,
+    change_settings, current_settings, data_root, models_dir_override, ui_lang, ui_texts,
+    AppSettings, MAIN_WINDOW,
 };
 
 pub const PROGRESS_EVENT: &str = "components://progress";
@@ -180,10 +183,6 @@ pub fn install_runtime_hooks() {
     });
 }
 
-fn el() -> bool {
-    current_settings().language == "el"
-}
-
 /// A native folder picker (the webview has no dialog API). `None` when the person cancels.
 fn pick_folder(app: &AppHandle, title: &str) -> Option<PathBuf> {
     let mut dialog = app.dialog().file().set_title(title);
@@ -195,23 +194,12 @@ fn pick_folder(app: &AppHandle, title: &str) -> Option<PathBuf> {
 
 /// A native file picker for a model (`.gguf`) or the runtime (`.zip`).
 fn pick_component_file(app: &AppHandle) -> Option<PathBuf> {
-    let el = el();
+    let own = ui_texts();
     let mut dialog = app
         .dialog()
         .file()
-        .set_title(if el {
-            "Διάλεξε ένα αρχείο μοντέλου ή μηχανής εκτέλεσης"
-        } else {
-            "Choose a model or runtime file"
-        })
-        .add_filter(
-            if el {
-                "Μοντέλο ή μηχανή εκτέλεσης (.gguf, .zip)"
-            } else {
-                "Model or runtime (.gguf, .zip)"
-            },
-            &["gguf", "zip"],
-        );
+        .set_title(own.choose_model_file)
+        .add_filter(own.model_file_filter, &["gguf", "zip"]);
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
         dialog = dialog.set_parent(&window);
     }
@@ -421,20 +409,13 @@ pub fn components_move(
     let manager = attach(&app);
     let target = match dir.filter(|d| !d.trim().is_empty()) {
         Some(dir) => PathBuf::from(dir.trim()),
-        None => {
-            let title = if el() {
-                "Πού να μεταφερθούν τα μοντέλα;"
-            } else {
-                "Where should the models go?"
-            };
-            match pick_folder(&app, title) {
-                Some(folder) => folder,
-                None => return row(manager, pick(id)),
-            }
-        }
+        None => match pick_folder(&app, ui_texts().choose_models_folder) {
+            Some(folder) => folder,
+            None => return row(manager, pick(id)),
+        },
     };
-    check_move_target(&target, el())?;
-    check_not_nested(&manager.layout().root, &target, el())?;
+    check_move_target(&target, ui_lang())?;
+    check_not_nested(&manager.layout().root, &target, ui_lang())?;
     msd_runtime::shutdown();
     let moved = manager.move_to(&target);
     if moved.is_ok() {
@@ -474,16 +455,11 @@ pub fn components_import_file(
 }
 
 /// A models folder must be an absolute folder on this PC, not OneDrive or a network drive.
-pub fn check_move_target(target: &std::path::Path, el: bool) -> Result<(), String> {
+pub fn check_move_target(target: &std::path::Path, lang: Lang) -> Result<(), String> {
     if !target.is_absolute() {
-        return Err(if el {
-            "Διάλεξε έναν φάκελο σε δίσκο αυτού του υπολογιστή."
-        } else {
-            "Choose a folder on a drive of this PC."
-        }
-        .into());
+        return Err(texts(lang).folder_not_local.into());
     }
-    crate::commands::settings::validate_models_dir(&target.to_string_lossy(), el).map(|_| ())
+    crate::commands::settings::validate_models_dir(&target.to_string_lossy(), lang).map(|_| ())
 }
 
 /// A move target inside the current models folder (or around it) would copy a folder into
@@ -491,19 +467,14 @@ pub fn check_move_target(target: &std::path::Path, el: bool) -> Result<(), Strin
 pub fn check_not_nested(
     current: &std::path::Path,
     target: &std::path::Path,
-    el: bool,
+    lang: Lang,
 ) -> Result<(), String> {
     let (a, b) = (
         msd_components::manager::resolved(current),
         msd_components::manager::resolved(target),
     );
     if a != b && (a.starts_with(&b) || b.starts_with(&a)) {
-        return Err(if el {
-            "Διάλεξε έναν φάκελο έξω από τον τωρινό φάκελο των μοντέλων."
-        } else {
-            "Pick a folder outside the current models folder."
-        }
-        .into());
+        return Err(texts(lang).folder_inside_models.into());
     }
     Ok(())
 }
@@ -520,6 +491,7 @@ fn row(manager: &Arc<Manager>, id: String) -> Result<ComponentState, String> {
 pub fn restart_runtime() {
     let root = data_root();
     let dir = paths::components_dir_in(root, models_dir_override().as_deref());
+    msd_runtime::announce_start();
     if let Err(err) = msd_runtime::start_models_in(root, &dir) {
         tracing::warn!("model servers not restarted: {err}");
     }
@@ -630,26 +602,30 @@ mod tests {
 
     #[test]
     fn move_targets_stay_on_this_pc() {
-        assert!(check_move_target(std::path::Path::new("models"), false)
+        assert!(check_move_target(std::path::Path::new("models"), Lang::En)
             .unwrap_err()
             .contains("this PC"));
         assert!(
-            check_move_target(std::path::Path::new(r"\\nas\models"), false)
+            check_move_target(std::path::Path::new(r"\\nas\models"), Lang::En)
                 .unwrap_err()
                 .contains("network")
         );
-        assert!(check_move_target(std::path::Path::new(r"C:\Users\x\OneDrive\m"), true).is_err());
-        assert!(check_move_target(std::path::Path::new(r"D:\msd-tmp\shell\models"), false).is_ok());
+        assert!(
+            check_move_target(std::path::Path::new(r"C:\Users\x\OneDrive\m"), Lang::El).is_err()
+        );
+        assert!(
+            check_move_target(std::path::Path::new(r"D:\msd-tmp\shell\models"), Lang::En).is_ok()
+        );
         let current = std::path::Path::new(r"D:\msd-tmp\final\components");
         assert!(
-            check_not_nested(current, &current.join("models").join("moved"), true)
+            check_not_nested(current, &current.join("models").join("moved"), Lang::El)
                 .unwrap_err()
                 .contains("έξω")
         );
         assert!(
-            check_not_nested(current, std::path::Path::new(r"D:\msd-tmp\final"), false).is_err()
+            check_not_nested(current, std::path::Path::new(r"D:\msd-tmp\final"), Lang::En).is_err()
         );
-        assert!(check_not_nested(current, std::path::Path::new(r"E:\models"), false).is_ok());
+        assert!(check_not_nested(current, std::path::Path::new(r"E:\models"), Lang::En).is_ok());
     }
 
     #[test]

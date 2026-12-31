@@ -16,7 +16,7 @@ use tauri_plugin_dialog::DialogExt;
 use crate::headless;
 use crate::setup::{
     change_saved_settings, change_settings, current_settings, data_root, engine, reload_settings,
-    AppSettings, MAIN_WINDOW,
+    ui_lang, ui_texts, AppSettings, MAIN_WINDOW,
 };
 
 /// Scheduled backups kept in the chosen folder.
@@ -32,11 +32,7 @@ fn now_ms() -> u64 {
 /// Refuse OneDrive, cloud-synced and network folders.
 pub fn check_folder(folder: &Path) -> Result<(), String> {
     match msd_diag::location_problem(folder) {
-        Some(problem) => Err(if current_settings().language == "el" {
-            problem.message_el().to_string()
-        } else {
-            problem.message().to_string()
-        }),
+        Some(problem) => Err(problem.message(ui_lang()).to_string()),
         None => Ok(()),
     }
 }
@@ -103,22 +99,15 @@ pub fn backup_into(folder: &Path) -> Result<BackupOutcome, String> {
 pub fn backup_create(app: AppHandle, folder: Option<String>) -> Result<BackupOutcome, String> {
     let folder = match folder {
         Some(folder) => PathBuf::from(folder),
-        None => {
-            let title = if current_settings().language == "el" {
-                "Πού να αποθηκευτεί το αντίγραφο ασφαλείας;"
-            } else {
-                "Where should the backup go?"
-            };
-            match pick_folder(&app, title) {
-                Some(folder) => folder,
-                None => {
-                    return Ok(BackupOutcome {
-                        cancelled: true,
-                        ..BackupOutcome::default()
-                    })
-                }
+        None => match pick_folder(&app, ui_texts().choose_backup_folder) {
+            Some(folder) => folder,
+            None => {
+                return Ok(BackupOutcome {
+                    cancelled: true,
+                    ..BackupOutcome::default()
+                })
             }
-        }
+        },
     };
     backup_into(&folder)
 }
@@ -168,23 +157,12 @@ pub fn backup_restore(app: AppHandle, file: Option<String>) -> Result<RestoreOut
     let file = match file {
         Some(file) => PathBuf::from(file),
         None => {
-            let el = current_settings().language == "el";
+            let own = ui_texts();
             let mut dialog = app
                 .dialog()
                 .file()
-                .set_title(if el {
-                    "Διάλεξε ένα αντίγραφο ασφαλείας του MuteScroll Desktop"
-                } else {
-                    "Choose a MuteScroll Desktop backup"
-                })
-                .add_filter(
-                    if el {
-                        "Αντίγραφο ασφαλείας"
-                    } else {
-                        "MuteScroll Desktop backup"
-                    },
-                    &["zip"],
-                );
+                .set_title(own.choose_backup_file)
+                .add_filter(own.backup_filter, &["zip"]);
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 dialog = dialog.set_parent(&window);
             }
@@ -247,12 +225,7 @@ pub fn backup_set_schedule(
     let needs_folder =
         schedule != "off" && folder.is_none() && current_settings().backup_folder.is_none();
     if needs_folder {
-        let title = if current_settings().language == "el" {
-            "Πού να αποθηκεύονται τα αντίγραφα ασφαλείας;"
-        } else {
-            "Where should scheduled backups go?"
-        };
-        match pick_folder(&app, title) {
+        match pick_folder(&app, ui_texts().choose_schedule_folder) {
             Some(picked) => folder = Some(picked),
             None => {
                 let current = current_settings();

@@ -16,8 +16,8 @@ use std::time::Instant;
 
 use msd_index::fts::word_tokens;
 use msd_index::{
-    query_terms, CatalogStore, ChatbotRecord, ChunkFilter, ChunkRow, ConversationRecord, FtsHit,
-    MessageRecord, QueryTerms, SqliteStore,
+    query_terms, query_terms_in, CatalogStore, ChatbotRecord, ChunkFilter, ChunkRow,
+    ConversationRecord, FtsHit, MessageRecord, QueryTerms, SqliteStore,
 };
 use msd_normalize::V1Normalizer;
 use msd_retrieve::coverage::{stems_of, term_coverage};
@@ -25,10 +25,12 @@ use msd_retrieve::diversity::{
     cap_indices, collapse, explicitly_mentioned, mmr_order, DiversityItem, MMR_LAMBDA,
 };
 use msd_retrieve::floor::{
-    answerability, bucket, keep_hit, Confidence, FloorFeatures, FloorParams,
+    answerability, confidence as judge, keep_hit, Confidence, FloorFeatures, FloorParams,
 };
 use msd_retrieve::fuse::hybrid;
-use msd_retrieve::rerank::{best_window, rerank_head, tail_score, RERANK_CHARS, RERANK_TOP};
+use msd_retrieve::rerank::{
+    best_window, for_the_answer, rerank_head, tail_score, RERANK_CHARS, RERANK_TOP,
+};
 use msd_types::api::{
     AnswerContext, AnswerSource, EngineStats, Passage, SearchQuery, SearchResponse,
 };
@@ -154,6 +156,8 @@ pub(crate) struct Retrieved {
     /// Dense list: chunk row id and cosine, best first (at most [`LIST_DEPTH`]).
     pub dense: Vec<(i64, f32)>,
     pub query_vec: Option<Vec<f32>>,
+    /// Passages the dense list was taken from.
+    pub passages: usize,
     pub mode: &'static str,
     /// The fused list in fused order (at most [`LIST_DEPTH`]).
     pub candidates: Vec<Candidate>,
@@ -273,11 +277,40 @@ impl Drop for Engine {
     }
 }
 
-/// Share of the query's content stems found in a passage or its transcript's title (0 to 1).
-fn row_coverage(row: &msd_index::ChunkRow, content_stems: &[String]) -> f64 {
-    let mut stems = stems_of(&row.chunk.text, row.language.as_deref());
-    stems.extend(stems_of(&row.title, row.language.as_deref()));
-    term_coverage(content_stems, &stems)
+/// The question's content stems, per language of the passage they are looked for in.
+struct Asked<'a> {
+    query: &'a str,
+    /// The stems in the question's own language, or `None` when its words do not tell which.
+    own: Option<&'a [String]>,
+    by_language: HashMap<Option<String>, Vec<String>>,
+}
+
+impl<'a> Asked<'a> {
+    fn new(query: &'a str, terms: &'a QueryTerms) -> Self {
+        let known = msd_normalize::lang::detect_question(query).is_some();
+        Self {
+            query,
+            own: known.then_some(terms.content_stems.as_slice()),
+            by_language: HashMap::new(),
+        }
+    }
+
+    /// Share of the question's content stems found in a passage or its transcript's title
+    /// (0 to 1). A question of unknown language is read in the passage's.
+    fn coverage(&mut self, row: &msd_index::ChunkRow) -> f64 {
+        let language = row.language.as_deref();
+        let mut stems = stems_of(&row.chunk.text, language);
+        stems.extend(stems_of(&row.title, language));
+        if let Some(own) = self.own {
+            return term_coverage(own, &stems, language);
+        }
+        let query = self.query;
+        let asked = self
+            .by_language
+            .entry(row.language.clone())
+            .or_insert_with(|| query_terms(query, language).content_stems);
+        term_coverage(asked, &stems, language)
+    }
 }
 
 /// The answerability features of one search (ULTRAPLAN 3.10). `candidates` is the ranked list the
@@ -288,7 +321,8 @@ pub(crate) fn floor_features(
     dense_searched: bool,
     candidates: &[Candidate],
     query_tokens: usize,
-    language: Option<&str>,
+    query: &str,
+    passages: usize,
 ) -> FloorFeatures {
     let max_cos = dense_searched.then(|| dense.first().map(|(_, c)| *c).unwrap_or(0.0));
     let cos_gap = if dense.is_empty() {
@@ -310,14 +344,15 @@ pub(crate) fn floor_features(
         .filter(|(id, _)| top5_bm25.contains(id))
         .count() as u32;
     // The passage the best cosine belongs to decides whether question and talk share a language.
-    // Questions are only told apart as Greek or not (`query_language`), so only that is compared:
-    // a Spanish question over a Spanish talk is not foreign.
     let foreign = dense
         .first()
         .and_then(|(id, _)| candidates.iter().find(|c| c.row.chunk_id == *id))
         .and_then(|c| c.row.language.as_deref())
-        .zip(language)
-        .is_some_and(|(talk, question)| (talk == "el") != (question == "el"));
+        .is_some_and(|talk| match msd_normalize::lang::detect_question(query) {
+            Some(question) => talk != question,
+            // "OKR 2026" says nothing about its language, only that it is not written in Greek.
+            None => talk == "el" && query.chars().any(char::is_alphabetic),
+        });
     FloorFeatures {
         max_cos,
         cos_gap,
@@ -325,6 +360,7 @@ pub(crate) fn floor_features(
         agree5,
         query_tokens: query_tokens as u32,
         foreign,
+        passages,
     }
 }
 
@@ -920,36 +956,29 @@ impl Engine {
     /// two cannot drift.
     pub(crate) fn retrieve(&self, request: &SearchQuery) -> Result<Retrieved, String> {
         let query = request.query.trim();
-        let (filter, language, bm25, allowed, keyword_partial) = {
+        let (filter, language, terms, bm25, keyword_partial) = {
             let store = self.read()?;
             let filter = self.resolve_filter(&store, request)?;
-            let language = store.query_language(query)?;
+            let languages = store.query_languages(query)?;
+            let terms = query_terms_in(query, &languages);
             // ULTRAPLAN 3.6: 1.5 s for the first query after start (cold cache), 250 ms after.
             let deadline = if self.searched.swap(true, Ordering::Relaxed) {
                 msd_index::FTS_DEADLINE
             } else {
                 msd_index::FTS_FIRST_DEADLINE
             };
-            let (bm25, partial) = store.search_fts_deadline(
-                query,
-                language.as_deref(),
-                &filter,
-                LIST_DEPTH,
-                deadline,
-            )?;
-            (filter, language, bm25, None::<HashSet<i64>>, partial)
+            let (bm25, partial) = store.search_fts_terms(&terms, &filter, LIST_DEPTH, deadline)?;
+            let language = languages.into_iter().next();
+            (filter, language, terms, bm25, partial)
         };
-        let terms = query_terms(query, language.as_deref());
 
         // Dense list.
         let mut dense: Vec<(i64, f32)> = Vec::new();
         let mut query_vec: Option<Vec<f32>> = None;
+        let mut passages = 0usize;
         if !query.is_empty() {
             if let Some((vector, model_id)) = self.query_vector(query) {
-                let allowed = match allowed {
-                    Some(set) => Some(set),
-                    None => self.read()?.allowed_chunk_ids(&filter)?,
-                };
+                let allowed = self.read()?.allowed_chunk_ids(&filter)?;
                 if let Ok(guard) = self.shared.vectors.read() {
                     // The current model's vectors, or during a shadow re-embed the previous
                     // model's when both share a vector space (ULTRAPLAN 3.7).
@@ -958,6 +987,7 @@ impl Engine {
                             && index.dim() == vector.len()
                     }) {
                         dense = index.search(&vector, allowed.as_ref(), LIST_DEPTH);
+                        passages = allowed.as_ref().map_or(index.len(), HashSet::len);
                     }
                 }
                 query_vec = Some(vector);
@@ -975,9 +1005,10 @@ impl Engine {
         let dense_cos: HashMap<i64, f32> = dense.iter().copied().collect();
         // The keyword hits' rows come first: their vote is the share of the query they contain.
         let mut rows = self.read()?.chunks_by_rowids(&bm25_ids)?;
+        let mut asked = Asked::new(query, &terms);
         let coverages: HashMap<i64, f64> = rows
             .iter()
-            .map(|(id, row)| (*id, row_coverage(row, &terms.content_stems)))
+            .map(|(id, row)| (*id, asked.coverage(row)))
             .collect();
         let vote = |id: i64| {
             if terms.content_stems.is_empty() {
@@ -1004,7 +1035,7 @@ impl Engine {
                 let coverage = coverages
                     .get(&item.id)
                     .copied()
-                    .unwrap_or_else(|| row_coverage(&row, &terms.content_stems));
+                    .unwrap_or_else(|| asked.coverage(&row));
                 let cos = dense_cos.get(&item.id).copied().or_else(|| {
                     let vector = query_vec.as_ref()?;
                     self.shared
@@ -1033,6 +1064,7 @@ impl Engine {
             keyword_coverage: coverages,
             dense,
             query_vec,
+            passages,
             mode,
             candidates,
             keyword_partial,
@@ -1080,6 +1112,7 @@ impl Engine {
             bm25,
             dense,
             query_vec,
+            passages,
             mode,
             mut candidates,
             keyword_partial,
@@ -1094,7 +1127,8 @@ impl Engine {
             query_vec.is_some(),
             &candidates,
             terms.content_stems.len(),
-            language.as_deref(),
+            &request.query,
+            passages,
         );
         let p = if candidates.is_empty() {
             0.0
@@ -1104,7 +1138,7 @@ impl Engine {
         let confidence = if candidates.is_empty() {
             Confidence::None
         } else {
-            bucket(p, &floor)
+            judge(&features, &floor)
         };
 
         // Optional rerank.
@@ -1148,7 +1182,7 @@ impl Engine {
         // Per-hit floor.
         let kept: Vec<Candidate> = candidates
             .into_iter()
-            .filter(|c| keep_hit(c.cos, c.coverage, &floor))
+            .filter(|c| keep_hit(c.cos, c.coverage, passages, &floor))
             .collect();
         let confidence = if kept.is_empty() {
             Confidence::None
@@ -1291,7 +1325,13 @@ impl Engine {
         let refuse = run.confidence == Confidence::None;
         let mut sources: Vec<AnswerSource> = Vec::new();
         if !refuse {
-            let hits: Vec<&Candidate> = run.results.iter().map(|(c, _)| c).collect();
+            let mut hits: Vec<&Candidate> = run.results.iter().map(|(c, _)| c).collect();
+            // A question about one transcript has no other talk to be mixed up with.
+            if scope.transcript_id.is_none() {
+                let scores: Vec<Option<f32>> = hits.iter().map(|hit| hit.ce).collect();
+                let mut keep = for_the_answer(&scores).into_iter();
+                hits.retain(|_| keep.next().unwrap_or(true));
+            }
             for passage in crate::cite_hit::merged_passages(&store, &hits, scope.window)? {
                 if sources.len() >= scope.max_sources {
                     break;
@@ -1455,37 +1495,12 @@ pub fn follow_up_query(question: &str, previous: Option<&str>) -> String {
     let Some(previous) = previous.map(str::trim).filter(|p| !p.is_empty()) else {
         return question.trim().to_string();
     };
-    let normalized = V1Normalizer.normalize(question);
-    let words = word_tokens(&normalized);
-    const DEICTIC: &[&str] = &[
-        "it",
-        "that",
-        "this",
-        "those",
-        "these",
-        "he",
-        "she",
-        "they",
-        "them",
-        "there",
-        "αυτο",
-        "αυτα",
-        "αυτοσ",
-        "αυτη",
-        "εκεινοσ",
-        "εκεινη",
-        "εκεινο",
-        "εκει",
-        "ιδιο",
-    ];
-    let content = words
-        .iter()
-        .filter(|w| {
-            !msd_normalize::noise::is_stopword(w, Some("en"))
-                && !msd_normalize::noise::is_stopword(w, Some("el"))
-        })
-        .count();
-    if content <= 6 || words.iter().any(|w| DEICTIC.contains(&w.as_str())) {
+    use msd_normalize::noise::{is_stopword, refers_back};
+    let words = word_tokens(&V1Normalizer.normalize(question));
+    // English and Greek are read together, as people mix the two.
+    let own = msd_normalize::lang::detect_latin(question).filter(|language| *language != "en");
+    let content = words.iter().filter(|w| !is_stopword(w, own)).count();
+    if content <= 6 || words.iter().any(|w| refers_back(w, own)) {
         format!("{previous} {}", question.trim())
     } else {
         question.trim().to_string()
@@ -1797,6 +1812,14 @@ mod tests {
         assert_eq!(response.rerank_mode, "on");
         assert!(response.results[0].text.contains("second"));
         assert!(response.results[0].rerank_score.is_some());
+        // Search shows both; the answer is written from the one that has to do with it.
+        assert_eq!(response.results.len(), 2);
+        let context = engine
+            .answer_context("pricing", None, None, None, "t2", false)
+            .unwrap();
+        assert_eq!(context.sources.len(), 1);
+        assert_eq!(context.sources[0].n, 1);
+        assert!(context.sources[0].text.contains("second"));
         let mut no_rerank = SearchQuery {
             query: "pricing".into(),
             ..Default::default()

@@ -55,7 +55,7 @@ pub enum CfgError {
     Cli(String),
 }
 
-/// Every [`CfgError::kind`], for the UI's English and Greek text (R3-M3).
+/// Every [`CfgError::kind`], for the UI's text in its own language (R3-M3).
 pub const CFG_ERROR_KINDS: &[&str] = &[
     "io",
     "unsupported",
@@ -69,7 +69,7 @@ pub const CFG_ERROR_KINDS: &[&str] = &[
 ];
 
 impl CfgError {
-    /// A stable id the UI turns into English or Greek (`k_connect_<kind>`); kinds, not English,
+    /// A stable id the UI turns into its own language (`k_connect_<kind>`); kinds, not English,
     /// cross the IPC.
     pub fn kind(&self) -> &'static str {
         match self {

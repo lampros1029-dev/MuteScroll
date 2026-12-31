@@ -1,5 +1,7 @@
 //! Shared ingest helpers: timestamps, speakers, SRT/VTT cue re-merge, job ids.
 
+use msd_types::texts::{fill, texts};
+use msd_types::Lang;
 use msd_types::{CanonicalSegment, TimeQuality};
 
 pub const MAX_SEGMENTS: usize = 50_000;
@@ -121,43 +123,34 @@ pub fn title_from_name(file_name: &str) -> String {
 /// Local date and time: (year, month 1-12, day, hour, minute).
 pub type LocalStamp = (i64, u32, u32, u32, u32);
 
-static GREEK_TITLES: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+static TITLE_LANGUAGE: std::sync::OnceLock<fn() -> Lang> = std::sync::OnceLock::new();
 
-/// The app tells the importer whether its UI is Greek, read at each import, so an untitled
+/// The app tells the importer the language of its UI, read at each import, so an untitled
 /// import gets its title in the language the person uses (UX3-17). Unset: English.
-pub fn set_greek_titles(is_greek: fn() -> bool) {
-    let _ = GREEK_TITLES.set(is_greek);
+pub fn set_title_language(language: fn() -> Lang) {
+    let _ = TITLE_LANGUAGE.set(language);
 }
 
-fn greek_titles() -> bool {
-    GREEK_TITLES.get().is_some_and(|is_greek| is_greek())
-}
-
-/// "Transcript from 24 Dec 2026, 14:05" (+ " (0f1e2d3c)" with a job id), or the Greek
-/// "Απομαγνητοφώνηση από 24 Δεκ 2026, 14:05" when the app's UI is Greek.
+/// "Transcript from 24 Dec 2026, 14:05" (+ " (0f1e2d3c)" with a job id), in the language of the
+/// app's UI.
 pub fn untitled_title(job_id: Option<&str>, at: LocalStamp) -> String {
-    untitled_title_in(greek_titles(), job_id, at)
+    let lang = TITLE_LANGUAGE.get().map_or(Lang::En, |language| language());
+    untitled_title_in(lang, job_id, at)
 }
 
 /// [`untitled_title`] in a given language.
-pub fn untitled_title_in(greek: bool, job_id: Option<&str>, at: LocalStamp) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    // The short months Intl gives for el-GR.
-    const MONTHS_EL: [&str; 12] = [
-        "Ιαν", "Φεβ", "Μαρ", "Απρ", "Μαΐ", "Ιουν", "Ιουλ", "Αυγ", "Σεπ", "Οκτ", "Νοε", "Δεκ",
-    ];
+pub fn untitled_title_in(lang: Lang, job_id: Option<&str>, at: LocalStamp) -> String {
     let (y, m, d, hh, mm) = at;
-    let index = (m.clamp(1, 12) - 1) as usize;
-    let mut title = if greek {
-        format!(
-            "Απομαγνητοφώνηση από {d} {} {y}, {hh:02}:{mm:02}",
-            MONTHS_EL[index]
-        )
-    } else {
-        format!("Transcript from {d} {} {y}, {hh:02}:{mm:02}", MONTHS[index])
-    };
+    let own = texts(lang);
+    let mut title = fill(
+        own.untitled,
+        &[
+            ("day", &d.to_string()),
+            ("month", own.months[(m.clamp(1, 12) - 1) as usize]),
+            ("year", &y.to_string()),
+            ("time", &format!("{hh:02}:{mm:02}")),
+        ],
+    );
     if let Some(job) = job_id {
         let short: String = job
             .trim_start_matches("job_")
@@ -194,6 +187,43 @@ fn meaningful_stem(stem: &str) -> bool {
         "audio",
         "video",
         "output",
+        // Spanish, German, French and Portuguese
+        "transcripción",
+        "transcripciones",
+        "subtítulos",
+        "sin título",
+        "nuevo documento de texto",
+        "documento",
+        "texto",
+        "archivo",
+        "vídeo",
+        "transkript",
+        "transkripte",
+        "transkription",
+        "untertitel",
+        "unbenannt",
+        "neues textdokument",
+        "dokument",
+        "datei",
+        "transcriptions",
+        "sous titres",
+        "sans titre",
+        "nouveau document texte",
+        "fichier",
+        "texte",
+        "transcrição",
+        "transcrições",
+        "legendas",
+        "sem título",
+        "novo documento de texto",
+        "arquivo",
+        "ficheiro",
+        "áudio",
+        // Greek
+        "απομαγνητοφώνηση",
+        "υπότιτλοι",
+        "χωρίς τίτλο",
+        "νέο έγγραφο κειμένου",
     ];
     let lower = stem.to_lowercase();
     let words: String = lower
@@ -407,14 +437,31 @@ pub fn merge_cues(cues: &[Cue]) -> Vec<CanonicalSegment> {
     out
 }
 
-fn is_sentence_end(ch: char) -> bool {
+pub(crate) fn is_sentence_end(ch: char) -> bool {
     matches!(ch, '.' | '!' | '?' | ';' | '…' | '»' | '"' | '\u{037E}')
 }
+
+/// "Speaker" before a number, as other tools and people write it.
+const SPEAKER_WORDS: [&str; 13] = [
+    "Speaker ",
+    "Ομιλητής ",
+    "Hablante ",
+    "Orador ",
+    "Interlocutor ",
+    "Sprecher ",
+    "Sprecherin ",
+    "Locuteur ",
+    "Intervenant ",
+    "Orateur ",
+    "Falante ",
+    "Participante ",
+    "Locutor ",
+];
 
 /// `Speaker N: text` → (`Speaker N`, `text`). Other prefixes stay part of the text.
 pub fn split_speaker_prefix(text: &str) -> (Option<String>, String) {
     let trimmed = text.trim();
-    for prefix in ["Speaker ", "Ομιλητής "] {
+    for prefix in SPEAKER_WORDS {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             if let Some((num, body)) = rest.split_once(':') {
                 let num = num.trim();
@@ -468,17 +515,54 @@ mod tests {
     fn untitled_imports_are_titled_in_greek_for_the_greek_ui() {
         let at = (2026, 12, 24, 9, 5);
         assert_eq!(
-            untitled_title_in(true, None, at),
+            untitled_title_in(Lang::El, None, at),
             "Απομαγνητοφώνηση από 24 Δεκ 2026, 09:05"
         );
         assert_eq!(
-            untitled_title_in(true, Some("job_0f1e2d3c-4b5a"), at),
+            untitled_title_in(Lang::El, Some("job_0f1e2d3c-4b5a"), at),
             "Απομαγνητοφώνηση από 24 Δεκ 2026, 09:05 (0f1e2d3c)"
         );
         assert_eq!(
-            untitled_title_in(false, None, at),
+            untitled_title_in(Lang::En, None, at),
             "Transcript from 24 Dec 2026, 09:05"
         );
+    }
+
+    #[test]
+    fn untitled_imports_have_a_date_in_every_language() {
+        for lang in Lang::ALL {
+            let title = untitled_title_in(lang, Some("job_0f1e2d3c-4b5a"), (2026, 12, 24, 9, 5));
+            assert!(title.contains("24") && title.contains("2026"), "{title}");
+            assert!(title.contains("09:05"), "{title}");
+            assert!(title.ends_with("(0f1e2d3c)"), "{title}");
+            assert!(!title.contains('{'), "{title}");
+        }
+        for stem in [
+            "transcripción",
+            "Untertitel (2)",
+            "sous-titres",
+            "Sem título",
+        ] {
+            assert!(!meaningful_stem(stem), "{stem}");
+        }
+    }
+
+    #[test]
+    fn speakers_are_read_in_every_language() {
+        for line in [
+            "Speaker 2: hello",
+            "Ομιλητής 2: hello",
+            "Hablante 2: hello",
+            "Sprecher 2: hello",
+            "Locuteur 2 : hello",
+            "Falante 2: hello",
+        ] {
+            assert_eq!(
+                split_speaker_prefix(line),
+                (Some("Speaker 2".into()), "hello".into()),
+                "{line}"
+            );
+        }
     }
 
     #[test]

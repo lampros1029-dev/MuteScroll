@@ -388,9 +388,14 @@ impl Engine {
         entries.sort();
         for path in entries {
             let bytes = std::fs::read(&path).map_err(|err| err.to_string())?;
-            let Ok(transcript) = serde_json::from_slice::<CanonicalTranscript>(&bytes) else {
+            let Ok(mut transcript) = serde_json::from_slice::<CanonicalTranscript>(&bytes) else {
                 continue;
             };
+            // Version 0.1.0 knew English and Greek only, and called every other talk English.
+            if transcript.language.as_deref() == Some("en") {
+                let words = transcript.joined_text();
+                transcript.language = Some(msd_normalize::detect_language(None, &words));
+            }
             let mut store = self.store()?;
             // Sources were kept apart on purpose: no near-duplicate merge on a rebuild.
             store.upsert_checked(transcript, None, false)?;
@@ -453,6 +458,45 @@ mod tests {
 
     fn fixtures() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../msd-ingest/tests/fixtures/exports")
+    }
+
+    #[test]
+    fn a_rebuild_corrects_talks_that_an_older_version_called_english() {
+        let dir = std::env::temp_dir().join(format!("msd-relabel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut old = msd_ingest::ingest_bytes(
+            "precios.txt",
+            "[00:01] Hemos decidido subir los precios en marzo.\n\
+             [00:06] El equipo de soporte tiene que contestar en un día.\n\
+             [00:12] Los clientes que ya pagan se quedan con su precio.\n"
+                .as_bytes(),
+        )
+        .unwrap()
+        .transcript;
+        assert_eq!(old.language.as_deref(), Some("es"));
+        old.language = Some("en".into());
+        std::fs::create_dir_all(dir.join("sources")).unwrap();
+        std::fs::write(
+            dir.join("sources").join("old.json"),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        let engine = Engine::open_with(
+            &dir,
+            EngineOptions {
+                embedder: Arc::new(|| None),
+                reranker: Arc::new(|| None),
+                embed_worker: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(engine.sources_dir(), Some(dir.join("sources").as_path()));
+        assert_eq!(engine.rebuild_from_sources().unwrap(), 1);
+        let stored = engine.stored_transcripts();
+        assert_eq!(stored[0].language.as_deref(), Some("es"));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

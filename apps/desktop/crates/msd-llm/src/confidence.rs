@@ -119,14 +119,144 @@ const FILLER: &[&str] = &[
     "κατι",
 ];
 
+/// The same in the other languages of the app, folded.
+fn filler(language: Option<&str>) -> &'static [&'static str] {
+    match language {
+        Some("es") => &[
+            "dice",
+            "dicen",
+            "dijo",
+            "dijeron",
+            "decir",
+            "habla",
+            "hablan",
+            "hablo",
+            "hablaron",
+            "menciona",
+            "mencionan",
+            "menciono",
+            "mencionaron",
+            "explica",
+            "explican",
+            "explico",
+            "cuenta",
+            "conto",
+            "piensa",
+            "opina",
+            "transcripcion",
+            "transcripciones",
+            "video",
+            "videos",
+            "grabacion",
+            "grabaciones",
+            "algo",
+            "acerca",
+            "charla",
+        ],
+        Some("de") => &[
+            "sagt",
+            "sagen",
+            "sagte",
+            "sagten",
+            "gesagt",
+            "spricht",
+            "sprechen",
+            "sprach",
+            "gesprochen",
+            "redet",
+            "reden",
+            "erwahnt",
+            "erwahnen",
+            "erwahnte",
+            "erklart",
+            "erklaren",
+            "erzahlt",
+            "erzahlen",
+            "denkt",
+            "meint",
+            "meinte",
+            "transkript",
+            "transkripte",
+            "transkripten",
+            "video",
+            "videos",
+            "aufnahme",
+            "aufnahmen",
+            "irgendetwas",
+        ],
+        Some("fr") => &[
+            "dit",
+            "disent",
+            "dire",
+            "parle",
+            "parlent",
+            "parler",
+            "mentionne",
+            "mentionnent",
+            "explique",
+            "expliquent",
+            "raconte",
+            "racontent",
+            "pense",
+            "pensent",
+            "transcription",
+            "transcriptions",
+            "video",
+            "videos",
+            "enregistrement",
+            "enregistrements",
+            "quelque",
+            "chose",
+            "propos",
+            "sujet",
+        ],
+        Some("pt") => &[
+            "diz",
+            "dizem",
+            "disse",
+            "disseram",
+            "dizer",
+            "fala",
+            "falam",
+            "falou",
+            "falaram",
+            "falar",
+            "menciona",
+            "mencionam",
+            "mencionou",
+            "mencionaram",
+            "explica",
+            "explicam",
+            "explicou",
+            "conta",
+            "contou",
+            "pensa",
+            "acha",
+            "transcricao",
+            "transcricoes",
+            "video",
+            "videos",
+            "gravacao",
+            "gravacoes",
+            "algo",
+            "respeito",
+        ],
+        _ => &[],
+    }
+}
+
 fn content_stems(text: &str, language: Option<&str>) -> Vec<String> {
     let normalized = normalize_text(text, language);
+    // English and Greek are read together; the other languages have their own function words.
+    let own = language.filter(|code| !matches!(*code, "en" | "el"));
+    let own_filler = filler(own);
     let mut out: Vec<String> = Vec::new();
     for token in tokens(&normalized) {
         if token.chars().count() < 2 && !token.chars().all(|ch| ch.is_ascii_digit()) {
             continue;
         }
-        if FILLER.contains(&token.as_str()) || is_stopword(&token, None) {
+        let word = token.as_str();
+        if FILLER.contains(&word) || own_filler.contains(&word) || is_stopword(word, own) {
             continue;
         }
         let stem = stem_token(&token, language);

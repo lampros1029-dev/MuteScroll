@@ -35,7 +35,9 @@ LangString deleteAppData ${LANG_ENGLISH} "Also delete my libraries and downloade
 LangString msdNeeds64Bit ${LANG_ENGLISH} "MuteScroll Desktop needs 64-bit Windows. See https://mutescroll.xyz/desktop"
 LangString msdElevated ${LANG_ENGLISH} "This installer is running as administrator. MuteScroll Desktop installs for one Windows user, so it could end up in the administrator's profile.$\n$\nRestart the installer as your own user? (recommended)"
 LangString msdDiskFull ${LANG_ENGLISH} "MuteScroll Desktop needs at least 300 MB free on this drive. Free some space, then run the installer again."
-LangString msdSafeModeShortcut ${LANG_ENGLISH} "MuteScroll Desktop (safe mode)"
+; hooks.nsh deletes this shortcut by its name in every language.
+!define MSD_SAFEMODE_EN "MuteScroll Desktop (safe mode)"
+LangString msdSafeModeShortcut ${LANG_ENGLISH} "${MSD_SAFEMODE_EN}"
 LangString msdUnregisterAssistants ${LANG_ENGLISH} "Removing MuteScroll Desktop from your assistants"
 LangString msdAppRunning ${LANG_ENGLISH} "MuteScroll Desktop is open. Click OK to close it and continue."
 LangString msdDecimalSep ${LANG_ENGLISH} "."

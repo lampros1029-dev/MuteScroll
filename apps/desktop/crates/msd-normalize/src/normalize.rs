@@ -1,6 +1,8 @@
 //! NORMALIZER_V = 1. Index and query text only. Display text is never altered.
 //! Numbers keep their digit sequence; only grouping separators and percent signs change.
 
+use std::borrow::Cow;
+
 use unicode_normalization::char::{canonical_combining_class, compose};
 use unicode_normalization::UnicodeNormalization;
 
@@ -8,7 +10,8 @@ use crate::noise::strip_noise;
 
 /// Full Unicode NFKC → strip → case fold → drop Mn → acronyms → numbers → collapse.
 pub fn normalize_text(text: &str, language: Option<&str>) -> String {
-    let nfkc: String = text.nfkc().collect();
+    let grouped = join_spaced_groups(text, language);
+    let nfkc: String = grouped.nfkc().collect();
     let stripped = strip_invisibles(&nfkc);
     let folded = case_fold(&stripped);
     let unmarked = drop_marks(&folded);
@@ -16,6 +19,31 @@ pub fn normalize_text(text: &str, language: Option<&str>) -> String {
     let acronyms = join_dotted_acronyms(&denoised);
     let numbered = normalize_numbers(&acronyms, language);
     collapse_punct(&numbered)
+}
+
+/// `10 000` is one number in French, and with a narrow or no-break space in Spanish, German and
+/// Portuguese too. English and Greek do not write it so, and their index stays as it was.
+fn join_spaced_groups<'a>(text: &'a str, language: Option<&str>) -> Cow<'a, str> {
+    let plain = language == Some("fr");
+    let groups =
+        |ch: char| matches!(ch, '\u{a0}' | '\u{202f}' | '\u{2009}') || (plain && ch == ' ');
+    if !matches!(language, Some("es" | "de" | "fr" | "pt")) || !text.contains(groups) {
+        return Cow::Borrowed(text);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
+    let mut out = String::with_capacity(text.len());
+    let mut run = 0;
+    for (i, ch) in chars.iter().enumerate() {
+        // One to three digits before the space and exactly three after it.
+        if groups(*ch) && (1..=3).contains(&run) && (1..=3).all(|k| digit(i + k)) && !digit(i + 4) {
+            run = 0;
+            continue;
+        }
+        run = if ch.is_ascii_digit() { run + 1 } else { 0 };
+        out.push(*ch);
+    }
+    Cow::Owned(out)
 }
 
 fn strip_invisibles(text: &str) -> String {
@@ -45,6 +73,8 @@ fn case_fold(text: &str) -> String {
         match ch {
             'ς' | 'Σ' => out.push('σ'),
             'ß' => out.push_str("ss"),
+            'œ' | 'Œ' => out.push_str("oe"),
+            'æ' | 'Æ' => out.push_str("ae"),
             'İ' => out.push('i'),
             _ => {
                 for lower in ch.to_lowercase() {

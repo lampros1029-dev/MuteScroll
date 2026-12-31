@@ -30,7 +30,7 @@ import { EVENTS } from "../../ipc/bindings";
 import { errorText, invokeCommand, listenEvent, type Unlisten } from "../../ipc/client";
 import { ASSISTANTS_CHANGED } from "../AssistantPrompt";
 import { useLibrary } from "../library";
-import { useUiLanguage, type UiLanguage } from "../theme";
+import { localeFor, useUiLanguage, type UiLanguage } from "../theme";
 import { CopyButton } from "./Reader";
 
 export type AssistantId = "claude-code" | "codex" | "cursor" | "claude-desktop" | "vscode" | "more";
@@ -74,7 +74,7 @@ export function connectMessage(result: ConnectResult | null | undefined, copy: C
   if (text) {
     return text;
   }
-  return copy === catalogs.el ? null : result.message;
+  return copy === catalogs.en ? result.message : null;
 }
 
 /** "Show what will change": how Connect reaches the assistant, from the core's method id. */
@@ -121,7 +121,7 @@ export function logTime(at: string, language: UiLanguage): string {
   if (Number.isNaN(date.getTime())) {
     return at;
   }
-  return date.toLocaleString(language === "el" ? "el-GR" : "en-GB", { dateStyle: "medium", timeStyle: "short" });
+  return date.toLocaleString(localeFor(language), { dateStyle: "medium", timeStyle: "short" });
 }
 
 /** Detection rows use the core's ids; Phase 1 called Claude Code "claude". */

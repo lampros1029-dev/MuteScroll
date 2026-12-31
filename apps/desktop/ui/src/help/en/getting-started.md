@@ -2,7 +2,7 @@
 
 MuteScroll Desktop asks questions about the transcripts on this PC. Every answer shows where it was said.
 
-1. Choose English or Ελληνικά, then Start. By starting, you accept the MuteScroll Desktop license.
+1. Choose your language, then Start. By starting, you accept the MuteScroll Desktop license.
 2. Add transcripts from this PC, paste text, or try the sample library.
 3. Search finds the moment a word was said. Results show the timestamp.
 4. Ask a question. Quoted lines open at that second.

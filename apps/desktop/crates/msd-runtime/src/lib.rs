@@ -26,9 +26,9 @@ pub mod supervisor;
 
 pub use memory::can_load;
 pub use models::{
-    benchmark_running, gpu_denied, list_devices, running_pids, set_chat_enabled,
-    set_gpu_deny_check, shutdown, start_models, start_models_in, start_models_with, status,
-    tier_choice, GpuDenyCheck,
+    announce_start, benchmark_running, chat_expected, gpu_denied, is_started, list_devices,
+    running_pids, set_chat_enabled, set_gpu_deny_check, shutdown, start_models, start_models_in,
+    start_models_with, status, tier_choice, GpuDenyCheck,
 };
 pub use supervisor::{
     force_cpu_after_gpu_crashes, restart_backoff_secs, search_only_after_cpu_crashes, ChatBackend,

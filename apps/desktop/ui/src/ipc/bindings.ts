@@ -5,6 +5,7 @@
  * Rust lanes add as they fill command bodies; `adapters.ts` reads every result
  * defensively so the UI keeps working while those bodies change.
  */
+import type { Language } from "../languages";
 
 export type NotImplemented = { command: string };
 
@@ -202,7 +203,7 @@ export type ChatDone = {
   sources?: Citation[];
   /** Source numbers the answer cites, in order of first use. */
   cited?: number[];
-  /** `en` or `el`: the language the answer is written in. */
+  /** Code of the language the answer is written in (`en`, `el`, `es`, …). */
   language?: string | null;
   /** Answer model name, when a model wrote the text. */
   model?: string | null;
@@ -244,7 +245,7 @@ export type ChatbotProfile = {
   description: string;
   voice: ChatbotVoice;
   instructions: string;
-  language: "auto" | "en" | "el";
+  language: "auto" | Language;
   length: "short" | "normal" | "detailed";
   strictness: "strict" | "balanced";
   starters: string[];
@@ -332,7 +333,7 @@ export type DiagReport = {
 export type Settings = {
   theme: "system" | "light" | "dark";
   model: "starter" | "larger";
-  language?: "en" | "el";
+  language?: Language;
   advanced?: boolean;
   proxy_mode?: "system" | "none" | "manual";
   proxy_url?: string | null;
@@ -440,6 +441,8 @@ export type CommandName = (typeof COMMANDS)[number];
  */
 export type ChatModelStatus = {
   ready: boolean;
+  /** The app has just started: a question waits for the model, if one is installed. */
+  starting: boolean;
   model: string | null;
   label: string | null;
   context_tokens: number | null;

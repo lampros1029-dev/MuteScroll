@@ -1,0 +1,43 @@
+; MuteScroll Desktop installer strings, German (lane L7 `package`).
+; Tauri's own keys (tauri-bundler 2.13.1 languages/English.nsh) plus MSD keys.
+; UTF-8 without BOM: tauri-bundler copies this file and adds the BOM makensis needs.
+
+LangString addOrReinstall ${LANG_GERMAN} "Komponenten hinzufügen oder neu installieren"
+LangString alreadyInstalled ${LANG_GERMAN} "Bereits installiert"
+LangString alreadyInstalledLong ${LANG_GERMAN} "${PRODUCTNAME} ${VERSION} ist bereits installiert. Wähle, was du tun möchtest, und klick auf „Weiter“."
+LangString appRunning ${LANG_GERMAN} "{{product_name}} ist geöffnet. Schließe es und versuch es noch einmal."
+LangString noPermissionToCloseApp ${LANG_GERMAN} "Die Berechtigungen reichen nicht aus, um {{product_name}} zu schließen. Schließe es selbst und versuch es noch einmal."
+LangString appRunningOkKill ${LANG_GERMAN} "{{product_name}} ist geöffnet.$\nKlick auf „OK“, um es zu schließen."
+LangString chooseMaintenanceOption ${LANG_GERMAN} "Wähle, was du tun möchtest."
+LangString chooseHowToInstall ${LANG_GERMAN} "Wähle, wie du ${PRODUCTNAME} installieren möchtest."
+LangString createDesktop ${LANG_GERMAN} "Desktopverknüpfung erstellen"
+LangString dontUninstall ${LANG_GERMAN} "Nicht deinstallieren"
+LangString dontUninstallDowngrade ${LANG_GERMAN} "Nicht deinstallieren (bei einer älteren Version nicht möglich)"
+LangString failedToKillApp ${LANG_GERMAN} "{{product_name}} wurde nicht geschlossen. Schließe es selbst und versuch es noch einmal."
+LangString installingWebview2 ${LANG_GERMAN} "WebView2 wird installiert ..."
+LangString newerVersionInstalled ${LANG_GERMAN} "Eine neuere Version von ${PRODUCTNAME} ist bereits installiert. Eine ältere Version zu installieren, wird nicht empfohlen. Wenn du sie trotzdem brauchst, deinstalliere zuerst die aktuelle Version. Wähle, was du tun möchtest, und klick auf „Weiter“."
+LangString older ${LANG_GERMAN} "ältere"
+LangString olderOrUnknownVersionInstalled ${LANG_GERMAN} "Auf diesem PC ist eine $ExistingVersionKind Version von ${PRODUCTNAME} installiert. Am besten deinstallierst du sie vor der Installation. Wähle, was du tun möchtest, und klick auf „Weiter“."
+LangString silentDowngrades ${LANG_GERMAN} "Dieses Installationsprogramm installiert keine ältere Version, deshalb wird die stille Installation abgebrochen. Nutze das Installationsprogramm mit grafischer Oberfläche.$\n"
+LangString unableToUninstall ${LANG_GERMAN} "Das Deinstallieren hat nicht geklappt."
+LangString uninstallApp ${LANG_GERMAN} "${PRODUCTNAME} deinstallieren"
+LangString uninstallBeforeInstalling ${LANG_GERMAN} "Vor der Installation deinstallieren"
+LangString unknown ${LANG_GERMAN} "unbekannte"
+LangString webview2AbortError ${LANG_GERMAN} "WebView2 konnte nicht installiert werden. Die App funktioniert nicht ohne WebView2. Starte das Installationsprogramm neu."
+LangString webview2DownloadError ${LANG_GERMAN} "Fehler: WebView2 konnte nicht heruntergeladen werden - $Webview2DownloadResult"
+LangString webview2DownloadSuccess ${LANG_GERMAN} "WebView2 wurde heruntergeladen"
+LangString webview2Downloading ${LANG_GERMAN} "WebView2 wird heruntergeladen ..."
+LangString webview2InstallError ${LANG_GERMAN} "Fehler: Die Installation von WebView2 ist mit Code $Webview2InstallExitCode fehlgeschlagen"
+LangString webview2InstallSuccess ${LANG_GERMAN} "WebView2 wurde installiert"
+LangString deleteAppData ${LANG_GERMAN} "Auch Bibliotheken und heruntergeladene Modelle löschen ($MsdDataSize)"
+
+; MSD keys
+LangString msdNeeds64Bit ${LANG_GERMAN} "MuteScroll Desktop braucht ein 64-Bit-Windows. Mehr dazu: https://mutescroll.xyz/desktop"
+LangString msdElevated ${LANG_GERMAN} "Dieses Installationsprogramm läuft als Administrator. MuteScroll Desktop wird für ein einzelnes Windows-Konto installiert und könnte so im Profil des Administrators landen.$\n$\nInstallationsprogramm mit deinem eigenen Konto neu starten? (empfohlen)"
+LangString msdDiskFull ${LANG_GERMAN} "MuteScroll Desktop braucht mindestens 300 MB freien Platz auf diesem Laufwerk. Schaffe Platz und starte das Installationsprogramm dann noch einmal."
+; hooks.nsh deletes this shortcut by its name in every language.
+!define MSD_SAFEMODE_DE "MuteScroll Desktop (abgesicherter Modus)"
+LangString msdSafeModeShortcut ${LANG_GERMAN} "${MSD_SAFEMODE_DE}"
+LangString msdUnregisterAssistants ${LANG_GERMAN} "MuteScroll Desktop wird aus deinen Assistenten entfernt"
+LangString msdAppRunning ${LANG_GERMAN} "MuteScroll Desktop ist geöffnet. Klick auf „OK“, um es zu schließen und fortzufahren."
+LangString msdDecimalSep ${LANG_GERMAN} ","

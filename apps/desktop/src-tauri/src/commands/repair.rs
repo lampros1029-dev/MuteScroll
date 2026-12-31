@@ -14,6 +14,7 @@
 //! - `repair_reinstall_previous`: run the previous version's installer the updater kept, with
 //!   the catalog as it was before the update; without one, open the releases page.
 
+use msd_types::texts::fill;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -22,16 +23,9 @@ use msd_components::RUNTIME_ID;
 use msd_types::paths;
 
 use crate::commands::components::{manager, restart_runtime};
-use crate::setup::{change_saved_settings, current_settings, data_root, engine, AppSettings};
-
-/// English or Greek, following the app's language setting.
-fn tr(en: &str, el: &str) -> String {
-    if current_settings().language == "el" {
-        el.to_string()
-    } else {
-        en.to_string()
-    }
-}
+use crate::setup::{
+    change_saved_settings, current_settings, data_root, engine, ui_texts, AppSettings,
+};
 
 #[tauri::command(async)]
 pub fn repair_verify() -> Result<bool, String> {
@@ -42,11 +36,10 @@ pub fn repair_verify() -> Result<bool, String> {
             .iter()
             .filter_map(|id| components.get(id).ok().and_then(|row| row.name))
             .collect();
-        return Err(tr(
-            "These files were damaged and were removed: {names}. Download them again under Components.",
-            "Αυτά τα αρχεία είχαν φθαρεί και αφαιρέθηκαν: {names}. Κατέβασέ τα ξανά από τα Στοιχεία.",
-        )
-        .replace("{names}", &names.join(", ")));
+        return Err(fill(
+            ui_texts().repair_damaged,
+            &[("names", &names.join(", "))],
+        ));
     }
     if let Some(exe) = components.ready_path(RUNTIME_ID) {
         runtime_runs(&exe)?;
@@ -70,18 +63,13 @@ pub fn runtime_runs(exe: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(msd_runtime::job::creation_flags(false));
     }
-    let blocked = tr(
-        "Windows blocked the answer engine. Search and assistants keep working.",
-        "Τα Windows μπλόκαραν τη μηχανή απαντήσεων. Η αναζήτηση και οι βοηθοί συνεχίζουν να λειτουργούν.",
-    );
+    let own = ui_texts();
+    let blocked = own.engine_blocked;
     // A missing DLL must come back as an exit code, never as a Windows "System Error" dialog.
     let mut child =
         msd_runtime::job::quiet_spawn(|| cmd.spawn()).map_err(|e| match e.raw_os_error() {
-            Some(2) | Some(3) => tr(
-                "The answer engine is missing. Download it again under Components.",
-                "Η μηχανή απαντήσεων λείπει. Κατέβασέ την ξανά από τα Στοιχεία.",
-            ),
-            _ => blocked.clone(),
+            Some(2) | Some(3) => own.engine_missing,
+            _ => blocked,
         })?;
     let _ = msd_runtime::job::adopt(&child);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -89,26 +77,18 @@ pub fn runtime_runs(exe: &Path) -> Result<(), String> {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
-                return Err(match status.code().map(|c| c as u32) {
-                    Some(0xC000_0135) => tr(
-                        "The answer engine is missing a Windows component (the Microsoft Visual C++ runtime). Reinstall MuteScroll Desktop, or install the Microsoft Visual C++ Redistributable (x64).",
-                        "Στη μηχανή απαντήσεων λείπει ένα στοιχείο των Windows (το Microsoft Visual C++ runtime). Εγκατάστησε ξανά το MuteScroll Desktop ή εγκατάστησε το Microsoft Visual C++ Redistributable (x64).",
-                    ),
-                    Some(0xC000_0022) => blocked.clone(),
-                    _ => tr(
-                        "The answer engine did not start. Download it again under Components.",
-                        "Η μηχανή απαντήσεων δεν ξεκίνησε. Κατέβασέ την ξανά από τα Στοιχεία.",
-                    ),
-                })
+                let text = match status.code().map(|c| c as u32) {
+                    Some(0xC000_0135) => own.engine_needs_runtime,
+                    Some(0xC000_0022) => blocked,
+                    _ => own.engine_not_started,
+                };
+                return Err(text.to_string());
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(tr(
-                    "The answer engine did not answer in time.",
-                    "Η μηχανή απαντήσεων δεν απάντησε εγκαίρως.",
-                ));
+                return Err(own.engine_no_answer.to_string());
             }
         }
     }
@@ -116,12 +96,7 @@ pub fn runtime_runs(exe: &Path) -> Result<(), String> {
 
 #[tauri::command(async)]
 pub fn repair_rebuild_index() -> Result<bool, String> {
-    let guard = engine().lock().map_err(|_| {
-        tr(
-            "The library is busy. Try again.",
-            "Η βιβλιοθήκη είναι απασχολημένη. Δοκίμασε ξανά.",
-        )
-    })?;
+    let guard = engine().lock().map_err(|_| ui_texts().library_busy)?;
     guard.rebuild_from_sources()?;
     Ok(true)
 }
@@ -139,10 +114,7 @@ pub fn repair_restore_backup(file: Option<String>) -> Result<bool, String> {
 /// Backups are made on the Libraries screen ("Back up my libraries"); Settings has no Backup
 /// section.
 pub fn no_backup_text() -> String {
-    tr(
-        "No backup was found. Make one in Libraries with \"Back up my libraries\".",
-        "Δεν βρέθηκε αντίγραφο ασφαλείας. Φτιάξε ένα από τις Βιβλιοθήκες με «Αντίγραφο ασφαλείας των βιβλιοθηκών μου».",
-    )
+    ui_texts().no_backup.to_string()
 }
 
 /// The newest `.zip` in the chosen backup folder or `DATA_ROOT\backups`.
@@ -172,6 +144,8 @@ pub fn repair_reset_settings() -> Result<bool, String> {
     let next = change_saved_settings(|current| {
         let current = current.clone();
         Ok(AppSettings {
+            // Whoever reads the app in German goes on reading it in German.
+            language: current.language,
             models_dir: current.models_dir,
             backup_schedule: current.backup_schedule,
             backup_folder: current.backup_folder,
@@ -198,7 +172,7 @@ pub fn repair_safe_mode() -> Result<bool, String> {
     Ok(true)
 }
 
-/// Outcome of the newer Repair actions. `kind` is a stable id the UI turns into English or Greek.
+/// Outcome of the newer Repair actions. `kind` is a stable id the UI has a sentence for.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct RepairOutcome {
     pub ok: bool,
@@ -240,7 +214,7 @@ impl RepairOutcome {
     }
 }
 
-/// Every `kind` the Repair actions return (the UI has English and Greek text for each).
+/// Every `kind` the Repair actions return (the UI has a sentence for each).
 pub const REPAIR_KINDS: &[&str] = &[
     "busy_answer",
     "busy_download",
@@ -351,10 +325,7 @@ pub fn repair_move_data(
         None => {
             use tauri::Manager;
             use tauri_plugin_dialog::DialogExt;
-            let title = tr(
-                "Choose an empty folder for your MuteScroll Desktop data",
-                "Διάλεξε έναν άδειο φάκελο για τα δεδομένα του MuteScroll Desktop",
-            );
+            let title = ui_texts().choose_data_folder;
             let mut dialog = app.dialog().file().set_title(title);
             if let Some(window) = app.get_webview_window(crate::setup::MAIN_WINDOW) {
                 dialog = dialog.set_parent(&window);

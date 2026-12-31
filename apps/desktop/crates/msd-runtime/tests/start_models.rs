@@ -151,8 +151,15 @@ fn start_models_publishes_both_slots_and_shutdown_cleans_up() {
     let components = root.join("components");
 
     // Nothing on disk yet: the runtime starts, publishes nothing, and says why.
+    assert!(!msd_runtime::chat_expected());
+    msd_runtime::announce_start();
+    assert!(msd_runtime::chat_expected());
     msd_runtime::start_models_with(&root, &components, fake_manifest()).unwrap();
     std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !msd_runtime::chat_expected(),
+        "nobody waits for a model that is not on this PC"
+    );
     assert!(models().embedder().is_none() && models().chat().is_none());
     assert!(msd_runtime::running_pids().is_empty());
     let waiting = msd_runtime::status();
@@ -167,6 +174,7 @@ fn start_models_publishes_both_slots_and_shutdown_cleans_up() {
 
     // Verified files appear (a download finished): the running runtime picks them up by itself.
     install_fake_components(&components);
+    msd_runtime::announce_start();
     let deadline = Instant::now() + Duration::from_secs(90);
     while models().embedder().is_none() || models().chat().is_none() {
         assert!(
@@ -189,6 +197,8 @@ fn start_models_publishes_both_slots_and_shutdown_cleans_up() {
     assert_eq!(embedder.embed_documents(&docs).unwrap().len(), 2);
 
     let chat = models().chat().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!msd_runtime::chat_expected(), "it is here");
     assert_eq!(chat.model_id(), "Fake-Chat");
     assert!(chat.context_tokens() >= 4096);
     let messages = [ChatMessage {

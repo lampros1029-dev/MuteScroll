@@ -3,6 +3,7 @@
 //! Instructions are style notes. They are placed after the grounding rules and can never turn
 //! the refusal, citation or number rules off (the refusal path does not even call the model).
 
+use msd_types::texts::{fill, texts};
 use serde::{Deserialize, Serialize};
 
 use crate::lang::Lang;
@@ -111,7 +112,9 @@ impl Profile {
             &["neutral", "coach", "teacher", "researcher"],
             "neutral",
         );
-        self.language = pick(&self.language, &["auto", "en", "el"], "auto");
+        self.language = Lang::from_code(&self.language)
+            .map_or("auto", Lang::code)
+            .into();
         self.length = pick(&self.length, &["short", "normal", "detailed"], "normal");
         self.strictness = pick(&self.strictness, &["strict", "balanced"], "balanced");
         self.instructions = clean_instructions(&self.instructions);
@@ -183,10 +186,7 @@ pub fn starters_from_titles(titles: &[String], lang: Lang) -> Vec<String> {
         .map(|t| clean_line(t, 80))
         .filter(|t| !t.is_empty())
     {
-        let question = match lang {
-            Lang::En => format!("What are the main points of «{title}»?"),
-            Lang::El => format!("Ποια είναι τα κύρια σημεία του «{title}»;"),
-        };
+        let question = fill(texts(lang).starter_main_points, &[("title", &title)]);
         if !out.contains(&question) {
             out.push(question);
         }

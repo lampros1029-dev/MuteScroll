@@ -5,8 +5,8 @@
  * Each transcript is one document. A word scores by BM25-style weight: how
  * often it appears in a transcript (saturated, k1 = 1.2) times how rare it is
  * across transcripts (IDF), summed over the transcripts. Words said more than
- * once rank first. Very short words, numbers and common English and Greek
- * words are left out. The shown form is the one people wrote most often.
+ * once rank first. Very short words, numbers and the common words of the six UI
+ * languages are left out. The shown form is the one people wrote most often.
  */
 
 const K1 = 1.2;
@@ -34,6 +34,46 @@ const STOP_EL = new Set(
 τωρα υπαρχει ωστε αυτεσ εδω λοιπον ακομα ακομη απλα πραγμα πραγματα ομιλητησ μηπωσ`.split(/\s+/),
 );
 
+/** Spanish, German, French and Portuguese stop words of four letters or more, in folded form (no accents). */
+const STOP_ES = new Set(
+  `ademas ahora algo alguien algun alguna algunos alli antes aqui asi aunque bien bueno cada como creo
+cual cuando cuanto cosa cosas decir desde despues donde dice digo ella ellas ellos entonces entre
+eran eres esas esos esta estaba estan estar estas este esto estos estoy fueron gracias hace hacer haces
+hacia hasta haya hola igual luego mejor menos mientras mismo misma mucha mucho muchos nada nadie
+nosotros nuestra nuestro nunca otra otras otro otros para pero poco porque primero puede pueden puedo
+pues quien quiere quiero sabes sera siempre sido sino sobre solo somos tambien tampoco tanto tener
+tenemos tiene tienen tengo toda todas todavia todo todos usted ustedes vamos verdad veces unos unas`.split(/\s+/),
+);
+const STOP_DE = new Set(
+  `aber alle allem allen alles also andere anderen auch beim bitte danke dann daran darauf dass davon
+dazu deine deinen denn deshalb diese diesem diesen dieser dieses doch dort durch eben eigentlich eine
+einem einen einer eines einfach einmal etwas euch euer fast ganz geht genau gesagt gibt habe haben
+hallo hatte hatten heute hier ihnen ihre ihrem ihren immer irgendwie jede jeden jeder jedes jetzt kann
+kannst kein keine keinen konnen konnte machen macht mehr mein meine meinen mich muss mussen nach nachher
+naturlich nicht nichts noch oder ohne sagen schon sehr sein seine seinen sich sicher sind soll sollte
+sondern sonst uber unser unsere unter viel viele vielen vielleicht vom wann warum weil weiter welche
+wenn werden wieder will wird wirklich wissen wurde wurden ziemlich zwischen zwar`.split(/\s+/),
+);
+const STOP_FR = new Set(
+  `ainsi alors apres assez aucun aucune aussi autre autres avant avec avez avoir avons beaucoup bien
+bonjour cela celle celui ceux chaque chez chose choses comme comment dans deja depuis derriere dire
+dois donc dont elle elles encore entre etaient etait etant etes etre faire fait faites faut fois font
+genre ici jamais juste leur leurs lorsque maintenant mais meme memes merci mieux moins notre nous
+parce parfois parle pendant personne petit peut peuvent peux plus plutot pour pourquoi pouvez premier
+quand quel quelle quelque quelques quoi rien sans sera sinon soit sommes sont sous souvent suis tous
+tout toute toutes toujours tres trop vais vers voila voir vont votre vous vraiment`.split(/\s+/),
+);
+const STOP_PT = new Set(
+  `agora ainda alem algo alguem algum alguma alguns antes aqui aquela aquele aquilo assim cada coisa
+coisas como comigo conosco dela dele deles depois desde dessa desse desta deste disse disso dizer
+durante elas eles entao entre eram essa essas esse esses esta estamos estao estar estas estava este
+estes estou fala falar fazer faco foram gente hoje isso isto ja mais mas melhor menos mesma mesmo
+minha muita muitas muito muitos nada nenhum nessa nesse nossa nosso nunca obrigada obrigado onde outra
+outras outro outros para pela pelo pode podem porque pouco pouca pois posso primeiro qual qualquer
+quando quanto quem quer quero sabe seja sempre sendo sera seria seus sobre somente somos sua suas
+tambem tanto temos tenho teve tinha toda todas todo todos tudo uma umas vamos vezes voce voces`.split(/\s+/),
+);
+
 /** Lower case, accents removed, final sigma folded: the app's normalizer in short. */
 export function foldWord(word: string): string {
   return word
@@ -52,8 +92,10 @@ export function wordsOf(text: string): string[] {
   return cleaned.match(/[\p{L}][\p{L}\p{M}'’-]*[\p{L}\p{M}]|[\p{L}]/gu) ?? [];
 }
 
+const STOP_WORDS = [STOP_EN, STOP_EL, STOP_ES, STOP_DE, STOP_FR, STOP_PT];
+
 function stop(folded: string): boolean {
-  return STOP_EN.has(folded) || STOP_EL.has(folded);
+  return STOP_WORDS.some((words) => words.has(folded));
 }
 
 /**

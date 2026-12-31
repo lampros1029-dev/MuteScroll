@@ -339,6 +339,10 @@ LangString choowHowToInstall 0 ""
 ; MSD: EULA text per installer language, UTF-8 with BOM (scripts/release/prepare-bundle.mjs)
 LicenseLangString MsdEulaFile ${LANG_ENGLISH} "${TAURIDIR}\..\installer\license\eula.en.txt"
 LicenseLangString MsdEulaFile ${LANG_GREEK} "${TAURIDIR}\..\installer\license\eula.el.txt"
+LicenseLangString MsdEulaFile ${LANG_SPANISH} "${TAURIDIR}\..\installer\license\eula.es.txt"
+LicenseLangString MsdEulaFile ${LANG_GERMAN} "${TAURIDIR}\..\installer\license\eula.de.txt"
+LicenseLangString MsdEulaFile ${LANG_FRENCH} "${TAURIDIR}\..\installer\license\eula.fr.txt"
+LicenseLangString MsdEulaFile ${LANG_PORTUGUESEBR} "${TAURIDIR}\..\installer\license\eula.pt.txt"
 
 Function .onInit
   ${GetParameters} $InstallerArgs

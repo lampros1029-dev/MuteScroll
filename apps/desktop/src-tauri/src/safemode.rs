@@ -1,6 +1,9 @@
 //! Safe mode: no GPU, no chat autoload, no background embedding, no update install.
 //! MCP stays available. Entered by `--safe-mode`, or after two failed starts in the last three.
 
+use msd_types::texts::texts;
+use msd_types::Lang;
+
 /// Process environment flag read by the runtime (L2) and the engine before loading models.
 pub const SAFE_MODE_ENV: &str = "MSD_SAFE_MODE";
 
@@ -9,11 +12,7 @@ pub fn requested(args: &[String]) -> bool {
 }
 
 pub fn banner(language: &str) -> &'static str {
-    if language == "el" {
-        msd_diag::safemode::safe_mode_banner_el()
-    } else {
-        msd_diag::safe_mode_banner()
-    }
+    texts(Lang::of(language)).safe_mode
 }
 
 #[cfg(test)]

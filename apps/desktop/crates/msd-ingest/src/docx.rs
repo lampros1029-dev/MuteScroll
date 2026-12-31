@@ -5,11 +5,13 @@
 
 use msd_types::CanonicalTranscript;
 
+use crate::markdown::plain_head;
 use crate::txt::parse_txt;
 use crate::untimed::parse_untimed;
 
 const MAX_UNCOMPRESSED: usize = 100 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1_000;
+const MAX_HEADING_CHARS: usize = 120;
 
 /// Cheap check: a zip directory that names `word/document.xml`. Nothing is inflated here.
 pub fn looks_like_docx(bytes: &[u8]) -> bool {
@@ -33,15 +35,25 @@ pub fn parse_docx(file_name: &str, bytes: &[u8]) -> Result<CanonicalTranscript, 
         .find(|item| item.bold)
         .map(|item| item.text.clone())
         .filter(|text| !text.is_empty());
-    let body = paragraphs
-        .iter()
-        .map(|item| item.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let join = |items: &[Paragraph], between: &str| {
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        texts.join(between)
+    };
+    let body = join(&paragraphs, "\n");
     let mut transcript = if crate::txt::looks_like_txt(&body) {
         parse_txt(file_name, &body)
     } else {
-        parse_untimed(file_name, &body)
+        // A short bold first paragraph is the title, not words that were said. With the facts
+        // below it, the reader takes both lines off itself.
+        let first = &paragraphs[0];
+        let heading = first.bold
+            && first.text.chars().count() <= MAX_HEADING_CHARS
+            && paragraphs.len() > 1
+            && plain_head(&body).is_none();
+        parse_untimed(
+            file_name,
+            &join(&paragraphs[usize::from(heading)..], "\n\n"),
+        )
     };
     if let Some(title) = title {
         transcript.title = title;

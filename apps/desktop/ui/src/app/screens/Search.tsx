@@ -10,10 +10,11 @@ import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Switch } from "@astryxdesign/core/Switch";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { plural, useCopy, type Copy } from "../../copy";
+import { plural, useCopy, useLanguage, type Copy } from "../../copy";
 import type { SearchHit, SearchResponse } from "../../ipc/bindings";
 import { sourceLink, toSearchResponse } from "../../ipc/adapters";
 import { invokeCommand } from "../../ipc/client";
+import { languageLabel } from "../../languages";
 import { useLibrary } from "../library";
 import { citedPassage, CopyButton, OpenSourceButton } from "./Reader";
 
@@ -102,6 +103,7 @@ export function confidenceLabel(confidence: string, copy: Copy): string {
 
 export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: SearchProps) {
   const copy = useCopy();
+  const uiLanguage = useLanguage();
   const { hasTranscripts, libraries, transcripts, titleOf } = useLibrary();
   const [query, setQuery] = useState(initialQuery);
   const [library, setLibrary] = useState<string>(initialLibrary ?? ALL);
@@ -211,9 +213,11 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
           <ListItem
             key={hit.id}
             label={<Text>{hit.text}</Text>}
-            description={lab ? `${hitLine(hit, copy, title)} · ${labDetails(hit, copy)}` : hitLine(hit, copy, title)}
+            // An element, not a string: Astryx cuts a string description after one line.
+            description={<>{lab ? `${hitLine(hit, copy, title)} · ${labDetails(hit, copy)}` : hitLine(hit, copy, title)}</>}
             endContent={
-              <HStack gap={2} wrap="wrap">
+              // Capped, so long button labels take a second row and not the passage's room.
+              <HStack gap={2} wrap="wrap" hAlign="end" maxWidth="24rem">
                 <Button
                   label={timed ? `${copy.openAt} ${hit.timestamp}` : copy.readerShowLine}
                   variant="secondary"
@@ -235,10 +239,7 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
   ];
   const languageOptions = [
     { value: ALL, label: copy.searchAllLanguages },
-    ...languages.map((code) => ({
-      value: code,
-      label: code === "el" ? copy.onboardingGreek : code === "en" ? copy.onboardingEnglish : code,
-    })),
+    ...languages.map((code) => ({ value: code, label: languageLabel(code, uiLanguage) })),
   ];
 
   return (

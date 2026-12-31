@@ -5,7 +5,7 @@
 //                                       checked against resources/components.toml) or a folder
 //   <stage>/bin/mutescroll-desktop-mcp-x86_64-pc-windows-msvc.exe   the MCP bridge (externalBin)
 //   <stage>/tauri.release.json          the overlay: runtime + notices resources, externalBin
-// and refreshes installer/license/eula.{en,el}.txt from resources/legal/eula.{en,el}.md.
+// and refreshes installer/license/eula.<lang>.txt from resources/legal/eula.<lang>.md.
 //
 // Usage (from apps/desktop):
 //   node scripts/release/prepare-bundle.mjs --stage <dir> --target-dir <cargo target dir>
@@ -32,6 +32,7 @@ import { fileURLToPath } from "node:url";
 import {
   BRIDGE_STEM,
   DESKTOP_DIR,
+  INSTALLER_LANGUAGES,
   TARGET_TRIPLE,
   buildOverlay,
   findFolderWith,
@@ -46,7 +47,7 @@ import { compareVersions, peFileVersion, peLinkerVersion, vcRuntimeFloor } from 
 
 export function writeInstallerLicenses(desktopDir = DESKTOP_DIR) {
   const written = [];
-  for (const lang of ["en", "el"]) {
+  for (const { code: lang } of INSTALLER_LANGUAGES) {
     const md = path.join(desktopDir, "resources", "legal", `eula.${lang}.md`);
     const txt = path.join(desktopDir, "installer", "license", `eula.${lang}.txt`);
     const next = markdownToInstallerText(readFileSync(md, "utf8"));

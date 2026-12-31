@@ -1,5 +1,7 @@
 //! Caption noise stripped from index text only. Display text is never altered.
 
+use crate::words;
+
 /// Language-tagged noise tokens from plan section 3.3.
 pub const NOISE_TOKENS: &[&str] = &[
     "[music]",
@@ -8,6 +10,16 @@ pub const NOISE_TOKENS: &[&str] = &[
     "[μουσικη]",
     "[χειροκροτηματα]",
     "[γελια]",
+    "[musica]",
+    "[aplausos]",
+    "[risas]",
+    "[risos]",
+    "[musik]",
+    "[applaus]",
+    "[gelachter]",
+    "[musique]",
+    "[applaudissements]",
+    "[rires]",
     "♪",
     "♫",
     ">>",
@@ -151,12 +163,70 @@ pub const STOPWORDS_EL: &[&str] = &[
     "υπο",
 ];
 
+/// The function words of a language; `None` for one without a list here.
+pub fn stopwords(language: &str) -> Option<&'static [&'static str]> {
+    Some(match language {
+        "en" => STOPWORDS_EN,
+        "el" => STOPWORDS_EL,
+        "es" => words::STOPWORDS_ES,
+        "de" => words::STOPWORDS_DE,
+        "fr" => words::STOPWORDS_FR,
+        "pt" => words::STOPWORDS_PT,
+        _ => return None,
+    })
+}
+
+/// Without a known language, a word counts as a function word when it is one in English or Greek
+/// (not in the others: "war" and "die" are words an English question can be about).
 pub fn is_stopword(token: &str, language: Option<&str>) -> bool {
-    match language {
-        Some("el") => STOPWORDS_EL.contains(&token),
-        Some("en") => STOPWORDS_EN.contains(&token),
-        _ => STOPWORDS_EN.contains(&token) || STOPWORDS_EL.contains(&token),
+    match language.and_then(stopwords) {
+        Some(list) => list.contains(&token),
+        None => STOPWORDS_EN.contains(&token) || STOPWORDS_EL.contains(&token),
     }
+}
+
+/// Words that point back to the question before ("it", "αυτό", "eso"), folded. A language's plain
+/// article ("das", "die") is not one of them, though it can mean "that".
+pub fn refers_back(word: &str, language: Option<&str>) -> bool {
+    let list: &[&str] = match language {
+        Some("es") => &[
+            "eso", "esto", "esos", "esas", "estos", "ello", "ellos", "ellas", "ella", "aquello",
+            "ahi", "alli",
+        ],
+        Some("de") => &[
+            "dies", "dieses", "diese", "jenes", "ihnen", "ihn", "davon", "damit", "dazu",
+            "daruber", "dafur", "dasselbe", "dort",
+        ],
+        Some("fr") => &[
+            "ca", "cela", "ceci", "ceux", "celles", "celui", "celle", "elle", "elles", "eux",
+        ],
+        Some("pt") => &[
+            "isso", "isto", "aquilo", "esses", "essas", "estes", "eles", "elas", "disso", "nisso",
+            "ali",
+        ],
+        _ => &[
+            "it",
+            "that",
+            "this",
+            "those",
+            "these",
+            "he",
+            "she",
+            "they",
+            "them",
+            "there",
+            "αυτο",
+            "αυτα",
+            "αυτοσ",
+            "αυτη",
+            "εκεινοσ",
+            "εκεινη",
+            "εκεινο",
+            "εκει",
+            "ιδιο",
+        ],
+    };
+    list.contains(&word)
 }
 
 /// Remove caption-noise markers from already-normalized index text.

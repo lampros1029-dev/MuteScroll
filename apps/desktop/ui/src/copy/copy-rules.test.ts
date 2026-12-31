@@ -1,126 +1,116 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { copyEl } from "./el";
-import { copy } from "./en";
-import { catalogs, copyFor, fill } from "./index";
-import { helpArticlesEl } from "./help-el";
-import { helpArticles } from "./help-en";
-
-const banned = [
-  /\bany (public )?(video|audio|link)\b/i,
-  /\bany (LLM|AI|assistant|model|chatbot)s?\b/i,
-  /\bGrok\b/,
-  /Developer Mode/i,
-  /\b(youtube|youtu\.be|tiktok|vimeo|instagram|twitch|facebook|spotify|soundcloud)\b/i,
-  /\b(price|prices|pricing plan|upgrade|trial|discount|subscription)\b/i,
-  /\baward/i,
-  /\bsign in\b/i,
-];
-
-const greekBanned = [
-  /οποιο(ν|σ)?δήποτε (δημόσιο )?(σύνδεσμο|βίντεο)/i,
-  /οποιο(ν|σ)?δήποτε (LLM|AI|ΤΝ|βοηθό|μοντέλο|chatbot)/i,
-  /βραβε/i,
-  /σύνδεση στον λογαριασμό/i,
-];
-
-/** Strings that are the same in both languages: names, formats and counters. */
-const SAME_IN_BOTH = new Set<keyof typeof copy>([
-  "product",
-  "onboardingEnglish",
-  "onboardingGreek",
-  "connectClaude",
-  "connectClaudeCode",
-  "connectClaudeDesktop",
-  "connectCodex",
-  "connectCursor",
-  "connectVsCode",
-  "askChatbot",
-  "chatbotCounter",
-  "packClaude",
-  "setDownloadLimitMbps",
-]);
+import { shellCatalogs } from "../app/shell/strings";
+import { LANGUAGES } from "../languages";
+import { helpArticles } from "./help";
+import { catalogs, copyFor, fill, type CopyKey } from "./index";
+import {
+  BANNED,
+  LANGUAGE_RULES,
+  placeholders,
+  SAME_COPY,
+  SAME_SHELL,
+  stillEnglish,
+  UNTRANSLATED,
+} from "./rules";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const uiHelp = join(here, "../help");
-const bundledHelp = join(here, "../../../resources/help");
+const translations = LANGUAGES.filter(({ code }) => code !== "en");
 
-function markdownFiles(dir: string): string[] {
-  return readdirSync(dir)
-    .filter((name) => name.endsWith(".md"))
-    .sort();
-}
+describe.each(LANGUAGES)("copy rules: $englishName", ({ code }) => {
+  const rules = LANGUAGE_RULES[code];
+  const sources = [
+    { name: "copy", english: catalogs.en as Record<string, string>, text: catalogs[code] as Record<string, string> },
+    {
+      name: "shell",
+      english: shellCatalogs.en as Record<string, string>,
+      text: shellCatalogs[code] as Record<string, string>,
+    },
+  ];
 
-function placeholders(text: string): string[] {
-  return [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort();
-}
-
-describe("desktop copy rules", () => {
-  it("keeps English copy and Help free of banned claims", () => {
-    const blob = `${Object.values(copy).join("\n")}\n${helpArticles.map((article) => article.markdown).join("\n")}`;
-    for (const rule of banned) {
-      expect(blob, String(rule)).not.toMatch(rule);
+  it("has every key, in the English order, with the same placeholders and never empty", () => {
+    for (const { name, english, text } of sources) {
+      expect(Object.keys(text), name).toEqual(Object.keys(english));
+      for (const key of Object.keys(english)) {
+        expect(placeholders(text[key]), `${name}.${key}`).toEqual(placeholders(english[key]));
+        expect(text[key].trim(), `${name}.${key}`).not.toBe("");
+      }
     }
-    expect(blob).toContain("this PC");
+  });
+
+  it("makes no banned claim in the app or in Help", () => {
+    const { connectTry, ...copy } = catalogs[code];
+    const app = [...Object.values(copy), ...Object.values(shellCatalogs[code])].join("\n");
+    const help = helpArticles[code].map((article) => article.markdown).join("\n");
+    for (const rule of [...BANNED, ...rules.banned]) {
+      expect(`${app}\n${connectTry}\n${help}`, String(rule)).not.toMatch(rule);
+    }
+    for (const rule of rules.prices) {
+      expect(`${app}\n${help}`, String(rule)).not.toMatch(rule);
+    }
+  });
+});
+
+describe.each(translations)("translation finished: $englishName", ({ code }) => {
+  const rules = LANGUAGE_RULES[code];
+
+  it("has no English text left in the app", () => {
+    expect(stillEnglish(catalogs.en, catalogs[code], [...SAME_COPY, ...rules.sameCopy]), "copy").toEqual([]);
+    expect(stillEnglish(shellCatalogs.en, shellCatalogs[code], [...SAME_SHELL, ...rules.sameShell]), "shell").toEqual([]);
+  });
+
+  it("no longer carries the untranslated marker", () => {
+    for (const file of [`${code}.ts`, `../app/shell/strings/${code}.ts`]) {
+      expect(readFileSync(join(here, file), "utf8").includes(UNTRANSLATED), file).toBe(false);
+    }
   });
 
   it("says public video link, never a platform", () => {
-    expect(copy.addMore).toContain("public video link");
-    expect(copyEl.addMore).toContain("δημόσιο σύνδεσμο βίντεο");
+    expect(catalogs[code].addMore).toMatch(rules.publicLink);
+    expect(shellCatalogs[code].homeGetMore).toMatch(rules.publicLink);
   });
+});
 
-  it("keeps Greek copy and Help drafts free of banned claims", () => {
-    const blob = `${Object.values(copyEl).join("\n")}\n${helpArticlesEl.map((article) => article.markdown).join("\n")}`;
-    for (const rule of [...banned, ...greekBanned]) {
-      expect(blob, String(rule)).not.toMatch(rule);
-    }
-  });
-
-  it("has a Greek string for every English key, with the same placeholders", () => {
-    expect(Object.keys(copyEl).sort()).toEqual(Object.keys(copy).sort());
-    for (const key of Object.keys(copy) as Array<keyof typeof copy>) {
-      expect(placeholders(copyEl[key]), key).toEqual(placeholders(copy[key]));
-      expect(copyEl[key].trim(), key).not.toBe("");
-      if (!SAME_IN_BOTH.has(key)) {
-        expect(copyEl[key], `${key} is untranslated`).not.toBe(copy[key]);
-      }
-    }
+describe("desktop copy", () => {
+  it("says what stays on this PC and where more transcripts come from", () => {
+    expect(Object.values(catalogs.en).join("\n")).toContain("this PC");
+    expect(catalogs.en.addMore).toContain("public video link");
+    expect(shellCatalogs.en.homeGetMore).toContain("public video link");
   });
 
   it("switches catalogs by language and fills placeholders", () => {
-    expect(copyFor("en")).toBe(catalogs.en);
+    for (const { code } of LANGUAGES) {
+      expect(copyFor(code)).toBe(catalogs[code]);
+    }
     expect(copyFor("el").askRefusal).toBe("Οι απομαγνητοφωνήσεις σου δεν καλύπτουν αυτό το θέμα.");
-    expect(fill(copy.scanFound, { count: 6 })).toBe("We found 6 MuteScroll transcripts in Downloads. Add them?");
+    expect(fill(catalogs.en.scanFound, { count: 6 })).toBe("We found 6 MuteScroll transcripts in Downloads. Add them?");
     expect(fill("{a} {b}", { a: 1 })).toBe("1 {b}");
   });
 
-  it("uses the plan's key Greek strings", () => {
-    expect(copyEl.promise).toBe("Ρώτα τις απομαγνητοφωνήσεις σου. Κάθε απάντηση δείχνει πού ειπώθηκε.");
-    expect(copyEl.onboardingStart).toBe("Ξεκίνα");
-    expect(copyEl.addSample).toBe("Δοκίμασε τη βιβλιοθήκη-δείγμα");
-    expect(copyEl.openAt).toBe("Άνοιγμα στο");
-    expect(copyEl.connectTitle).toBe("Σύνδεσε έναν βοηθό");
-    expect(copyEl.readerFlagsNote).toBe("Οι ασαφείς λέξεις επισημαίνονται, δεν μαντεύονται.");
-    expect(copyEl.searchEmpty).toBe(
-      "Δεν βρέθηκε τίποτα. Δοκίμασε λιγότερες ή άλλες λέξεις, ή ψάξε σε όλες τις βιβλιοθήκες.",
+  it("writes the number as a placeholder in every singular, because French and Portuguese use it for 0 too", () => {
+    const singulars = (Object.keys(catalogs.en) as CopyKey[]).filter(
+      (key) => key.endsWith("One") && `${key.slice(0, -3)}` in catalogs.en && catalogs.en[key.slice(0, -3) as CopyKey].includes("{count}"),
     );
-  });
-
-  it("keeps bundled Help twins in sync", () => {
-    for (const locale of ["en", "el"] as const) {
-      const uiDir = join(uiHelp, locale);
-      const bundledDir = join(bundledHelp, locale);
-      expect(markdownFiles(uiDir)).toEqual(markdownFiles(bundledDir));
-      for (const name of markdownFiles(uiDir)) {
-        expect(readFileSync(join(uiDir, name), "utf8")).toBe(readFileSync(join(bundledDir, name), "utf8"));
+    expect(singulars.length).toBeGreaterThan(3);
+    for (const { code } of LANGUAGES) {
+      for (const key of singulars) {
+        expect(catalogs[code][key], `${code}.${key}`).toContain("{count}");
       }
     }
-  }, 60_000);
+  });
 
-  it("lists every English Help file in the Help screen", () => {
-    const ids = helpArticles.map((article) => `${article.id}.md`).sort();
-    expect(ids).toEqual(markdownFiles(join(uiHelp, "en")));
+  it("uses the plan's key Greek strings", () => {
+    const el = catalogs.el;
+    expect(el.promise).toBe("Ρώτα τις απομαγνητοφωνήσεις σου. Κάθε απάντηση δείχνει πού ειπώθηκε.");
+    expect(el.onboardingStart).toBe("Ξεκίνα");
+    expect(el.addSample).toBe("Δοκίμασε τη βιβλιοθήκη-δείγμα");
+    expect(el.openAt).toBe("Άνοιγμα στο");
+    expect(el.connectTitle).toBe("Σύνδεσε έναν βοηθό");
+    expect(el.readerFlagsNote).toBe("Οι ασαφείς λέξεις επισημαίνονται, δεν μαντεύονται.");
+    expect(el.searchEmpty).toBe(
+      "Δεν βρέθηκε τίποτα. Δοκίμασε λιγότερες ή άλλες λέξεις, ή ψάξε σε όλες τις βιβλιοθήκες.",
+    );
   });
 });

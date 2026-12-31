@@ -91,6 +91,39 @@ test("an answer can be asked again or searched for instead", async ({ page }) =>
   await expect(page.getByRole("searchbox", { name: "Search transcripts" })).toHaveValue("What about pricing?");
 });
 
+test("the banner about a missing model comes when the start has settled", async ({ page }) => {
+  await open(page, { seed: { ms_mock_no_model: "1", ms_mock_starting: "1" } });
+  await loadSample(page);
+  await nav(page, "Ask");
+  await expect(page.getByRole("textbox", { name: "Ask about your transcripts" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Show downloads" })).toHaveCount(0);
+  await page.evaluate(() => window.localStorage.removeItem("ms_mock_starting"));
+  await expect(page.getByRole("button", { name: "Show downloads" })).toBeVisible({ timeout: 15_000 });
+});
+
+test("deleting all chats asks first", async ({ page }) => {
+  await open(page);
+  await loadSample(page);
+  await nav(page, "Ask");
+  const box = page.getByRole("textbox", { name: "Ask about your transcripts" });
+  await box.fill("What about pricing?");
+  await box.press("Enter");
+  await expect(page.getByRole("button", { name: "Ask again" })).toBeVisible();
+  const remove = page.getByRole("button", { name: "Delete all chats", exact: true });
+  const recent = page.getByRole("list", { name: "Recent questions" });
+  await remove.click();
+  const dialog = page.getByRole("alertdialog", { name: "Delete all chats?" });
+  await expect(dialog).toContainText("Backups keep their copy.");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(recent).toContainText("What about pricing?");
+  await remove.click();
+  await dialog.getByRole("button", { name: "Delete all chats" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(recent).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Ask again" })).toHaveCount(0);
+});
+
 test("offline mode: the panel says so and turns it off; downloads then move again", async ({ page }) => {
   await open(page, { seed: { ms_mock_settings: JSON.stringify({ offline: true, onboarded: true }) } });
   await nav(page, "Components");

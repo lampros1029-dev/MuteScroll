@@ -802,6 +802,8 @@ pub struct FeatureEntry {
     pub query_tokens: u32,
     /// The question is in another language than its closest passage.
     pub foreign: bool,
+    /// Passages the question was compared with.
+    pub passages: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -829,7 +831,8 @@ pub struct CandidateQuestion {
     pub query: String,
     pub category: String,
     pub answerable: bool,
-    /// Query language as the engine detected it.
+    /// The first language the engine read the question in: its own, or, when its words do not tell,
+    /// the most frequent of the library's (such a question is read in all of them).
     pub language: Option<String>,
     /// The query's distinct content stems (what term coverage counts).
     pub stems: Vec<String>,
@@ -920,6 +923,7 @@ pub fn candidates(
                     agree5: lists.features.agree5,
                     query_tokens: lists.features.query_tokens,
                     foreign: lists.features.foreign,
+                    passages: lists.features.passages,
                 },
                 search_mode: lists.search_mode,
                 keyword_partial: lists.keyword_partial,
@@ -1033,7 +1037,10 @@ pub fn markdown(reports: &[SystemReport], gold: &GoldSet) -> String {
         out.push_str("---|");
     }
     out.push('\n');
-    for lang in ["en", "el"] {
+    for lang in msd_types::Lang::ALL.map(msd_types::Lang::code) {
+        if !reports.iter().any(|r| r.by_language.contains_key(lang)) {
+            continue;
+        }
         out.push_str(&format!("| {lang} |"));
         for r in reports {
             let m = r.by_language.get(lang).cloned().unwrap_or_default();
@@ -1145,6 +1152,31 @@ mod tests {
             report.overall,
             baseline.overall
         );
+    }
+
+    /// The invented Spanish, German, French and Portuguese talks (`eval/languages`), by words
+    /// alone: the meaning search, which reads every language, only adds to this.
+    #[test]
+    fn keyword_engine_finds_answers_in_the_other_languages() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../eval/languages");
+        let held_out = root.with_file_name("languages-held-out.json");
+        let engine = FixtureEngine::build(&root, None, FloorParams::default()).unwrap();
+        let mut gold = load_gold(&root).unwrap();
+        // The held-out questions are for the final reading with the real search model: here only
+        // their files are checked, so that no choice is ever made on them.
+        let kept = load_gold_file(&held_out).unwrap();
+        for q in gold.questions.iter().chain(&kept.questions) {
+            for span in &q.gold {
+                assert!(root.join(&span.file).is_file(), "{}: {}", q.qid, span.file);
+            }
+        }
+        gold.questions.retain(|q| q.category != "cross_lingual");
+        let report = report("S1", "", &gold, &mut |q| engine.answer(q));
+        for (lang, own) in &report.by_language {
+            // Without the search model a question must share words with its passage.
+            assert!(own.recall_at_5 >= 0.5, "{lang}: {own:?}");
+        }
+        assert!(report.overall.refusal >= 0.5, "{:?}", report.overall);
     }
 
     #[test]

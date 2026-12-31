@@ -2,7 +2,7 @@
 # checkbox (lane L7 `package`, Phase 9 sign-off material). Build machines and test PCs only.
 #
 #   pwsh -NoProfile -File scripts/release/screenshot-pages.ps1 [-Installer <setup.exe>]
-#        [-UninstallerLanguages 1033,1032] [-OutDir D:\msd-tmp\package\shots]
+#        [-UninstallerLanguages 1033,1032,1034,1031,1036,1046] [-OutDir D:\msd-tmp\package\shots]
 #
 # The installer shows the Windows display language (no language selector), so its page is taken in
 # that language only. The uninstaller reads the installer language from HKCU, so each language in
@@ -13,14 +13,14 @@ param(
   [string]$Installer = "",
   [string]$InstallDir = "D:\msd-tmp\install-test",
   [string]$DataRoot = "D:\msd-tmp\install-test-data",
-  [int[]]$UninstallerLanguages = @(1033, 1032),
+  [int[]]$UninstallerLanguages = @(1033, 1032, 1034, 1031, 1036, 1046),
   [string]$OutDir = "D:\msd-tmp\package\shots"
 )
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $UninstKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MuteScroll Desktop"
 $LangKey = "HKCU:\Software\MuteScroll\MuteScroll Desktop"
-$LangNames = @{ 1033 = "en"; 1032 = "el" }
+$LangNames = @{ 1033 = "en"; 1032 = "el"; 1034 = "es"; 1031 = "de"; 1036 = "fr"; 1046 = "pt" }
 
 if (-not $Installer) {
   $Installer = (Get-ChildItem "D:\msd-targets\package\release\bundle\nsis" -Filter "*-setup.exe" |

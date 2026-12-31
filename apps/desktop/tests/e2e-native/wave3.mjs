@@ -201,7 +201,9 @@ async function setLanguage(s, lang) {
 async function onboard(s, tag) {
   const { page } = s;
   await s.shot(`${tag}-01-onboarding`);
-  await page.getByText("English", { exact: true }).first().click({ timeout: 5000 }).catch(() => undefined);
+  // the language picker (a Selector) is the only combobox of the first step
+  await page.getByRole("combobox").first().click({ timeout: 5000 }).catch(() => undefined);
+  await page.getByRole("option", { name: "English", exact: true }).click({ timeout: 5000 }).catch(() => undefined);
   await sleep(800);
   const order = ["Continue", "Start", "Skip for now", "Go to Home"];
   for (let i = 0; i < 8; i += 1) {

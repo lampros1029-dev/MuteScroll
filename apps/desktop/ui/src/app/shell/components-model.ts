@@ -455,7 +455,7 @@ export function statusText(row: ComponentRow, s: ShellStrings, language: UiLangu
     case "ready":
       return s.stReady;
     case "paused":
-      return row.progress > 0 ? `${s.stPaused} · ${row.progress}%` : s.stPaused;
+      return row.progress > 0 ? fill(s.statusPausedMeter, { pct: row.progress }) : s.stPaused;
     case "waiting":
       if (row.errorKind === "metered") {
         return copyFor(language).meteredWaiting;

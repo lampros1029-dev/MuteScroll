@@ -4,7 +4,7 @@
 
 use msd_types::api::AnswerSource;
 
-use crate::label::{export_footer, export_footer_el};
+use crate::label::export_footer;
 use crate::lang::Lang;
 
 /// Best link for a source: the source page at that second when known, else the reader line.
@@ -54,10 +54,7 @@ pub fn answer_copy(
         );
     }
     out.push_str("\n\n");
-    out.push_str(&match lang {
-        Lang::En => export_footer(model, version),
-        Lang::El => export_footer_el(model, version),
-    });
+    out.push_str(&export_footer(model, version, lang));
     out
 }
 
@@ -143,7 +140,7 @@ pub fn export_markdown(title: &str, turns: &[ExportTurn], model: &str, version: 
     }
     if turns.iter().any(|t| t.ai_generated) {
         out.push('\n');
-        out.push_str(&export_footer(model, version));
+        out.push_str(&export_footer(model, version, Lang::En));
         out.push('\n');
     }
     out

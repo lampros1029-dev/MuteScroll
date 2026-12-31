@@ -40,14 +40,6 @@ pub fn shift_held() -> bool {
     }
 }
 
-pub fn safe_mode_banner() -> &'static str {
-    "MuteScroll Desktop started in safe mode after a problem. Your libraries are safe."
-}
-
-pub fn safe_mode_banner_el() -> &'static str {
-    "Το MuteScroll Desktop ξεκίνησε σε ασφαλή λειτουργία μετά από ένα πρόβλημα. Οι βιβλιοθήκες σου είναι ασφαλείς."
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Journal {
     /// Newest last: "ok" or "failed".

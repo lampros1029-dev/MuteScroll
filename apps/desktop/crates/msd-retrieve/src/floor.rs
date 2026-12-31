@@ -3,7 +3,7 @@
 //! Fused scores do not compare across questions, so confidence comes from calibrated signals: the
 //! best cosine and the share of the question's words found in the best hit.
 //!
-//! `FLOOR_V = 3`, fitted on 25 Dec 2026 with EmbeddingGemma-2 Q8_0 on 562 questions: 520 on a
+//! `FLOOR_V = 4`. The weights are those of version 3, fitted on 25 Dec 2026 with EmbeddingGemma-2 Q8_0 on 562 questions: 520 on a
 //! private set of 1,079 English talks and the 42 public ones (Greek and English); 441 answerable,
 //! 121 not.
 //!
@@ -12,13 +12,25 @@
 //!   cosine counts, from 0.675.
 //! - With more than 56% of its words in the best hit, a question is answered whatever the cosine.
 //!
-//! | rule | answerable, refused | unanswerable, refused |
+//! The best cosine of a search is the best of as many tries as there are passages, so it is lower
+//! in a small library, for questions the talks answer and for those they do not. Version 3 was
+//! fitted on 1,263 passages and refused every fifth good question in a library of a few talks,
+//! which is what a new user has. Version 4 (31 Dec 2026) lowers the bar by
+//! `0.7 · ln(1263 / passages)` (in units of the model's score). Refused, by library size, over the
+//! same 520 questions with talks left out at random:
+//!
+//! | talks | answerable, v3 → v4 | unanswerable, v3 → v4 |
 //! |---|---|---|
-//! | `FLOOR_V = 2` | 20.6% (two in three Greek ones) | 98.3% |
-//! | `FLOOR_V = 3` | 3.9% | 93.4% |
+//! | 1,079 | 4.0% → 4.0% | 93.9% → 93.9% |
+//! | 400 | 9.2% → 4.8% | 97.2% → 94.6% |
+//! | 150 | 13.3% → 3.8% | 99.4% → 95.1% |
+//! | 50 | 17.7% → 3.8% | 99.7% → 94.9% |
+//! | 20 | 19.8% → 4.8% | 99.9% → 95.8% |
+//! | 8 | 22.1% → 5.8% | 100% → 96.8% |
 //!
 //! Five-fold cross-validation of this kind of rule gives 6% and 94%, which is the figure to expect
-//! on new questions. The unanswerable ones that pass get "low" (one "medium"), never "high".
+//! on new questions. The same weights hold for Spanish, German, French and Portuguese
+//! (`eval/languages`, 50 questions).
 //!
 //! Tried and left out: `cos_gap` (helped on the large library, but the same weights refused 36% of
 //! the answerable questions on the small one), `agree5` and the question's length (no gain), and
@@ -26,7 +38,11 @@
 //! confidence is the same with and without a reranker).
 //! Another embedder needs its own fit (cosine scales differ).
 
-pub const FLOOR_V: u32 = 3;
+pub const FLOOR_V: u32 = 4;
+
+/// Library sizes, in passages, between which the size correction was measured.
+const FEWEST_PASSAGES: usize = 8;
+const MOST_PASSAGES: usize = 1263;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FloorFeatures {
@@ -43,6 +59,8 @@ pub struct FloorFeatures {
     /// The question is in another language than its closest passage (a Greek question over English
     /// talks), so shared words say nothing and coverage is not counted against it.
     pub foreign: bool,
+    /// Passages the question was compared with: the whole library, or the part it was asked of.
+    pub passages: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,6 +72,8 @@ pub struct FloorParams {
     pub w_len: f64,
     /// Stands in for the coverage term when the question is in another language than the passage.
     pub w_foreign: f64,
+    /// Per natural logarithm of how much smaller the library is than the one the rest was fitted on.
+    pub w_size: f64,
     pub bias: f64,
     /// Keyword-only model: `σ(kw_cov · coverage + kw_bias)`.
     pub kw_cov: f64,
@@ -77,6 +97,7 @@ impl Default for FloorParams {
             w_agree: 0.0,
             w_len: 0.0,
             w_foreign: 4.2,
+            w_size: 0.7,
             bias: -46.086,
             kw_cov: 6.0,
             kw_bias: -3.0,
@@ -111,8 +132,33 @@ pub fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
 
+impl FloorParams {
+    /// How much lower the bar is in a small library, on the scale of the cosine term.
+    fn size_bonus(&self, passages: usize) -> f64 {
+        let passages = passages.clamp(FEWEST_PASSAGES, MOST_PASSAGES);
+        self.w_size * (MOST_PASSAGES as f64 / passages as f64).ln()
+    }
+}
+
 /// Answerability `p` for one query.
 pub fn answerability(features: &FloorFeatures, params: &FloorParams) -> f64 {
+    answerability_with(features, params, 1.0)
+}
+
+/// The confidence shown for one query. Whether there is an answer at all follows
+/// [`answerability`]; how sure it sounds gets half the size correction, which keeps the share of
+/// good answers called "high" at 70 to 75% from 8 talks to 1,079.
+pub fn confidence(features: &FloorFeatures, params: &FloorParams) -> Confidence {
+    if bucket(answerability(features, params), params) == Confidence::None {
+        return Confidence::None;
+    }
+    match bucket(answerability_with(features, params, 0.5), params) {
+        Confidence::None => Confidence::Low,
+        sure => sure,
+    }
+}
+
+fn answerability_with(features: &FloorFeatures, params: &FloorParams, size_share: f64) -> f64 {
     match features.max_cos {
         None => sigmoid(params.kw_cov * features.coverage_top1 + params.kw_bias),
         Some(cos) => {
@@ -126,6 +172,7 @@ pub fn answerability(features: &FloorFeatures, params: &FloorParams) -> f64 {
                 + words
                 + params.w_agree * f64::from(features.agree5)
                 + params.w_len * (1.0 + f64::from(features.query_tokens)).ln()
+                + size_share * params.size_bonus(features.passages)
                 + params.bias;
             let lexical = sigmoid(params.lex_cov * (features.coverage_top1 - params.lex_mid));
             sigmoid(z).max(lexical)
@@ -146,10 +193,12 @@ pub fn bucket(p: f64, params: &FloorParams) -> Confidence {
     }
 }
 
-/// Per-hit floor. Returns true when the hit should be kept.
-pub fn keep_hit(cos: Option<f32>, coverage: f64, params: &FloorParams) -> bool {
-    let cos = cos.unwrap_or(0.0);
-    !(cos < params.tau_cos && coverage < 0.5)
+/// Per-hit floor. Returns true when the hit should be kept. It moves with the library's size as
+/// the answerability does.
+pub fn keep_hit(cos: Option<f32>, coverage: f64, passages: usize, params: &FloorParams) -> bool {
+    let cos = f64::from(cos.unwrap_or(0.0));
+    let least = f64::from(params.tau_cos) - params.size_bonus(passages) / params.w_cos;
+    !(cos < least && coverage < 0.5)
 }
 
 /// Older helper: keyword confidence from hit count and coverage.
@@ -164,6 +213,7 @@ pub fn confidence_for(hit_count: usize, top_coverage: f64) -> &'static str {
         agree5: 0,
         query_tokens: 0,
         foreign: false,
+        passages: MOST_PASSAGES,
     };
     let params = FloorParams::default();
     bucket(answerability(&features, &params), &params).as_str()
@@ -181,6 +231,7 @@ mod tests {
             agree5: 0,
             query_tokens: 3,
             foreign: false,
+            passages: MOST_PASSAGES,
         }
     }
 
@@ -204,6 +255,7 @@ mod tests {
             agree5: 3,
             query_tokens: 4,
             foreign: false,
+            passages: MOST_PASSAGES,
         };
         let weak = FloorFeatures {
             max_cos: Some(0.2),
@@ -212,6 +264,7 @@ mod tests {
             agree5: 0,
             query_tokens: 4,
             foreign: false,
+            passages: MOST_PASSAGES,
         };
         assert_eq!(bucket(answerability(&strong, &p), &p), Confidence::High);
         assert_eq!(bucket(answerability(&weak, &p), &p), Confidence::None);
@@ -227,6 +280,7 @@ mod tests {
             agree5: 0,
             query_tokens: 3,
             foreign: false,
+            passages: MOST_PASSAGES,
         };
         // Unanswerable rows from the 23 Dec dump: refused.
         for (cos, cov) in [
@@ -272,6 +326,7 @@ mod tests {
             agree5: 0,
             query_tokens: 5,
             foreign,
+            passages: MOST_PASSAGES,
         };
         let answered = |f: &FloorFeatures| bucket(answerability(f, &p), &p) != Confidence::None;
         // Greek questions over English talks.
@@ -287,9 +342,42 @@ mod tests {
     #[test]
     fn per_hit_floor() {
         let p = FloorParams::default();
-        assert!(keep_hit(None, 0.5, &p));
-        assert!(!keep_hit(None, 0.2, &p));
-        assert!(keep_hit(Some(0.75), 0.0, &p));
-        assert!(!keep_hit(Some(0.6), 0.2, &p));
+        let large = MOST_PASSAGES;
+        assert!(keep_hit(None, 0.5, large, &p));
+        assert!(!keep_hit(None, 0.2, large, &p));
+        assert!(keep_hit(Some(0.75), 0.0, large, &p));
+        assert!(!keep_hit(Some(0.6), 0.2, large, &p));
+        // Ten passages: the same passage is as near as it gets.
+        assert!(keep_hit(Some(0.6), 0.2, 10, &p));
+        assert!(!keep_hit(Some(0.56), 0.2, 10, &p));
+    }
+
+    #[test]
+    fn a_small_library_has_a_lower_bar() {
+        let p = FloorParams::default();
+        let row = |cos: f32, coverage_top1: f64, passages: usize| FloorFeatures {
+            max_cos: Some(cos),
+            cos_gap: 0.0,
+            coverage_top1,
+            agree5: 0,
+            query_tokens: 3,
+            foreign: false,
+            passages,
+        };
+        let answered = |f: &FloorFeatures| bucket(answerability(f, &p), &p) != Confidence::None;
+        // "Welche Kleidung braucht man bei Regen?" over eight talks.
+        assert!(answered(&row(0.68, 0.33, 10)));
+        assert!(!answered(&row(0.68, 0.33, MOST_PASSAGES)));
+        // It answers, without sounding sure of it.
+        assert_eq!(confidence(&row(0.68, 0.33, 10), &p), Confidence::Low);
+        assert_eq!(confidence(&row(0.78, 0.6, 10), &p), Confidence::High);
+        assert_eq!(confidence(&row(0.61, 0.0, 10), &p), Confidence::None);
+        // Something else altogether stays out.
+        assert!(!answered(&row(0.61, 0.0, 10)));
+        // Beyond the measured sizes the bar stays where it was measured.
+        for (one, other) in [(0, FEWEST_PASSAGES), (90_000, MOST_PASSAGES)] {
+            let (one, other) = (row(0.7, 0.2, one), row(0.7, 0.2, other));
+            assert_eq!(answerability(&one, &p), answerability(&other, &p));
+        }
     }
 }

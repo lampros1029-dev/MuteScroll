@@ -1,8 +1,8 @@
 /**
  * Text for every `kind` the Rust core sends (start checks, updates, Repair, runtime and
- * component problems, integrity notices, import and library errors). The keys live in
- * `en.ts` and `el.ts` as `k_<group>_<kind>`; `kinds.test.ts` checks that every kind the core
- * can emit (`ipc/core-kinds.ts`, written by a Rust test) has both.
+ * component problems, integrity notices, import and library errors). The keys live in the copy
+ * catalogs as `k_<group>_<kind>`; `kinds.test.ts` checks that every kind the core can emit
+ * (`ipc/core-kinds.ts`, written by a Rust test) has text in each language.
  */
 import { fill, type Copy, type CopyKey } from "./index";
 import type { KindGroup } from "../ipc/core-kinds";

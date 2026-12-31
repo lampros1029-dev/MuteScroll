@@ -13,7 +13,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::chunk::chunk_transcript;
-use crate::fts::{fts_document, match_query, BM25_WEIGHTS};
+use crate::fts::{fts_document, match_terms, query_terms, QueryTerms, BM25_WEIGHTS};
 use crate::identity::{content_sha, identity_key, transcript_id};
 use crate::migrate::migrate;
 use crate::schema::{DEFAULT_LIBRARY_ID, DEFAULT_LIBRARY_NAME};
@@ -32,6 +32,8 @@ pub const WARM_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Default FTS deadline for a warm query (ULTRAPLAN 3.6).
 pub const FTS_DEADLINE: Duration = Duration::from_millis(250);
+/// How many of the library's languages a question is read in when its words do not say which.
+const UNSURE_LANGUAGES: usize = 4;
 /// Deadline for the first query after start (cold file cache).
 pub const FTS_FIRST_DEADLINE: Duration = Duration::from_millis(1_500);
 /// Virtual-machine steps between two progress-handler checks.
@@ -425,6 +427,9 @@ impl SqliteStore {
         assert_sqlite(&conn)?;
         migrate(&conn)?;
         ensure_default_library(&conn)?;
+        // Not worth failing the start for: the words themselves are still found, and the next
+        // start tries again.
+        let _ = refresh_stems(&mut conn);
         Ok(Self {
             conn,
             path,
@@ -1277,7 +1282,18 @@ impl SqliteStore {
         limit: usize,
         deadline: Duration,
     ) -> Result<(Vec<FtsHit>, bool), String> {
-        let Some(match_expr) = match_query(query, language) else {
+        self.search_fts_terms(&query_terms(query, language), filter, limit, deadline)
+    }
+
+    /// [`Self::search_fts_deadline`] for terms that are already worked out.
+    pub fn search_fts_terms(
+        &self,
+        terms: &QueryTerms,
+        filter: &ChunkFilter,
+        limit: usize,
+        deadline: Duration,
+    ) -> Result<(Vec<FtsHit>, bool), String> {
+        let Some(match_expr) = match_terms(terms) else {
             return Ok((Vec::new(), false));
         };
         let limit = limit.max(1);
@@ -1482,26 +1498,46 @@ impl SqliteStore {
             .map_err(|err| err.to_string())
     }
 
-    /// Language used to normalize a query: Greek letters → `el`, else the corpus majority.
+    /// Language used to normalize a query: Greek letters → `el`, else what its words say, else
+    /// the language most of the library's Latin-script transcripts are in ("Abo-Preis 2026" over
+    /// German talks is German), else English. A query without a letter takes the library's own.
     pub fn query_language(&self, query: &str) -> Result<Option<String>, String> {
-        if msd_normalize::lang::greek_letter_ratio(query) > 0.30 {
-            return Ok(Some("el".to_string()));
+        Ok(self.query_languages(query)?.into_iter().next())
+    }
+
+    /// The languages a query is read in, the likeliest first: one when its words or letters tell,
+    /// else the library's Latin-script languages, at most [`UNSURE_LANGUAGES`].
+    pub fn query_languages(&self, query: &str) -> Result<Vec<String>, String> {
+        if let Some(language) = msd_normalize::lang::detect_question(query) {
+            return Ok(vec![language.to_string()]);
         }
-        if query.chars().any(char::is_alphabetic) {
-            return Ok(Some("en".to_string()));
+        if !query.chars().any(char::is_alphabetic) {
+            return self.top_languages("", 1);
         }
-        self.majority_language()
+        let mut latin = self.top_languages("AND language <> 'el'", UNSURE_LANGUAGES)?;
+        if latin.is_empty() {
+            latin.push("en".to_string());
+        }
+        Ok(latin)
     }
 
     pub fn majority_language(&self) -> Result<Option<String>, String> {
-        self.conn
-            .query_row(
-                "SELECT language FROM transcript WHERE language IS NOT NULL
-                 GROUP BY language ORDER BY COUNT(*) DESC, language LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
+        Ok(self.top_languages("", 1)?.into_iter().next())
+    }
+
+    /// The languages of the library's transcripts, the most frequent first.
+    fn top_languages(&self, only: &'static str, limit: usize) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT language FROM transcript WHERE language IS NOT NULL {only}
+                 GROUP BY language ORDER BY COUNT(*) DESC, language LIMIT {limit}"
+            ))
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|err| err.to_string())?;
+        rows.collect::<Result<Vec<String>, _>>()
             .map_err(|err| err.to_string())
     }
 
@@ -2350,6 +2386,39 @@ pub(crate) fn write_minhash(
     Ok(())
 }
 
+/// Version of the `stem` column. 2 (31 Dec 2026): Spanish, German, French and Portuguese words
+/// are stemmed; before, they were stored as they are.
+const STEM_V: &str = "2";
+
+/// Once after an update: rewrite the rows of the languages whose stems changed.
+fn refresh_stems(conn: &mut Connection) -> Result<(), String> {
+    let found = |err: rusqlite::Error| err.to_string();
+    let current: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'stem_v'", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(found)?;
+    if current.as_deref() == Some(STEM_V) {
+        return Ok(());
+    }
+    let ids: Vec<String> = conn
+        .prepare("SELECT id FROM transcript WHERE language IN ('es', 'de', 'fr', 'pt')")
+        .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+        .map_err(found)?;
+    let tx = conn.transaction().map_err(found)?;
+    for id in &ids {
+        reindex_fts(&tx, id)?;
+    }
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES ('stem_v', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![STEM_V],
+    )
+    .map_err(found)?;
+    tx.commit().map_err(found)
+}
+
 /// Rewrite every FTS row of one transcript (after a title change).
 fn reindex_fts(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<(), String> {
     let (title, language): (String, Option<String>) = tx
@@ -2605,6 +2674,51 @@ mod tests {
             segment(1, 12, "Κρατήσαμε τα λόγια όπως ειπώθηκαν."),
         ];
         t
+    }
+
+    #[test]
+    fn a_library_of_an_older_version_gets_the_word_forms_of_its_languages() {
+        let dir = std::env::temp_dir().join(format!("msd-stems-{}", now_ms()));
+        let path = dir.join("corpus.sqlite");
+        let mut store = SqliteStore::open(&path).unwrap();
+        let mut talk = sample();
+        talk.language = Some("es".into());
+        talk.segments = vec![segment(
+            0,
+            0,
+            "Los entrenamientos largos se hacen los domingos.",
+        )];
+        store.upsert(talk).unwrap();
+        let forms = |store: &SqliteStore| store.search_fts("entrenamiento", 5).unwrap().len();
+        assert_eq!(forms(&store), 1);
+        // What an older version stored: every word as it is, and no `stem_v`.
+        let id: i64 = store
+            .conn
+            .query_row("SELECT id FROM chunk", [], |row| row.get(0))
+            .unwrap();
+        let words = "los entrenamientos largos se hacen los domingos";
+        store
+            .conn
+            .execute("DELETE FROM chunk_fts WHERE rowid = ?1", params![id])
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO chunk_fts(rowid, title, speakers, body, stem, phon) VALUES (?1, '', '', ?2, ?2, '')",
+                params![id, words],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute("DELETE FROM meta WHERE key = 'stem_v'", [])
+            .unwrap();
+        assert_eq!(forms(&store), 0);
+        drop(store);
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(forms(&store), 1);
+        assert_eq!(store.meta("stem_v").unwrap().as_deref(), Some(STEM_V));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

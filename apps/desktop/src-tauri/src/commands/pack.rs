@@ -1,17 +1,18 @@
 //! Export a knowledge pack for an assistant that runs in a browser (D12): Markdown files split
 //! to the target's limits, saved into a folder the user picks with the native dialog.
 
+use msd_types::texts::texts;
 use std::path::{Path, PathBuf};
 
 use msd_engine::Engine;
-use msd_export::pack::{PackLanguage, WriteError};
+use msd_export::pack::WriteError;
 use msd_export::{build_pack, write_pack, PackItem, PackOptions, PackTarget};
 use msd_types::api::PackOutcome;
 use msd_types::CanonicalTranscript;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::setup::{current_settings, engine, MAIN_WINDOW};
+use crate::setup::{engine, ui_lang, MAIN_WINDOW};
 
 /// Transcripts to export, with the library's display name: the canonical
 /// `sources\<id>.json` copies (source of truth), or the in-memory store when the library has no
@@ -107,7 +108,8 @@ pub fn pack_export(
     let target_id = target.unwrap_or_else(|| "chatgpt_project".to_string());
     let target = PackTarget::from_id(&target_id, max_files)
         .ok_or_else(|| "Choose where the pack is for.".to_string())?;
-    let settings = current_settings();
+    let lang = ui_lang();
+    let own = texts(lang);
     let (mut transcripts, found_name) = library_transcripts(library.as_deref())?;
     if let Some(ids) = &transcript_ids {
         transcripts.retain(|(id, _)| ids.contains(id));
@@ -116,16 +118,10 @@ pub fn pack_export(
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
         .or(found_name)
-        .unwrap_or_else(|| {
-            if settings.language == "el" {
-                "Όλες οι απομαγνητοφωνήσεις".to_string()
-            } else {
-                "All transcripts".to_string()
-            }
-        });
+        .unwrap_or_else(|| own.all_transcripts.to_string());
     let date = msd_diag::system::today_iso();
     let mut options = PackOptions::new(target, &library_name, &date);
-    options.language = PackLanguage::from_code(&settings.language);
+    options.language = lang;
     let items: Vec<PackItem<'_>> = transcripts
         .iter()
         .map(|(id, transcript)| PackItem {
@@ -138,12 +134,7 @@ pub fn pack_export(
     let parent = match folder {
         Some(folder) => PathBuf::from(folder),
         None => {
-            let title = if settings.language == "el" {
-                "Πού να αποθηκευτεί το πακέτο γνώσης;"
-            } else {
-                "Where should the knowledge pack go?"
-            };
-            let mut dialog = app.dialog().file().set_title(title);
+            let mut dialog = app.dialog().file().set_title(own.choose_pack_folder);
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 dialog = dialog.set_parent(&window);
             }

@@ -4,6 +4,7 @@ import { copyEl as el } from "../copy/el";
 import { toCitation } from "../ipc/adapters";
 import type { ChatbotProfile, Library } from "../ipc/bindings";
 import { CORE_TEXT } from "../ipc/core-text";
+import { LANGUAGE_CODES } from "../languages";
 import { localizeDefaultLibrary } from "./library";
 import { answerReadiness, moreLines } from "./screens/Ask";
 import { CORE_DEFAULT_STARTERS, DEFAULT_CHATBOT, localizeChatbot, startersFor } from "./screens/Chatbot";
@@ -113,8 +114,9 @@ describe("Ask without an answer model (R2-06)", () => {
   });
 
   it("the mock answers with the core's own sentences", () => {
-    expect(CORE_TEXT.noModelEn).not.toMatch(/getting ready/);
-    expect(CORE_TEXT.refusalEl).toMatch(/[\u0370-\u03ff]/);
+    expect(CORE_TEXT.noModel.en).not.toMatch(/getting ready/);
+    expect(CORE_TEXT.refusal.el).toMatch(/[\u0370-\u03ff]/);
+    expect(Object.keys(CORE_TEXT.refusal)).toEqual([...LANGUAGE_CODES]);
   });
 });
 

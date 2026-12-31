@@ -21,8 +21,6 @@
 !define MSD_QUIT_TIMEOUT_MS 10000
 !define MSD_QUIT_ARGS "--quit-running"
 !define MSD_RUNONCE_KEY "Software\Microsoft\Windows\CurrentVersion\RunOnce"
-!define MSD_SAFEMODE_EN "MuteScroll Desktop (safe mode)"
-!define MSD_SAFEMODE_EL "MuteScroll Desktop (ασφαλής λειτουργία)"
 !define MSD_ART "${TAURIDIR}\..\installer\art"
 !define /ifndef ERROR_MORE_DATA 234
 
@@ -441,6 +439,16 @@ FunctionEnd
   Call MsdEndImage
 !macroend
 
+; MSD_SAFEMODE_* are in installer/lang/<language>.nsh
+!macro MSD_DELETE_SAFEMODE_SHORTCUTS
+  Delete "$SMPROGRAMS\${MSD_SAFEMODE_EN}.lnk"
+  Delete "$SMPROGRAMS\${MSD_SAFEMODE_EL}.lnk"
+  Delete "$SMPROGRAMS\${MSD_SAFEMODE_ES}.lnk"
+  Delete "$SMPROGRAMS\${MSD_SAFEMODE_DE}.lnk"
+  Delete "$SMPROGRAMS\${MSD_SAFEMODE_FR}.lnk"
+  Delete "$SMPROGRAMS\${MSD_SAFEMODE_PT}.lnk"
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   Call MsdResolveDataRootForInstall
   CreateDirectory "$MsdDataRoot"
@@ -457,7 +465,7 @@ FunctionEnd
   WriteRegStr HKCU "${MSD_REGKEY}" "DataRoot" "$MsdDataRoot"
   WriteRegStr HKCU "${MSD_REGKEY}" "Version" "${VERSION}"
   ; The uninstaller reads the language from here (MUI_UNGETLANGUAGE). Without it, an installer
-  ; with two languages and no selector makes the uninstaller ask "Please select a language".
+  ; with several languages and no selector makes the uninstaller ask "Please select a language".
   WriteRegStr HKCU "${MANUPRODUCTKEY}" "Installer Language" $LANGUAGE
 
   ; The bridge goes to DATA_ROOT\bin only when absent; the app swaps in newer
@@ -471,6 +479,8 @@ FunctionEnd
   ; Start menu shortcut for safe mode (7.7)
   ${If} $NoShortcutMode <> 1
   ${AndIf} $UpdateMode <> 1
+    ; An update in another language would leave the old name next to the new one.
+    !insertmacro MSD_DELETE_SAFEMODE_SHORTCUTS
     CreateShortcut "$SMPROGRAMS\$(msdSafeModeShortcut).lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "--safe-mode" "$INSTDIR\${MAINBINARYNAME}.exe" 0
   ${EndIf}
 !macroend
@@ -500,8 +510,7 @@ FunctionEnd
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
-    Delete "$SMPROGRAMS\${MSD_SAFEMODE_EN}.lnk"
-    Delete "$SMPROGRAMS\${MSD_SAFEMODE_EL}.lnk"
+    !insertmacro MSD_DELETE_SAFEMODE_SHORTCUTS
     Call un.MsdRemoveBridgeCopy
     ; WebView2 cache only; the data checkbox below also removes the rest
     RMDir /r "$LOCALAPPDATA\${BUNDLEID}\EBWebView"

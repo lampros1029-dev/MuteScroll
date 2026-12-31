@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { catalogs } from "../copy";
 import { copy } from "../copy/en";
 import { copyEl } from "../copy/el";
+import { LANGUAGE_CODES } from "../languages";
 import type { Citation, ImportItem, Library, Segment, Transcript } from "../ipc/bindings";
 import { looksLikeTranscript, markSamples, membersOf, outcomeLabel, reportCounts } from "./library";
 import {
@@ -77,11 +79,11 @@ describe("Ask", () => {
     ]);
   });
 
-  it("recognises refusals in English and Greek", () => {
-    expect(isRefusal("Your transcripts don't cover this.", copy)).toBe(true);
-    expect(isRefusal("Οι απομαγνητοφωνήσεις σου δεν καλύπτουν αυτό το θέμα.", copyEl)).toBe(true);
-    expect(isRefusal("Not found in your transcripts.", copy)).toBe(true);
-    expect(isRefusal("Pricing stays the same. [1]", copy)).toBe(false);
+  it("recognises refusals", () => {
+    expect(isRefusal("Your transcripts don't cover this.")).toBe(true);
+    expect(isRefusal("Οι απομαγνητοφωνήσεις σου δεν καλύπτουν αυτό το θέμα.")).toBe(true);
+    expect(isRefusal("Not found in your transcripts.")).toBe(true);
+    expect(isRefusal("Pricing stays the same. [1]")).toBe(false);
   });
 
   it("labels citations [n] Title @ mm:ss and copies answers with the AI label and sources", () => {
@@ -207,6 +209,9 @@ describe("Chatbot editor", () => {
     expect(saved.instructions).toHaveLength(600);
     expect(saved.starters).toEqual(["one", "two", "three", "four"]);
     expect(saved.name).toBe("New chat profile");
+    vi.stubGlobal("window", { localStorage: { getItem: () => "de" } });
+    expect(profileForSave({ ...DEFAULT_CHATBOT, name: "" }, []).name).toBe(catalogs.de.chatbotNewName);
+    vi.unstubAllGlobals();
   });
 
   it("gives new profiles an unused id", () => {
@@ -285,15 +290,18 @@ describe("Connect", () => {
     expect(logTime(at, "en")).not.toMatch(/π\.μ\.|μ\.μ\./);
     expect(logTime(at, "en")).toMatch(/2026/);
     expect(logTime(at, "el")).toMatch(/2026/);
+    expect(logTime(at, "de")).toMatch(/24\.12\.2026/);
     expect(logTime("not a date", "en")).toBe("not a date");
   });
 });
 
 describe("Help", () => {
-  it("falls back to English where no Greek draft exists, in the same order", () => {
+  it("shows the same articles in the same order in every language", () => {
     const en = articlesFor("en");
     const el = articlesFor("el");
-    expect(el.map((article) => article.id)).toEqual(en.map((article) => article.id));
+    for (const code of LANGUAGE_CODES) {
+      expect(articlesFor(code).map((article) => article.id), code).toEqual(en.map((article) => article.id));
+    }
     expect(el.find((article) => article.id === "getting-started")?.markdown).not.toBe(
       en.find((article) => article.id === "getting-started")?.markdown,
     );

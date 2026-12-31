@@ -29,13 +29,13 @@ use std::time::{Duration, Instant};
 
 use msd_engine::Engine;
 use msd_llm::answer::{answer, AnswerRequest, Event, Retrieval};
-use msd_llm::numbers::mentions;
+use msd_llm::numbers::mentions_in;
 use msd_llm::{CancelToken, Profile, Tier};
 use msd_runtime::chat::LlamaChat;
 use msd_runtime::launch::{Device, ServerRole};
 use msd_runtime::supervisor::{ManagedServer, ServerConfig};
 use msd_types::api::{AnswerSource, ChatDone};
-use msd_types::ChatModel;
+use msd_types::{ChatModel, Lang};
 use serde_json::{json, Value};
 
 const MODEL_ID: &str = "qwen3.5-2b-instruct-q4_k_m";
@@ -55,12 +55,14 @@ fn scratch() -> PathBuf {
     root
 }
 
+/// `eval/public`, or the folder of `eval` named in `MSD_ANSWER_SET` (`languages`).
 fn corpus() -> PathBuf {
+    let set = std::env::var("MSD_ANSWER_SET").unwrap_or_else(|_| "public".into());
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("eval")
-        .join("public")
+        .join(set)
 }
 
 fn find_exe(components: &Path) -> Option<PathBuf> {
@@ -227,7 +229,12 @@ fn answer_smoke_eval_over_the_public_corpus() {
     }
     let corpus_values: Vec<String> = texts
         .iter()
-        .flat_map(|t| mentions(t).into_iter().flat_map(|m| m.forms))
+        .zip(&names)
+        .flat_map(|(t, name)| {
+            // `es-maraton.txt`: the file name starts with the language of the talk.
+            let lang = Lang::from_code(name.split('-').next().unwrap_or_default());
+            mentions_in(t, lang).into_iter().flat_map(|m| m.forms)
+        })
         .collect();
     let gold: Value =
         serde_json::from_slice(&std::fs::read(corpus().join("gold.json")).unwrap()).unwrap();
@@ -331,7 +338,7 @@ fn answer_smoke_eval_over_the_public_corpus() {
         let cited_window_gold = cited_sources
             .iter()
             .any(|s| window_hits_gold(s, &files, &gold_spans));
-        let answer_numbers: Vec<String> = mentions(&done.text)
+        let answer_numbers: Vec<String> = mentions_in(&done.text, Lang::from_code(lang))
             .into_iter()
             .filter(|m| !m.forms.iter().any(|f| corpus_values.contains(f)))
             .map(|m| m.raw)
@@ -461,6 +468,30 @@ fn answer_smoke_eval_over_the_public_corpus() {
         .iter()
         .filter(|r| r["language"] == "el" && !has(r, "language_mismatch"))
         .count();
+    // Per language of the question: answers, answers written in it, and refusals of what is not there.
+    let by_language: serde_json::Map<String, Value> = Lang::ALL
+        .into_iter()
+        .filter_map(|lang| {
+            let own: Vec<&Value> = rows.iter().filter(|r| r["lang"] == lang.code()).collect();
+            if own.is_empty() {
+                return None;
+            }
+            let count = |test: &dyn Fn(&Value) -> bool| own.iter().filter(|r| test(r)).count();
+            let row = json!({
+                "answerable": count(&|r| r["answerable"] == true),
+                "answered": count(&|r| r["answerable"] == true && r["status"] == "answered"),
+                "cited_window_gold": count(&|r| r["cited_window_gold"] == true),
+                "in_its_language": count(&|r| r["answerable"] == true
+                    && r["status"] == "answered"
+                    && r["language"] == lang.code()
+                    && !has(r, "language_mismatch")),
+                "unanswerable": count(&|r| r["answerable"] == false),
+                "refused": count(&|r| r["answerable"] == false && r["status"] == "refused"),
+                "with_badges": count(&|r| r["badges"].as_array().is_some_and(|b| !b.is_empty())),
+            });
+            Some((lang.code().to_string(), row))
+        })
+        .collect();
     let unsupported = answered_any
         .iter()
         .filter(|r| has(r, "unsupported"))
@@ -487,6 +518,7 @@ fn answer_smoke_eval_over_the_public_corpus() {
         "unsupported": unsupported,
         "greek_answered": greek.len(),
         "greek_in_greek": greek_ok,
+        "by_language": by_language,
         "prompt_v": msd_llm::prompt::PROMPT_V,
         "device": ep.device.arg(),
         "tier": tier.code(),
@@ -554,6 +586,7 @@ fn answer_smoke_eval_over_the_public_corpus() {
         "| Greek answers in Greek | {} |",
         pct(greek_ok, greek.len())
     );
+    println!("| By language | {} |", summary["by_language"]);
     println!("\n| qid | status | passages | cited | window has gold | Open at hits gold | badges | first token | total |\n|---|---|---|---|---|---|---|---|---|");
     for r in &rows {
         let forced = r["forced"]["status"].as_str().map(|s| {

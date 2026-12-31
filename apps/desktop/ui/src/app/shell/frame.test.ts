@@ -190,8 +190,9 @@ describe("moving the components", () => {
 });
 
 describe("Astryx strings follow the UI language", () => {
-  it("uses the shipped Greek catalog for Greek", () => {
+  it("uses the catalog Astryx ships for each language", () => {
     expect(astryxLocale("el")).toBe("el-GR");
     expect(astryxLocale("en")).toBe("en");
+    expect(astryxLocale("pt")).toBe("pt-BR");
   });
 });

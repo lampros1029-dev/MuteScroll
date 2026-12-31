@@ -3,6 +3,11 @@
 //! a relative ASCII file name with the working directory set to the models folder, so a Greek
 //! profile path never reaches argv.
 
+use std::collections::VecDeque;
+
+/// Ports given out lately that [`free_port`] does not give again.
+const PORTS_REMEMBERED: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerRole {
     Embed,
@@ -196,9 +201,29 @@ pub fn spawn_args(plan: &LaunchPlan) -> Vec<String> {
 
 /// A free loopback port. The server binds it right after; a lost race shows up as a bind
 /// failure and the supervisor retries with a new port.
+///
+/// Windows may give the same free port twice until somebody binds it, and a model server takes a
+/// moment to do so. Two servers that start together would then share one address: the first to
+/// bind answers the health check of both, and refuses the other's key. So a port is not given
+/// again while the last [`PORTS_REMEMBERED`] are younger.
 pub fn free_port() -> std::io::Result<u16> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.port())
+    static GIVEN: std::sync::Mutex<VecDeque<u16>> = std::sync::Mutex::new(VecDeque::new());
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    // Held until a new one is found, so the system cannot offer the same port again.
+    let mut held = Vec::new();
+    loop {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        if given.contains(&port) && held.len() < PORTS_REMEMBERED {
+            held.push(listener);
+            continue;
+        }
+        if given.len() >= PORTS_REMEMBERED {
+            given.pop_front();
+        }
+        given.push_back(port);
+        return Ok(port);
+    }
 }
 
 /// A random 256-bit key, hex encoded. Generated per launch and never written to disk.
@@ -340,5 +365,17 @@ mod tests {
         assert!(p.args().contains(&p.api_key));
         assert!(!p.redacted_args().contains(&p.api_key));
         assert!(free_port().unwrap() > 0);
+        // Servers that start together never get the same address.
+        let ports: Vec<u16> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| [(); 6].map(|()| free_port().unwrap())))
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|t| t.join().unwrap())
+                .collect()
+        });
+        let distinct: std::collections::HashSet<_> = ports.iter().collect();
+        assert_eq!(distinct.len(), ports.len(), "{ports:?}");
     }
 }

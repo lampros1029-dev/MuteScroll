@@ -44,10 +44,14 @@
         "installMode": "currentUser",
         "template": "../installer/installer.nsi",
         "installerHooks": "../installer/hooks.nsh",
-        "languages": ["English", "Greek"],
+        "languages": ["English", "Greek", "Spanish", "German", "French", "PortugueseBR"],
         "customLanguageFiles": {
           "English": "../installer/lang/English.nsh",
-          "Greek": "../installer/lang/Greek.nsh"
+          "Greek": "../installer/lang/Greek.nsh",
+          "Spanish": "../installer/lang/Spanish.nsh",
+          "German": "../installer/lang/German.nsh",
+          "French": "../installer/lang/French.nsh",
+          "PortugueseBR": "../installer/lang/PortugueseBR.nsh"
         },
         "displayLanguageSelector": false,
         "installerIcon": "../assets/icons/icon.ico",

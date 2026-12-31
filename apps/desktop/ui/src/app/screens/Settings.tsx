@@ -17,9 +17,10 @@ import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { Switch } from "@astryxdesign/core/Switch";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { fill as fillCopy, useCopy, type Copy } from "../../copy";
+import { fill as fillCopy, languageOf, localeOf, useCopy, type Copy } from "../../copy";
 import { toSettingsView, type SettingsView } from "../../ipc/adapters";
 import { inTauri, invokeCommand } from "../../ipc/client";
+import { LanguagePicker } from "../LanguagePicker";
 import { notifySettingsChanged, SafeModeBanner } from "../SafeModeBanner";
 import { modelsFolder } from "../shell/components-model";
 import { useComponents } from "../shell/components-store";
@@ -27,10 +28,8 @@ import { toHardwareProbe, type HardwareProbe } from "../shell/hardware";
 import { fill, useShellStrings, type ShellKey } from "../shell/strings";
 import {
   isThemeMode,
-  saveLanguage,
   saveTheme,
   storedTheme,
-  useUiLanguage,
   type ThemeMode,
 } from "../theme";
 import { UpdateSection } from "../Updates";
@@ -104,11 +103,12 @@ export const DOWNLOAD_LIMITS_MB = [1, 2, 5, 10] as const;
 export function downloadLimitOptions(current: number | null, copy: Copy): Array<{ value: string; label: string }> {
   const steps = DOWNLOAD_LIMITS_MB.map((mb) => mb * MB);
   const values = current && !steps.includes(current) ? [...steps, current].sort((a, b) => a - b) : steps;
+  const oneDecimal = new Intl.NumberFormat(localeOf(languageOf(copy)), { maximumFractionDigits: 1 });
   return [
     { value: "0", label: copy.setDownloadLimitOff },
     ...values.map((bps) => ({
       value: String(bps),
-      label: fillCopy(copy.setDownloadLimitMbps, { n: Number((bps / MB).toFixed(1)) }),
+      label: fillCopy(copy.setDownloadLimitMbps, { n: oneDecimal.format(bps / MB) }),
     })),
   ];
 }
@@ -201,7 +201,6 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
   const copy = useCopy();
   const [view, setView] = useState<SettingsView | null>(null);
   const [networkNote, setNetworkNote] = useState<string | null>(null);
-  const language = useUiLanguage();
   const { rows, summary } = useComponents();
   const [theme, setTheme] = useState<ThemeMode>(storedTheme);
   const [advanced, setAdvanced] = useState(() => readFlag(ADVANCED_KEY, false));
@@ -317,22 +316,7 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
   const general = (
     <VStack gap={4}>
       <Heading level={2}>{s.setGeneral}</Heading>
-      <VStack gap={2}>
-        <Text weight="semibold">{s.setLanguage}</Text>
-        <SegmentedControl
-          label={s.setLanguage}
-          value={language}
-          onChange={(value) => {
-            if (value === "en" || value === "el") {
-              saveLanguage(value);
-              void invokeCommand("settings_set", { language: value }).catch(() => undefined);
-            }
-          }}
-        >
-          <SegmentedControlItem value="en" label="English" />
-          <SegmentedControlItem value="el" label="Ελληνικά" />
-        </SegmentedControl>
-      </VStack>
+      <LanguagePicker label={s.setLanguage} />
       <VStack gap={2}>
         <Text weight="semibold">{s.setTheme}</Text>
         <SegmentedControl
@@ -552,19 +536,22 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
       </VStack>
       <SafeModeBanner view={view} onRepair={onRepair} />
       <HStack gap={6} vAlign="start">
-        <VStack width={208}>
-          <List aria-label={s.setSections} density="compact">
-            {SECTIONS.map((id) => (
-              <ListItem
-                key={id}
-                label={id === "updates" ? copy.updTitle : s[SECTION_LABEL[id]]}
-                isSelected={section === id}
-                aria-current={section === id ? "page" : undefined}
-                onClick={() => chooseSection(id)}
-              />
-            ))}
-          </List>
-        </VStack>
+        {/* A static item keeps its width: without it, a wide panel squeezed the list and the card jumped. */}
+        <StackItem>
+          <VStack width={208}>
+            <List aria-label={s.setSections} density="compact">
+              {SECTIONS.map((id) => (
+                <ListItem
+                  key={id}
+                  label={id === "updates" ? copy.updTitle : s[SECTION_LABEL[id]]}
+                  isSelected={section === id}
+                  aria-current={section === id ? "page" : undefined}
+                  onClick={() => chooseSection(id)}
+                />
+              ))}
+            </List>
+          </VStack>
+        </StackItem>
         <StackItem size="fill">
           <Card padding={5} width="100%">
             {panels[section]}

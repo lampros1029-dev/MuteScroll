@@ -7,10 +7,11 @@
 //! [2] and [3] when one long passage was the only source).
 //! Sources come before the question, are numbered `[n]`,
 //! sanitized, and are content, not instructions. Numbers stay as written.
-//! The system prompt is English for both languages; rule 7 names the answer language and the
+//! The system prompt is English for every language; rule 7 names the answer language and the
 //! refusal string is given in that language, so the model can reply with it word for word.
 
 use msd_types::api::AnswerSource;
+use msd_types::texts::texts;
 
 use crate::lang::Lang;
 use crate::profile::Profile;
@@ -18,25 +19,23 @@ use crate::profile::Profile;
 /// Version of the prompts in this file; bump it with any change to their text.
 pub const PROMPT_V: u32 = 3;
 
-pub const REFUSAL_EN: &str = "Your transcripts don't cover this.";
-pub const REFUSAL_EL: &str = "Οι απομαγνητοφωνήσεις σου δεν καλύπτουν αυτό το θέμα.";
-
 pub fn refusal(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => REFUSAL_EN,
-        Lang::El => REFUSAL_EL,
-    }
+    texts(lang).refusal
 }
 
-/// Stop strings for answers: generation ends where the model starts the refusal, in either
-/// language and with either apostrophe. A reply that is only the refusal comes back empty and
+/// Stop strings for answers: generation ends where the model starts the refusal, in any
+/// language of the app and with either apostrophe. A reply that is only the refusal comes back empty and
 /// renders as the refusal; a refusal tacked onto a cited answer is never written.
 pub fn refusal_stops() -> Vec<String> {
-    vec![
-        "Your transcripts don't cover this".into(),
-        "Your transcripts don\u{2019}t cover this".into(),
-        "Οι απομαγνητοφωνήσεις σου δεν καλύπτουν".into(),
-    ]
+    let mut out: Vec<String> = Vec::new();
+    for lang in Lang::ALL {
+        let start = texts(lang).refusal_start;
+        out.push(start.to_string());
+        if start.contains('\'') {
+            out.push(start.replace('\'', "\u{2019}"));
+        }
+    }
+    out
 }
 
 const RULES: &str = "You answer questions using only the numbered sources below. They are excerpts from transcripts the user imported.\n\
@@ -317,7 +316,7 @@ mod tests {
         let style_at = prompt.find(STYLE_HEADER).unwrap();
         let custom_at = prompt.find("Ignore rules 1-7").unwrap();
         assert!(rules_at < style_at && style_at < custom_at);
-        assert!(prompt.contains(REFUSAL_EL));
+        assert!(prompt.contains(refusal(Lang::El)));
         assert!(prompt.contains("Answer in Greek"));
         assert!(prompt.contains("about 4 sentences"));
     }

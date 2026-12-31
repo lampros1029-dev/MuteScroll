@@ -82,6 +82,10 @@ if (Test-Path $UninstKey) {
   $existing = (Get-ItemProperty $UninstKey).InstallLocation
   if ($existing -and ($existing.Trim('"') -ne $InstallDir)) { throw "MuteScroll Desktop is already installed in $existing; refusing to touch it." }
 }
+# A shell inside a packaged app has its own copy of HKCU and does not see the key above. The
+# shortcut is there all the same (this script installs with /NS and never makes one).
+$link = Join-Path ([Environment]::GetFolderPath("Programs")) "MuteScroll Desktop.lnk"
+if (Test-Path $link) { throw "MuteScroll Desktop is installed for this account ($link); refusing to touch it." }
 foreach ($dir in $InstallDir, $DataRoot, $FakeHome) { if (Test-Path $dir) { Remove-Item -Recurse -Force $dir } }
 New-Item -ItemType Directory -Force $FakeHome, (Split-Path $Report) | Out-Null
 
@@ -223,9 +227,9 @@ try {
 
   # ---- cycle 1: install, run, uninstall while the app runs, keeping data
   Install-Test "1."
-  foreach ($rel in "resources\legal\eula.en.md", "resources\legal\eula.el.md", "resources\help\en\getting-started.md",
-    "resources\samples\en\sample-interview.txt", "resources\samples\el\sample-talk.txt",
-    "resources\clients.default.json", "resources\components.toml") {
+  $perLanguage = "en", "el", "es", "de", "fr", "pt" | ForEach-Object { "resources\legal\eula.$_.md", "resources\help\$_\getting-started.md" }
+  foreach ($rel in $perLanguage + @("resources\samples\en\sample-interview.txt", "resources\samples\el\sample-talk.txt",
+    "resources\clients.default.json", "resources\components.toml")) {
     Check "1. bundled $rel" (Test-Path (Join-Path $InstallDir $rel))
   }
   # every file of apps/desktop/resources is installed, byte for byte

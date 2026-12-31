@@ -15,8 +15,10 @@
 //!    source re-indexed), vectors follow from the embed worker, and libraries, sharing and
 //!    renamed titles saved from the damaged file are put back.
 //!
-//! `recovery.notice_kind` and `notice(lang)` give the user-facing line in English or Greek.
+//! `recovery.notice_kind` and `notice(lang)` give the user-facing line in the app's language.
 
+use msd_types::texts::{fill, texts};
+use msd_types::Lang;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -84,32 +86,14 @@ pub struct Recovery {
 }
 
 impl Recovery {
-    /// The notice for the user, English or Greek (`el`). Empty when nothing happened.
+    /// The notice for the user, in the language of the app. Empty when nothing happened.
     pub fn notice(&self, lang: &str) -> String {
-        let el = lang == "el";
-        let date = self.catalog_backup_date.clone().unwrap_or_default();
+        let own = texts(Lang::of(lang));
+        let date = self.catalog_backup_date.as_deref().unwrap_or_default();
         match self.notice_kind.as_deref() {
-            Some("catalog_restored") => {
-                if el {
-                    format!("Το αρχείο ρυθμίσεων και συνομιλιών είχε φθαρεί. Επαναφέρθηκε από το αντίγραφο ασφαλείας της {date}. Το φθαρμένο αρχείο φυλάχτηκε στον φάκελο backups\\corrupt.")
-                } else {
-                    format!("The settings and chats file was damaged. It was restored from the backup of {date}. The damaged file was kept in backups\\corrupt.")
-                }
-            }
-            Some("catalog_fresh") => {
-                if el {
-                    "Το αρχείο ρυθμίσεων και συνομιλιών είχε φθαρεί και δεν βρέθηκε αντίγραφο ασφαλείας. Η εφαρμογή ξεκινά με νέες ρυθμίσεις· οι απομαγνητοφωνήσεις σας είναι ασφαλείς. Το φθαρμένο αρχείο φυλάχτηκε στον φάκελο backups\\corrupt.".to_string()
-                } else {
-                    "The settings and chats file was damaged and no backup was found. The app starts with fresh settings; your transcripts are safe. The damaged file was kept in backups\\corrupt.".to_string()
-                }
-            }
-            Some("corpus_rebuilding") => {
-                if el {
-                    "Ξαναχτίζεται η αναζήτηση για τις βιβλιοθήκες σας.".to_string()
-                } else {
-                    "Rebuilding search for your libraries".to_string()
-                }
-            }
+            Some("catalog_restored") => fill(own.settings_restored, &[("date", date)]),
+            Some("catalog_fresh") => own.settings_fresh.to_string(),
+            Some("corpus_rebuilding") => own.search_rebuilding.to_string(),
             _ => String::new(),
         }
     }

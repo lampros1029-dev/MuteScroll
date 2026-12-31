@@ -140,19 +140,25 @@ test("a mutescroll-desktop:// link opens the Reader at the line", async ({ page 
   await expect(page.getByText(/12:34/).first()).toBeVisible();
 });
 
+/** The language picker is a Selector; `label` is its name in the language that is on screen. */
+async function pickLanguage(page: Page, label: string, language: string) {
+  await page.getByRole("combobox", { name: label }).click();
+  await page.getByRole("option", { name: language, exact: true }).click();
+}
+
 test("onboarding resumes at the same step and switches to Greek", async ({ page }) => {
   await fresh(page);
   await page.getByRole("button", { name: "Download later" }).click();
   await expect(page.getByRole("heading", { name: "Add transcripts", level: 2 })).toBeVisible();
   await page.reload();
   await expect(page.getByRole("heading", { name: "Add transcripts", level: 2 })).toBeVisible();
-  await page.getByRole("radio", { name: "Ελληνικά" }).click();
+  await pickLanguage(page, "Language", "Ελληνικά");
   await expect(page.locator("html")).toHaveAttribute("lang", "el");
   await expect(page.getByRole("heading", { name: "Πρόσθεσε απομαγνητοφωνήσεις", level: 2 })).toBeVisible();
   await expect(page.getByRole("button", { name: "Δοκίμασε τη βιβλιοθήκη-δείγμα" })).toBeVisible();
   await page.getByRole("button", { name: "Πίσω" }).click();
   await expect(page.getByText(/^Αυτός ο υπολογιστής: 16 GB μνήμη/)).toBeVisible();
-  await page.getByRole("radio", { name: "English" }).click();
+  await pickLanguage(page, "Γλώσσα", "English");
   await expect(page.locator("html")).toHaveAttribute("lang", "en");
 });
 
@@ -252,7 +258,7 @@ test("settings: theme, language, and the Advanced toggle with model selection", 
   await page.getByRole("button", { name: "Save proxy" }).click();
   await expect(page.getByText("Proxy saved on this PC.").first()).toBeVisible();
   await page.getByRole("button", { name: "General", exact: true }).click();
-  await page.getByRole("radio", { name: "Ελληνικά" }).click();
+  await pickLanguage(page, "Language", "Ελληνικά");
   await expect(page.getByRole("heading", { name: "Ρυθμίσεις", level: 1 })).toBeVisible();
   await expect(page.getByRole("button", { name: "Αρχική" })).toBeVisible();
   // Astryx's own strings switch too (its shipped el-GR catalog).

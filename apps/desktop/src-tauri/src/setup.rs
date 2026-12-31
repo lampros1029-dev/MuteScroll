@@ -4,6 +4,8 @@
 //! Commands reach the process-wide state through the functions here (`engine()`, `catalog()`,
 //! `current_settings()`), so `main.rs` stays a plain list of commands.
 
+use msd_types::texts::{texts, Texts};
+use msd_types::Lang;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -349,6 +351,16 @@ pub fn settings() -> &'static Mutex<AppSettings> {
     SETTINGS.get_or_init(|| Mutex::new(load_settings()))
 }
 
+/// The language of the app's window, dialogs and notices.
+pub fn ui_lang() -> Lang {
+    Lang::of(&current_settings().language)
+}
+
+/// The core's sentences in the language of the app.
+pub fn ui_texts() -> &'static Texts {
+    texts(ui_lang())
+}
+
 /// A copy of the current settings (for the runtime proxy, models folder, language).
 pub fn current_settings() -> AppSettings {
     settings()
@@ -548,7 +560,7 @@ pub fn on_setup(app: &mut App, launch: Launch) -> Result<(), Box<dyn std::error:
     // Debug builds only: the native E2E harness's probes (no-op without MSD_TEST_SEAMS).
     crate::testseam::install();
     // Untitled imports get their title in the UI language at the time of the import (UX3-17).
-    msd_engine::set_greek_titles(|| current_settings().language == "el");
+    msd_engine::set_title_language(ui_lang);
     // The engine's background embedding thread runs below normal priority with EcoQoS (4.3).
     msd_engine::set_background_thread_init(Some(|| {
         msd_runtime::host::lower_current_thread();
@@ -572,6 +584,9 @@ pub fn on_setup(app: &mut App, launch: Launch) -> Result<(), Box<dyn std::error:
     update::restore_pending(&handle);
     update::start(handle.clone());
 
+    if !mode.headless {
+        msd_runtime::announce_start();
+    }
     std::thread::Builder::new()
         .name("msd-startup".into())
         .spawn(start_services)?;
@@ -776,6 +791,7 @@ mod services {
     pub fn allow_chat() {
         std::env::remove_var(super::HEADLESS_ENV);
         msd_runtime::set_chat_enabled(true);
+        msd_runtime::announce_start();
     }
 }
 

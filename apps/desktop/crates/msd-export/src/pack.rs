@@ -5,6 +5,8 @@
 //! second when the source link has a known start-time form. Files are merged and split to
 //! each target's limits. Numbers and words are copied exactly as imported.
 
+use msd_types::texts::{fill, texts};
+use msd_types::Lang;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -78,29 +80,13 @@ impl PackTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackLanguage {
-    En,
-    El,
-}
-
-impl PackLanguage {
-    pub fn from_code(code: &str) -> Self {
-        if code.eq_ignore_ascii_case("el") {
-            Self::El
-        } else {
-            Self::En
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct PackOptions {
     pub target: PackTarget,
     pub library_name: String,
     /// Export date shown in the snapshot note, for example `2026-12-23`.
     pub exported_on: String,
-    pub language: PackLanguage,
+    pub language: Lang,
     /// Defaults to [`MAX_WORDS_PER_FILE`]; tests use smaller values.
     pub max_words_per_file: usize,
 }
@@ -111,7 +97,7 @@ impl PackOptions {
             target,
             library_name: library_name.to_string(),
             exported_on: exported_on.to_string(),
-            language: PackLanguage::En,
+            language: Lang::En,
             max_words_per_file: MAX_WORDS_PER_FILE,
         }
     }
@@ -207,10 +193,10 @@ pub fn build_pack(items: &[PackItem<'_>], options: &PackOptions) -> Result<Pack,
             let label = if group.len() == 1 {
                 group[0].title.clone()
             } else {
-                match options.language {
-                    PackLanguage::En => format!("part {}", index + 1),
-                    PackLanguage::El => format!("μέρος {}", index + 1),
-                }
+                fill(
+                    texts(options.language).pack_part,
+                    &[("n", &(index + 1).to_string())],
+                )
             };
             PackFile {
                 name: file_name(index + 1, count, &library, &label),
@@ -289,28 +275,19 @@ impl std::fmt::Display for WriteError {
 
 fn file_header(library: &str, index: usize, count: usize, options: &PackOptions) -> String {
     let date = clean_line(&options.exported_on);
-    match options.language {
-        PackLanguage::En => format!(
-            "# {library} · MuteScroll Desktop knowledge pack\n\n\
-             File {index} of {count}. Exported {date}. Transcripts added later are not included.\n\n\
-             How to cite: every paragraph starts with the time it was said, as [mm:ss] or [hh:mm:ss]. \
-             When you use a paragraph, name the transcript title and that time, for example \"Title @ 12:34\". \
-             Keep numbers exactly as written. Speakers are labelled Speaker 1, Speaker 2 and so on. \
-             Paragraphs marked ¶ have no timestamp. A link after a paragraph opens the source at that second.\n\n"
-        ),
-        PackLanguage::El => format!(
-            "# {library} · Πακέτο γνώσης του MuteScroll Desktop\n\n\
-             Αρχείο {index} από {count}. Εξαγωγή {date}. Οι απομαγνητοφωνήσεις που προστέθηκαν αργότερα δεν περιλαμβάνονται.\n\n\
-             Πώς να παραπέμπεις: κάθε παράγραφος ξεκινά με τη στιγμή που ειπώθηκε, ως [λλ:δδ] ή [ωω:λλ:δδ]. \
-             Όταν χρησιμοποιείς μια παράγραφο, γράψε τον τίτλο της απομαγνητοφώνησης και αυτή τη στιγμή, για παράδειγμα «Τίτλος @ 12:34». \
-             Κράτα τους αριθμούς ακριβώς όπως γράφονται. Οι ομιλητές λέγονται Speaker 1, Speaker 2 κ.ο.κ. \
-             Οι παράγραφοι με ¶ δεν έχουν χρονική σήμανση. Ο σύνδεσμος μετά από μια παράγραφο ανοίγει την πηγή σε εκείνο το δευτερόλεπτο.\n\n"
-        ),
-    }
+    fill(
+        texts(options.language).pack_header,
+        &[
+            ("library", library),
+            ("index", &index.to_string()),
+            ("count", &count.to_string()),
+            ("date", &date),
+        ],
+    )
 }
 
 /// Render one transcript, split into parts when it is longer than `max_words`.
-fn render_sections(item: &PackItem<'_>, language: PackLanguage, max_words: usize) -> Vec<Section> {
+fn render_sections(item: &PackItem<'_>, language: Lang, max_words: usize) -> Vec<Section> {
     let transcript = item.transcript;
     let title = {
         let cleaned = clean_line(&transcript.title);
@@ -341,10 +318,7 @@ fn render_sections(item: &PackItem<'_>, language: PackLanguage, max_words: usize
 
     let mut meta = String::new();
     if let Some(url) = source {
-        let label = match language {
-            PackLanguage::En => "Source",
-            PackLanguage::El => "Πηγή",
-        };
+        let label = texts(language).pack_source;
         meta.push_str(&format!("{label}: <{url}>\n\n"));
     }
 
@@ -369,10 +343,14 @@ fn render_sections(item: &PackItem<'_>, language: PackLanguage, max_words: usize
             let heading = if count == 1 {
                 title.clone()
             } else {
-                match language {
-                    PackLanguage::En => format!("{title} (part {} of {count})", index + 1),
-                    PackLanguage::El => format!("{title} (μέρος {} από {count})", index + 1),
-                }
+                fill(
+                    texts(language).pack_title_part,
+                    &[
+                        ("title", &title),
+                        ("n", &(index + 1).to_string()),
+                        ("count", &count.to_string()),
+                    ],
+                )
             };
             let mut body = format!("## {heading}\n\n{meta}");
             for para in paras {
@@ -825,7 +803,7 @@ mod tests {
             transcript: &t,
         }];
         let mut options = PackOptions::new(PackTarget::Gemini, "Έρευνα: CON?", "2026-12-23");
-        options.language = PackLanguage::El;
+        options.language = Lang::El;
         let pack = build_pack(&items, &options).unwrap();
         assert!(pack.files[0]
             .body

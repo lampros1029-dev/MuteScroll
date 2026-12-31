@@ -393,16 +393,19 @@ export function Components() {
                     </VStack>
                   }
                   endContent={
-                    // A fixed width, so the row's bar does not shift when Pause becomes Resume.
-                    <HStack gap={2} vAlign="center" hAlign="end" width="17rem">
-                      {rowActions(row).map((action) => (
-                        <Button
-                          key={action}
-                          label={actionLabel(action, s, copy)}
-                          variant={action === "start" || action === "resume" || action === "retry" ? "primary" : "secondary"}
-                          onClick={() => act(action, row)}
-                        />
-                      ))}
+                    // At least this wide, so the row's bar does not shift when Pause becomes Resume;
+                    // long labels ("Turn off offline mode" in most languages) get more, then wrap.
+                    <HStack gap={2} vAlign="center" hAlign="end" style={{ minWidth: "17rem" }}>
+                      <HStack gap={2} hAlign="end" wrap="wrap" maxWidth="20rem">
+                        {rowActions(row).map((action) => (
+                          <Button
+                            key={action}
+                            label={actionLabel(action, s, copy)}
+                            variant={action === "start" || action === "resume" || action === "retry" ? "primary" : "secondary"}
+                            onClick={() => act(action, row)}
+                          />
+                        ))}
+                      </HStack>
                       <MoreMenu label={fill(s.compMoreActions, { name })} items={menuFor(row)} />
                     </HStack>
                   }

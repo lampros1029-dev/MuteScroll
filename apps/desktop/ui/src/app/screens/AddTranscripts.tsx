@@ -14,7 +14,7 @@ import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { fill, plural, useCopy } from "../../copy";
 import { fileName, inTauri, invokeCommand } from "../../ipc/client";
-import { useLibrary } from "../library";
+import { passagesText, useLibrary } from "../library";
 import { answeredCounts, importRow, NearDuplicates } from "../NearDuplicates";
 
 const ACCEPT = ".txt,.md,.srt,.vtt,.json,.docx";
@@ -142,7 +142,8 @@ export function AddTranscripts() {
               <ListItem
                 key={`${item.file}-${index}`}
                 label={item.transcript?.title ?? item.file}
-                description={row.description}
+                // An element, not a string: Astryx cuts a string description after one line.
+                description={<>{row.description}</>}
                 startContent={<StatusDot variant={row.variant} label={row.label} />}
                 endContent={
                   item.outcome === "rejected" ? (
@@ -263,9 +264,7 @@ export function AddTranscripts() {
               key={item.id}
               label={item.title}
               description={
-                item.passages != null
-                  ? `${item.passages} ${item.passages === 1 ? copy.importPassageReadyOne : copy.importPassagesReady}`
-                  : copy.addReady
+                item.passages != null ? passagesText(item.passages, copy) : copy.addReady
               }
             />
           ))}

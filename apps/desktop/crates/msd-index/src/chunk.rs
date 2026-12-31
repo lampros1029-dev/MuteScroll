@@ -319,7 +319,11 @@ fn merge_short_tail(chunks: &mut Vec<IndexedChunk>, language: Option<&str>) {
 
 pub fn estimate_tokens(text: &str, language: Option<&str>) -> u32 {
     let chars = text.chars().count() as f64;
-    let ratio = if language == Some("el") { 2.8 } else { 4.4 };
+    let ratio = match language {
+        Some("el") => 2.8,
+        Some("es" | "de" | "fr" | "pt") => 4.0,
+        _ => 4.4,
+    };
     (chars / ratio).ceil().max(1.0) as u32
 }
 

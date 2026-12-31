@@ -154,6 +154,25 @@ pub fn rerank_head(
     Ok(out)
 }
 
+/// A best passage below this is no clear match, and says nothing about the others.
+const CLEAR_MATCH: f32 = 0.1;
+/// The part of the best score an answer's passage must have.
+const ANSWER_SHARE: f32 = 0.02;
+
+/// Which ranked passages an answer should be written from, given their reranker scores (σ). The
+/// small answer model mixes up what it reads: next to the right talk it also quoted a Greek one
+/// for a Portuguese question (31 Dec 2026). When the best passage is a clear match, those the
+/// reranker finds fifty times less relevant stay out. Of 343 private questions one lost its
+/// answer this way (5% instead of 2%: four), and in the mixed test library 138 of 418 unrelated
+/// passages were left. Search still shows them all.
+pub fn for_the_answer(scores: &[Option<f32>]) -> Vec<bool> {
+    let best = scores.iter().flatten().copied().fold(0.0, f32::max);
+    scores
+        .iter()
+        .map(|score| best < CLEAR_MATCH || score.is_none_or(|s| s >= best * ANSWER_SHARE))
+        .collect()
+}
+
 /// Older helper: keep the fast order.
 pub fn keep_fast_order(hits: Vec<RetrieveHit>) -> Vec<RetrieveHit> {
     hits
@@ -229,6 +248,20 @@ mod tests {
         assert!(rerank_head(&Fixed(vec![1.0]), "q", &passages(2)).is_err());
         assert!(rerank_head(&Fixed(vec![1.0, f32::NAN]), "q", &passages(2)).is_err());
         assert_eq!(rerank_head(&Fixed(vec![]), "q", &[]).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn an_answer_leaves_out_what_has_nothing_to_do_with_it() {
+        let kept = |scores: &[Option<f32>]| for_the_answer(scores);
+        assert_eq!(
+            kept(&[Some(0.86), Some(0.001), Some(0.3), Some(0.018)]),
+            [true, false, true, true]
+        );
+        // No clear match, or nothing read: all stay.
+        assert_eq!(kept(&[Some(0.06), Some(0.0001)]), [true, true]);
+        assert_eq!(kept(&[None, None]), [true, true]);
+        assert_eq!(kept(&[Some(0.9), None]), [true, true]);
+        assert!(kept(&[]).is_empty());
     }
 
     fn stems(words: &[&str], language: &str) -> Vec<String> {

@@ -8,9 +8,8 @@ import { Markdown } from "@astryxdesign/core/Markdown";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { useCopy, useLanguage, type Copy } from "../../copy";
-import { helpArticlesEl } from "../../copy/help-el";
-import { helpArticles, type HelpArticle } from "../../copy/help-en";
+import { useCopy, useLanguage, type Copy, type Language } from "../../copy";
+import { helpArticles, type HelpArticle } from "../../copy/help";
 import type { DiagReport } from "../../ipc/bindings";
 import { errorText, invokeCommand } from "../../ipc/client";
 import { CopyButton } from "./Reader";
@@ -21,12 +20,11 @@ type HelpProps = {
   onRepair: () => void;
 };
 
-/** Greek articles where a Greek draft exists, English for the rest, in the English order. */
-export function articlesFor(language: "en" | "el"): HelpArticle[] {
-  if (language !== "el") {
-    return helpArticles;
-  }
-  return helpArticles.map((article) => helpArticlesEl.find((item) => item.id === article.id) ?? article);
+/** The articles in the UI language; one that is missing there is shown in English. */
+export function articlesFor(language: Language): HelpArticle[] {
+  return helpArticles.en.map(
+    (article) => helpArticles[language].find((item) => item.id === article.id) ?? article,
+  );
 }
 
 export function filterArticles(articles: HelpArticle[], query: string): HelpArticle[] {
@@ -79,11 +77,12 @@ export function Help({ onRepair }: HelpProps) {
               <ListItem
                 key={article.id}
                 label={article.title}
-                description={article.body}
+                // An element, not a string: Astryx cuts a string description after one line.
+                description={<>{article.body}</>}
                 onClick={() => setSelectedId(article.id)}
               />
             ))}
-            <ListItem label={copy.helpRepair} description={copy.repairBody} onClick={onRepair} />
+            <ListItem label={copy.helpRepair} description={<>{copy.repairBody}</>} onClick={onRepair} />
           </List>
           {shown.length === 0 ? <Text as="p">{copy.helpNoMatch}</Text> : null}
           <List header={copy.shortcutsTitle} hasDividers>

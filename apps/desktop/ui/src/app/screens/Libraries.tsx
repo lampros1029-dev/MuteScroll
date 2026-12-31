@@ -10,13 +10,14 @@ import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Switch } from "@astryxdesign/core/Switch";
-import { Table } from "@astryxdesign/core/Table";
+import { pixel, proportional, Table } from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { fill, plural, useCopy, type Copy } from "../../copy";
+import { fill, languageOf, localeOf, plural, useCopy, useLanguage, type Copy } from "../../copy";
 import type { Library, RestoreOutcome, Transcript } from "../../ipc/bindings";
 import { toLibrary, toOk, toPathResult, toRestoreOutcome } from "../../ipc/adapters";
 import { errorText, invokeCommand, invokeOptional } from "../../ipc/client";
+import { languageLabel } from "../../languages";
 import { membersOf, useLibrary } from "../library";
 import { formatStamp } from "../time";
 
@@ -66,7 +67,11 @@ export function hoursText(ms: number | null | undefined, copy: Copy): string {
     return "—";
   }
   const hours = ms / 3_600_000;
-  return hours >= 1 ? fill(copy.librariesHours, { hours: hours.toFixed(1) }) : fill(copy.librariesMinutes, { minutes: Math.max(1, Math.round(ms / 60_000)) });
+  if (hours < 1) {
+    return fill(copy.librariesMinutes, { minutes: Math.max(1, Math.round(ms / 60_000)) });
+  }
+  const oneDecimal = new Intl.NumberFormat(localeOf(languageOf(copy)), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  return fill(copy.librariesHours, { hours: oneDecimal.format(hours) });
 }
 
 /**
@@ -113,10 +118,6 @@ export function actionScope(library: Library | null): string | null {
   return library && !library.is_default ? library.id : null;
 }
 
-function languageName(code: string, copy: Copy): string {
-  return code === "el" ? copy.onboardingGreek : code === "en" ? copy.onboardingEnglish : code;
-}
-
 type Dialogs =
   | { kind: "none" }
   | { kind: "create" }
@@ -142,6 +143,7 @@ export function packTargetLabel(target: string, copy: Copy): string {
 
 export function Libraries({ onOpen, onSearch, onAsk }: LibrariesProps) {
   const copy = useCopy();
+  const uiLanguage = useLanguage();
   const { transcripts, hasTranscripts, libraries, refresh } = useLibrary();
   const [view, setView] = useState<string>(ALL);
   const [dialog, setDialog] = useState<Dialogs>({ kind: "none" });
@@ -160,7 +162,7 @@ export function Libraries({ onOpen, onSearch, onAsk }: LibrariesProps) {
   const rows: LibraryRow[] = shown.map((item) => ({
     id: item.id,
     title: item.title,
-    language: item.language ? languageName(item.language, copy) : "—",
+    language: item.language ? languageLabel(item.language, uiLanguage) : "—",
     duration: item.duration_ms ? formatStamp(item.duration_ms) : "—",
     status: item.status ?? "ready",
     progress: item.status_progress ?? null,
@@ -173,7 +175,7 @@ export function Libraries({ onOpen, onSearch, onAsk }: LibrariesProps) {
       name: library.name,
       count: String(summary.count),
       hours: hoursText(summary.totalMs, copy),
-      languages: summary.languages.map((code) => languageName(code, copy)).join(", ") || "—",
+      languages: summary.languages.map((code) => languageLabel(code, uiLanguage)).join(", ") || "—",
       shared: library.shared,
     };
   });
@@ -270,14 +272,16 @@ export function Libraries({ onOpen, onSearch, onAsk }: LibrariesProps) {
       {libraries.length > 0 ? (
         <Table
           data={libraryRows}
+          // Room by need: equal columns broke long names ("Beispielbibliothek") inside a word.
           columns={[
-            { key: "name", header: copy.librariesName },
-            { key: "count", header: copy.librariesCount },
-            { key: "hours", header: copy.librariesLength },
-            { key: "languages", header: copy.readerLanguage },
+            { key: "name", header: copy.librariesName, width: proportional(1.6) },
+            { key: "count", header: copy.librariesCount, width: proportional(1.1) },
+            { key: "hours", header: copy.librariesLength, width: proportional(0.8, { minWidth: 80 }) },
+            { key: "languages", header: copy.readerLanguage, width: proportional(1.05) },
             {
               key: "shared",
               header: copy.librariesShare,
+              width: proportional(1.2),
               renderCell: (row: LibraryTableRow) => (
                 <Switch
                   label={fill(copy.librariesShareOne, { name: row.name })}
@@ -292,6 +296,7 @@ export function Libraries({ onOpen, onSearch, onAsk }: LibrariesProps) {
             {
               key: "actions",
               header: copy.librariesActions,
+              width: pixel(116),
               renderCell: (row: LibraryTableRow) => {
                 const library = libraries.find((item) => item.id === row.id);
                 if (!library) {

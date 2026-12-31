@@ -321,44 +321,7 @@ describe("navigation", () => {
 });
 
 describe("shell strings", () => {
-  const banned = [
-    /\bany (public )?(video|audio|link)\b/i,
-    /\bany (LLM|AI|assistant|model|chatbot)s?\b/i,
-    /\bGrok\b/,
-    /Developer Mode/i,
-    /\b(youtube|youtu\.be|tiktok|vimeo|instagram|twitch)\b/i,
-    /\b(price|prices|upgrade|trial|discount|award)\b/i,
-    /sign in/i,
-  ];
-  const greekBanned = [
-    /οποιο(ν|σ)?δήποτε (δημόσιο )?(σύνδεσμο|βίντεο)/i,
-    /οποιο(ν|σ)?δήποτε (LLM|AI|ΤΝ|βοηθό|μοντέλο|chatbot)/i,
-    /βραβε/i,
-  ];
-
-  it("has the same keys and placeholders in English and Greek", () => {
-    const en = shellCatalogs.en;
-    const el = shellCatalogs.el;
-    expect(Object.keys(el).sort()).toEqual(Object.keys(en).sort());
-    for (const key of Object.keys(en) as Array<keyof typeof en>) {
-      expect(el[key].trim(), key).not.toBe("");
-      const holes = (text: string) => (text.match(/\{\w+\}/g) ?? []).sort();
-      expect(holes(el[key]), key).toEqual(holes(en[key]));
-    }
-  });
-
-  it("keeps banned claims out of both languages", () => {
-    const blob = Object.values(shellCatalogs.en).join("\n");
-    for (const rule of banned) {
-      expect(blob, String(rule)).not.toMatch(rule);
-    }
-    const greek = Object.values(shellCatalogs.el).join("\n");
-    for (const rule of [...banned, ...greekBanned]) {
-      expect(greek, String(rule)).not.toMatch(rule);
-    }
-    expect(blob).toContain("public video link");
-  });
-
+  // Keys, placeholders, banned claims and translations: `copy/copy-rules.test.ts`, for all languages.
   it("fills placeholders", () => {
     expect(fill("{a} of {b}", { a: 1, b: "2 GB" })).toBe("1 of 2 GB");
     expect(fill("{missing}", {})).toBe("{missing}");

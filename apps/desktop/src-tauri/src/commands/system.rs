@@ -121,8 +121,9 @@ mod notice_tests {
                 catalog_backup_date: Some("2026-12-20".into()),
                 ..Default::default()
             };
-            assert!(!recovery.notice("en").is_empty(), "{kind}");
-            assert!(!recovery.notice("el").is_empty(), "{kind}");
+            for lang in msd_types::Lang::ALL {
+                assert!(!recovery.notice(lang.code()).is_empty(), "{kind} {lang:?}");
+            }
         }
     }
 }

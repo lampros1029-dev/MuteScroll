@@ -25,6 +25,8 @@ import type {
 import { COMMANDS, EVENTS, OPTIONAL_COMMANDS } from "./bindings";
 import { stampFromMs } from "./adapters";
 import { CORE_TEXT } from "./core-text";
+import { copyFor } from "../copy";
+import { isLanguage } from "../languages";
 
 // ---------------------------------------------------------------------------
 // Event bus
@@ -229,7 +231,7 @@ function slug(text: string): string {
       .toLowerCase()
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
-      .replace(/[^a-z0-9\u0370-\u03ff]+/g, "-")
+      .replace(/[^\p{L}\p{N}]+/gu, "-")
       .replace(/^-|-$/g, "") || "item"
   );
 }
@@ -781,7 +783,7 @@ function ask(args: unknown): Promise<Done> {
       finishFields({
         ...base,
         status: "no_model",
-        text: base.language === "el" ? CORE_TEXT.noModelEl : CORE_TEXT.noModelEn,
+        text: CORE_TEXT.noModel[isLanguage(base.language) ? base.language : "en"],
         sources: [],
         label: "",
         model: null,
@@ -827,7 +829,7 @@ function ask(args: unknown): Promise<Done> {
         ...base,
         status: "refused",
         // The core answers in the question's language.
-        text: /[\u0370-\u03ff]/.test(question) ? CORE_TEXT.refusalEl : CORE_TEXT.refusalEn,
+        text: CORE_TEXT.refusal[isLanguage(base.language) ? base.language : "en"],
         sources: [],
         closest: search({ query: "said" }, 2).map(toSource),
         label: "",
@@ -1044,11 +1046,7 @@ function settingsView(): Settings {
   return {
     ...settings,
     safe_mode: safe,
-    safe_mode_banner: safe
-      ? settings.language === "el"
-        ? "Το MuteScroll Desktop ξεκίνησε σε ασφαλή λειτουργία μετά από ένα πρόβλημα. Οι βιβλιοθήκες σου είναι ασφαλείς."
-        : "MuteScroll Desktop started in safe mode after a problem. Your libraries are safe."
-      : null,
+    safe_mode_banner: safe ? copyFor(settings.language ?? "en").safeModeFallback : null,
   };
 }
 
@@ -1058,7 +1056,7 @@ export function applySettingsPatch(current: Settings, args: unknown): Settings {
   const patch = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
   if (patch.theme === "system" || patch.theme === "light" || patch.theme === "dark") next.theme = patch.theme;
   if (patch.model === "starter" || patch.model === "larger") next.model = patch.model;
-  if (patch.language === "en" || patch.language === "el") next.language = patch.language;
+  if (isLanguage(patch.language)) next.language = patch.language;
   if (typeof patch.advanced === "boolean") next.advanced = patch.advanced;
   if (patch.proxy_mode === "system" || patch.proxy_mode === "none" || patch.proxy_mode === "manual") next.proxy_mode = patch.proxy_mode;
   if (typeof patch.proxy_url === "string") next.proxy_url = patch.proxy_url.trim() || null;
@@ -1138,7 +1136,7 @@ function freshJobs(): MockJob[] {
       received: 0,
       total: 309_855_456,
       name: "Meaning search",
-      purpose: "Finds passages by meaning, in Greek and English.",
+      purpose: "Finds passages by meaning, not only by the words.",
       role: "embed",
       version: "embeddinggemma-2 Q8_0 @ 6ea3e3a",
       model_name: "EmbeddingGemma-2",
@@ -1290,6 +1288,13 @@ function asComponentId(args: unknown): string {
  * download paused or failed): `chat_status` is not ready and `chat_ask` answers `no_model`.
  */
 const NO_MODEL_KEY = "ms_mock_no_model";
+
+/** Browser tests set this key to "1" for an app that has just started and still looks for its model. */
+const STARTING_KEY = "ms_mock_starting";
+
+function starting(): boolean {
+  return storage()?.getItem(STARTING_KEY) === "1";
+}
 
 function noModel(): boolean {
   return storage()?.getItem(NO_MODEL_KEY) === "1";
@@ -1542,7 +1547,8 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
       return stopStream(argString(args, "request_id")) as T;
     case "chat_status":
       return {
-        ready: !noModel(),
+        ready: !noModel() || starting(),
+        starting: starting(),
         model: MODEL,
         label: `AI answer from ${MODEL} on this PC`,
         context_tokens: 8192,

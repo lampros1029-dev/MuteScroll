@@ -4,14 +4,13 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { catalogs } from "../../copy";
 import { copy as en } from "../../copy/en";
 import { copyEl as el } from "../../copy/el";
+import { LANGUAGES } from "../../languages";
 import { aiLabel, answerForCopy, type Turn } from "./Ask";
 
-const labelRs = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "../../../../crates/msd-llm/src/label.rs"),
-  "utf8",
-);
+const coreTexts = join(dirname(fileURLToPath(import.meta.url)), "../../../../crates/msd-types/src/texts");
 
 const turn = (extra: Partial<Turn>): Turn => ({ answer: "Text.", citations: [], label: null, summary: false, ...extra }) as Turn;
 
@@ -28,8 +27,9 @@ describe("AI labels", () => {
     expect(answerForCopy(turn({ summary: true }), () => "", en)).toContain(en.askSummary);
   });
 
-  it("show the first-run notice the core defines, in both languages", () => {
-    expect(labelRs).toContain(`"${en.askAiNotice}"`);
-    expect(labelRs).toContain(`"${el.askAiNotice}"`);
+  it.each(LANGUAGES)("show the first-run notice and know the refusal the core writes in $englishName", ({ code }) => {
+    const core = readFileSync(join(coreTexts, `${code}.rs`), "utf8");
+    expect(core).toContain(`first_run_notice: ${JSON.stringify(catalogs[code].askAiNotice)}`);
+    expect(core).toContain(`refusal: ${JSON.stringify(catalogs[code].askRefusal)}`);
   });
 });

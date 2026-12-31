@@ -196,3 +196,76 @@ fn long_transcripts_use_hour_stamps() {
         Some(3_723_000)
     );
 }
+
+/// (settings of the export, has times, has the title and facts in every format, has speakers)
+const OPTIONS: [(&str, bool, bool, bool); 7] = [
+    ("no-times", false, false, true),
+    ("no-times-details", false, true, true),
+    ("no-times-bare", false, false, false),
+    ("paragraphs", true, true, true),
+    ("paragraphs-no-times", false, true, true),
+    ("details", true, true, true),
+    ("bare", true, false, false),
+];
+
+#[test]
+fn every_export_setting_keeps_every_word_and_adds_none() {
+    let options = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/options");
+    let mut checked = 0;
+    for expected in expected_all() {
+        let want = collapse(
+            &expected
+                .segments
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        let speakers = expected.segments.iter().any(|s| s.speaker.is_some());
+        for (setting, times, details, labels) in OPTIONS {
+            for ext in ["txt", "md", "docx"] {
+                let name = format!("{setting}-{}.{ext}", expected.job_id);
+                let Ok(bytes) = fs::read(options.join(&name)) else {
+                    continue;
+                };
+                checked += 1;
+                let t = ingest_bytes(&name, &bytes)
+                    .unwrap_or_else(|err| panic!("{name}: {err}"))
+                    .transcript;
+                assert_eq!(collapse(&t.joined_text()), want, "{name}: text");
+                assert_eq!(
+                    t.segments.iter().all(|s| s.start_ms.is_some()),
+                    times,
+                    "{name}: times"
+                );
+                assert_eq!(
+                    t.segments.iter().any(|s| s.speaker.is_some()),
+                    labels && speakers,
+                    "{name}: speakers"
+                );
+                assert_eq!(t.language.as_deref(), Some(expected.language.as_str()));
+                if details {
+                    assert_eq!(t.title, expected.title, "{name}: title");
+                    assert_eq!(t.duration_s, Some(expected.duration_s.floor()), "{name}");
+                    assert!(t.method.is_some(), "{name}: method");
+                }
+                if times {
+                    assert_eq!(
+                        t.segments[0].start_ms,
+                        Some(expected.segments[0].start_ms / 1000 * 1000)
+                    );
+                }
+                if speakers && labels {
+                    let got: Vec<_> = t.segments.iter().map(|s| s.speaker.clone()).collect();
+                    let own: Vec<_> = expected
+                        .segments
+                        .iter()
+                        .map(|s| s.speaker.clone())
+                        .collect();
+                    assert_eq!(got, own, "{name}: speaker order");
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 42, "run tests/fixtures/generate.mjs");
+}

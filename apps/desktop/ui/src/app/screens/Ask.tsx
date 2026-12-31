@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import {
@@ -19,7 +20,7 @@ import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { VisuallyHidden } from "@astryxdesign/core/VisuallyHidden";
-import { fill, useCopy, type Copy } from "../../copy";
+import { catalogs, fill, useCopy, type Copy } from "../../copy";
 import type {
   AnswerBadge,
   ChatbotProfile,
@@ -45,6 +46,7 @@ import {
   toSources,
 } from "../../ipc/adapters";
 import { errorText, invokeCommand, invokeOptional, listenEvent, type Unlisten } from "../../ipc/client";
+import { languageInSentence, type Language } from "../../languages";
 import { useLibrary } from "../library";
 import { useSettingsView } from "../SafeModeBanner";
 import { useComponents } from "../shell/components-store";
@@ -152,10 +154,16 @@ function newTurn(key: string, question: string, summary: boolean): Turn {
   };
 }
 
-/** True when the answer says the transcripts do not cover the question. */
-export function isRefusal(answer: string, copy: Copy): boolean {
+/**
+ * True when the answer says the transcripts do not cover the question. An answer follows the
+ * language of the question, not of the UI, so the sentence of every language counts.
+ */
+export function isRefusal(answer: string): boolean {
   const text = answer.trim().toLowerCase();
-  return text.startsWith(copy.askRefusal.toLowerCase().replace(/\.$/, "")) || /not found in your transcripts/i.test(text);
+  return (
+    Object.values(catalogs).some((copy) => text.startsWith(copy.askRefusal.toLowerCase().replace(/\.$/, ""))) ||
+    /not found in your transcripts/i.test(text)
+  );
 }
 
 /** Splits answer text into lines and `[n]` citation markers. */
@@ -286,18 +294,19 @@ export function isTruncated(turn: Turn): boolean {
 }
 
 /** "Answer in Greek" when the answer's language is not the UI language. */
-export function answerLanguageNote(turn: Turn, uiLanguage: string, copy: Copy): string | null {
+export function answerLanguageNote(turn: Turn, uiLanguage: Language, copy: Copy): string | null {
   if (!turn.language || turn.language === uiLanguage) {
     return null;
   }
-  return turn.language === "el" ? copy.askAnswerInGreek : turn.language === "en" ? copy.askAnswerInEnglish : null;
+  const language = languageInSentence(turn.language, uiLanguage);
+  return language ? fill(copy.askAnswerIn, { language }) : null;
 }
 
 /** Merges a finished answer into its turn. Pure, so it is unit tested. */
 export function applyDone(turn: Turn, done: ChatDone, copy: Copy): Turn {
   const answer = done.answer && done.answer.length >= turn.answer.length ? done.answer : turn.answer;
   const outcome = done.status ?? null;
-  const refused = done.refused ?? (outcome === "refused" || done.confidence === "none" || isRefusal(answer, copy));
+  const refused = done.refused ?? (outcome === "refused" || done.confidence === "none" || isRefusal(answer));
   const model = done.model ?? turn.model ?? null;
   const summary = done.summary ?? (done.kind ? done.kind === "summary" : turn.summary);
   return {
@@ -338,18 +347,29 @@ function isAnswerModel(component: ComponentState & { role?: string | null }): bo
   return component.role === "chat" || /answer|chat|starter|qwen|gemma|llm/i.test(component.id);
 }
 
-type ModelState = { ready: boolean; progress: number | null; downloading: boolean };
+type ModelState = {
+  ready: boolean;
+  /** The app has just started: a question waits for the model, if one is installed. */
+  starting: boolean;
+  progress: number | null;
+  downloading: boolean;
+};
 
 /** Whether answers can run now, from `chat_status` and the answer model's download row. */
 export async function readModelState(): Promise<ModelState | null> {
   try {
-    const status = await invokeOptional<{ ready?: boolean }>("chat_status");
+    const status = await invokeOptional<{ ready?: boolean; starting?: boolean }>("chat_status");
     const components = await invokeCommand<Array<ComponentState & { role?: string | null }>>("components_list").catch(
       () => [],
     );
     const component = Array.isArray(components) ? components.find(isAnswerModel) : undefined;
     const ready = status?.ready ?? (component ? component.status === "ready" : true);
-    return { ready, progress: component?.progress ?? null, downloading: component?.status === "downloading" };
+    return {
+      ready,
+      starting: status?.starting === true,
+      progress: component?.progress ?? null,
+      downloading: component?.status === "downloading",
+    };
   } catch {
     return null;
   }
@@ -398,6 +418,8 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
   const [becameReady, setBecameReady] = useState(false);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [exported, setExported] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearProblem, setClearProblem] = useState<string | null>(null);
   const [announce, setAnnounce] = useState("");
   const active = useRef<string | null>(null);
   const finished = useRef<Set<string>>(new Set());
@@ -447,7 +469,14 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
   }, [loadHistory]);
 
   // While the answer model downloads or starts, check again every few seconds; say once when it is ready.
-  const waiting = model !== null && !model.ready;
+  // Right after a start nobody knows yet whether a model is there: look again, and say nothing.
+  const missing = useRef(false);
+  const waiting = model !== null && (!model.ready || model.starting);
+  useEffect(() => {
+    if (model && !model.ready) {
+      missing.current = true;
+    }
+  }, [model]);
   useEffect(() => {
     if (!waiting) {
       return;
@@ -458,7 +487,8 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
           return;
         }
         setModel(next);
-        if (next.ready) {
+        if (next.ready && !next.starting && missing.current) {
+          missing.current = false;
           setBecameReady(true);
         }
       });
@@ -832,16 +862,33 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
               variant="secondary"
               size="lg"
               isDisabled={busy}
-              onClick={() => {
-                void invokeCommand("chat_delete", { all: true }).then(() => {
+              onClick={() => setConfirmClear(true)}
+            />
+          </HStack>
+          {clearProblem ? <Banner status="error" title={clearProblem} /> : null}
+          <AlertDialog
+            isOpen={confirmClear}
+            onOpenChange={setConfirmClear}
+            title={copy.askClearTitle}
+            description={copy.askClearBody}
+            actionLabel={copy.askClear}
+            actionVariant="destructive"
+            cancelLabel={copy.connectCancel}
+            onAction={() => {
+              setClearProblem(null);
+              void invokeCommand("chat_delete", { all: true })
+                .then(() => {
                   setTurns([]);
                   setHistory([]);
                   setExported(null);
                   setConversationId(null);
-                });
-              }}
-            />
-          </HStack>
+                })
+                .catch((problem: unknown) => {
+                  setClearProblem(fill(s.repFailed, { action: copy.askClear, reason: errorText(problem) }).trim());
+                })
+                .finally(() => setConfirmClear(false));
+            }}
+          />
         </VStack>
       ) : null}
     </VStack>
@@ -865,7 +912,7 @@ function TurnView({
   turn: Turn;
   copy: Copy;
   chatbotName: string;
-  uiLanguage: string;
+  uiLanguage: Language;
   titleOf: (id: string) => string;
   onCite: (citation: Citation) => void;
   onPick: (transcript: Transcript) => void;

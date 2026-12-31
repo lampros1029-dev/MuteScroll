@@ -1,5 +1,6 @@
-//! Numbers written as digits or as words (English and Greek), with the words around them, for
-//! the number checks in [`crate::verify`] (ULTRAPLAN §4.7, review R3-M6).
+//! Numbers written as digits or as words, with the words around them, for the number checks in
+//! [`crate::verify`] (ULTRAPLAN §4.7, review R3-M6). The words here are English and Greek; the
+//! other languages of the app are in [`crate::number_words`].
 //!
 //! - `eighteen`, `18` and `δεκαοκτώ` are one value. `three hundred seventy-five`, `εκατόν
 //!   είκοσι`, `2.5 million` and `δύο χιλιάδες` are composed. A lone `one`, `ένα` or `μία` is an
@@ -13,6 +14,9 @@ use std::sync::OnceLock;
 
 use msd_normalize::noise::is_stopword;
 use msd_normalize::{normalize_text, stem_token};
+
+use crate::lang::Lang;
+use crate::number_words;
 
 pub(crate) fn trim_int(int: &str) -> String {
     let trimmed = int.trim_start_matches('0');
@@ -122,7 +126,22 @@ struct Span {
     end: usize,
 }
 
-fn lex(text: &str) -> Vec<Span> {
+/// `10 000` in French: a space of any width before each group of three digits.
+fn is_group(
+    chars: &[(usize, char)],
+    space: usize,
+    digits_before: usize,
+    lang: Option<Lang>,
+) -> bool {
+    let narrow = matches!(chars[space].1, '\u{a0}' | '\u{202f}' | '\u{2009}');
+    if !(narrow || (chars[space].1 == ' ' && lang == Some(Lang::Fr))) {
+        return false;
+    }
+    let digit = |i: usize| chars.get(i).is_some_and(|c| c.1.is_ascii_digit());
+    (1..=3).contains(&digits_before) && (1..=3).all(|k| digit(space + k)) && !digit(space + 4)
+}
+
+fn lex(text: &str, lang: Option<Lang>) -> Vec<Span> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     let byte_at = |i: usize| if i < n { chars[i].0 } else { text.len() };
@@ -134,17 +153,25 @@ fn lex(text: &str) -> Vec<Span> {
         if c.is_ascii_digit() {
             let start = i;
             let mut j = i;
+            let mut run = 0;
             while j < n {
                 let cj = chars[j].1;
                 let separator =
                     matches!(cj, '.' | ',' | ':') && ch(j + 1).is_some_and(|d| d.is_ascii_digit());
-                if cj.is_ascii_digit() || separator {
-                    j += 1;
+                if cj.is_ascii_digit() {
+                    run += 1;
+                } else if separator || is_group(&chars, j, run, lang) {
+                    run = 0;
                 } else {
                     break;
                 }
+                j += 1;
             }
-            let body: String = chars[start..j].iter().map(|c| c.1).collect();
+            let body: String = chars[start..j]
+                .iter()
+                .map(|c| c.1)
+                .filter(|c| !c.is_whitespace())
+                .collect();
             let line_start = chars[..start]
                 .iter()
                 .rev()
@@ -197,7 +224,12 @@ fn lex(text: &str) -> Vec<Span> {
                     break;
                 }
             }
-            let raw: String = chars[start..j].iter().map(|c| c.1).collect();
+            let mut raw: String = chars[start..j].iter().map(|c| c.1).collect();
+            if raw == "R" && ch(j) == Some('$') {
+                // "R$ 10" are reais, not dollars.
+                raw.push('$');
+                j += 1;
+            }
             out.push(Span {
                 lex: Lex::Word(fold_word(&raw)),
                 start: byte_at(start),
@@ -237,7 +269,7 @@ fn lex(text: &str) -> Vec<Span> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Word {
+pub(crate) enum Word {
     /// 0–9.
     Unit(u64),
     /// 10–19.
@@ -515,6 +547,15 @@ impl Compose {
                 self.last_scale = Some(1_000);
                 Last::Scale
             }
+            // "dos mil millones", "dois mil e quinhentos milhões": a thousand times a million.
+            Word::Scale(s)
+                if s > 1_000 && self.last_scale == Some(1_000) && self.total < 1_000_000 =>
+            {
+                self.total = self.value().saturating_mul(s);
+                self.current = 0;
+                self.last_scale = Some(s);
+                Last::Scale
+            }
             Word::Scale(s) => {
                 if self.current == 0 || self.last_scale.is_some_and(|last| last <= s) {
                     return false;
@@ -557,30 +598,65 @@ fn word_at(spans: &[Span], i: usize) -> Option<&str> {
     }
 }
 
+/// The number word at span `i` and how many spans it takes.
+fn number_at(spans: &[Span], i: usize, lang: Option<Lang>) -> Option<(Word, usize)> {
+    match lang.filter(|lang| number_words::speaks(*lang)) {
+        Some(lang) => {
+            let words: Vec<&str> = (i..i + 5).map_while(|k| word_at(spans, k)).collect();
+            number_words::word_at(lang, &words)
+        }
+        None => word_at(spans, i).and_then(number_word).map(|w| (w, 1)),
+    }
+}
+
+/// The number at span `i`, after an "and", is one of its own and not the rest of `acc`:
+/// "between two hundred and three hundred", "entre cinco mil e dez mil".
+fn starts_another(text: &str, spans: &[Span], i: usize, lang: Option<Lang>, acc: &Compose) -> bool {
+    match (acc.last, acc.last_scale) {
+        (Some(Last::Hundred), _) => number_at(spans, i, lang)
+            .and_then(|(_, used)| number_at(spans, i + used, lang))
+            .is_some_and(|(next, _)| next == Word::Hundred),
+        (Some(Last::Scale), Some(scale)) => compose_at(text, spans, i, lang)
+            .and_then(|(tok, _)| match tok.kind {
+                Kind::Number { forms, .. } => forms.first()?.parse::<f64>().ok(),
+                _ => None,
+            })
+            .is_some_and(|value| value >= scale as f64),
+        _ => false,
+    }
+}
+
 /// Number words starting at `i`: the token and how many spans it used.
-fn compose_at(text: &str, spans: &[Span], i: usize) -> Option<(Tok, usize)> {
+fn compose_at(text: &str, spans: &[Span], i: usize, lang: Option<Lang>) -> Option<(Tok, usize)> {
     let mut acc = Compose::default();
     let mut j = i;
     let mut used = 0;
     while let Some(word) = word_at(spans, j) {
-        if word == "and" && matches!(acc.last, Some(Last::Hundred) | Some(Last::Scale)) {
-            // "one hundred and five"
-            let joins = word_at(spans, j + 1)
-                .and_then(number_word)
-                .is_some_and(|w| matches!(w, Word::Unit(_) | Word::Teen(_) | Word::Tens(_)));
-            if joins {
+        let and = match lang.filter(|lang| number_words::speaks(*lang)) {
+            Some(lang) => number_words::joins(lang, word),
+            None => word == "and",
+        };
+        if and && matches!(acc.last, Some(Last::Hundred) | Some(Last::Scale)) {
+            // "one hundred and five", "dois mil e duzentos"
+            let joins = number_at(spans, j + 1, lang).is_some_and(|(w, _)| match lang {
+                // Only "mille et un"; "deux cents et trois cents" are two numbers.
+                Some(Lang::Fr) => matches!(w, Word::Unit(1)) && acc.last == Some(Last::Scale),
+                Some(Lang::Pt) if matches!(w, Word::Hundreds(_)) => true,
+                _ => matches!(w, Word::Unit(_) | Word::Teen(_) | Word::Tens(_)),
+            });
+            if joins && !starts_another(text, spans, j + 1, lang, &acc) {
                 j += 1;
                 continue;
             }
             break;
         }
-        let Some(number) = number_word(word) else {
+        let Some((number, words)) = number_at(spans, j, lang) else {
             break;
         };
         if !acc.add(number) {
             break;
         }
-        j += 1;
+        j += words;
         used = j - i;
     }
     if acc.words == 0 || (acc.words == 1 && acc.value() == 1) {
@@ -588,10 +664,16 @@ fn compose_at(text: &str, spans: &[Span], i: usize) -> Option<(Tok, usize)> {
     }
     let mut form = acc.value().to_string();
     // "three point five", "τρία κόμμα πέντε"
-    if matches!(word_at(spans, i + used), Some("point" | "κομμα")) {
+    let mark = word_at(spans, i + used).is_some_and(|word| {
+        match lang.filter(|lang| number_words::speaks(*lang)) {
+            Some(lang) => number_words::is_decimal_mark(lang, word),
+            None => matches!(word, "point" | "κομμα"),
+        }
+    });
+    if mark {
         let mut digits = String::new();
         let mut k = i + used + 1;
-        while let Some(Word::Unit(d)) = word_at(spans, k).and_then(number_word) {
+        while let Some((Word::Unit(d), 1)) = number_at(spans, k, lang) {
             digits.push_str(&d.to_string());
             k += 1;
         }
@@ -617,8 +699,16 @@ fn compose_at(text: &str, spans: &[Span], i: usize) -> Option<(Tok, usize)> {
     ))
 }
 
-fn tokens(text: &str) -> Vec<Tok> {
-    let spans = lex(text);
+/// thousand, million and their like after digits.
+fn scale_after(word: &str, lang: Option<Lang>) -> Option<u64> {
+    match lang.filter(|lang| number_words::speaks(*lang)) {
+        Some(lang) => number_words::scale_of(lang, word),
+        None => scale_of(word),
+    }
+}
+
+fn tokens(text: &str, lang: Option<Lang>) -> Vec<Tok> {
+    let spans = lex(text, lang);
     let mut out: Vec<Tok> = Vec::new();
     let mut i = 0;
     while i < spans.len() {
@@ -643,16 +733,26 @@ fn tokens(text: &str) -> Vec<Tok> {
                 let mut used = 1;
                 if *percent {
                     raw.push('%');
-                } else if let Some(scale) = word_at(&spans, i + 1).and_then(scale_of) {
-                    // "2.5 million", "3 χιλιάδες"
-                    let zeros = scale.to_string().len() - 1;
-                    let multiplied: Vec<String> =
-                        forms.iter().filter_map(|f| scaled(f, zeros)).collect();
-                    if !multiplied.is_empty() {
+                } else {
+                    // "2.5 million", "3 χιλιάδες", and "200 mil millones", which has two.
+                    let mut last = None;
+                    while let Some(scale) =
+                        word_at(&spans, i + used).and_then(|word| scale_after(word, lang))
+                    {
+                        if last.is_some_and(|last| last != 1_000 || scale <= last) {
+                            break;
+                        }
+                        let zeros = scale.to_string().len() - 1;
+                        let multiplied: Vec<String> =
+                            forms.iter().filter_map(|f| scaled(f, zeros)).collect();
+                        if multiplied.is_empty() {
+                            break;
+                        }
                         forms = multiplied;
-                        end = spans[i + 1].end;
+                        end = spans[i + used].end;
                         raw = text[span.start..end].to_string();
-                        used = 2;
+                        used += 1;
+                        last = Some(scale);
                     }
                 }
                 out.push(Tok {
@@ -670,7 +770,10 @@ fn tokens(text: &str) -> Vec<Tok> {
             Lex::Word(word) => {
                 let next = word_at(&spans, i + 1);
                 let percent = (word == "per" && next == Some("cent"))
-                    || (word == "τοισ" && matches!(next, Some("εκατο" | "εκατον")));
+                    || (word == "τοισ" && matches!(next, Some("εκατο" | "εκατον")))
+                    || lang.is_some_and(|lang| {
+                        number_words::is_percent(lang, word, next.unwrap_or_default())
+                    });
                 if percent {
                     out.push(Tok {
                         kind: Kind::Word("percent".into()),
@@ -680,7 +783,7 @@ fn tokens(text: &str) -> Vec<Tok> {
                     i += 2;
                     continue;
                 }
-                if let Some((tok, used)) = compose_at(text, &spans, i) {
+                if let Some((tok, used)) = compose_at(text, &spans, i, lang) {
                     out.push(tok);
                     i += used;
                     continue;
@@ -719,9 +822,35 @@ pub struct Mention {
     pub before: Vec<(String, usize, usize)>,
     /// End of the next 3 words or numbers after it, up to the next break (for quoting it).
     pub phrase_end: usize,
+    /// Language the words were read in (`None`: English and Greek together).
+    pub lang: Option<Lang>,
 }
 
+/// "Speaker 2" in the words an answer may use for it.
+const SPEAKER_WORDS: &[&str] = &[
+    "speaker",
+    "ομιλητησ",
+    "ομιλητη",
+    "ομιλητρια",
+    "hablante",
+    "orador",
+    "oradora",
+    "locutor",
+    "sprecher",
+    "sprecherin",
+    "locuteur",
+    "locutrice",
+    "intervenant",
+    "falante",
+];
+
 impl Mention {
+    /// The number of a speaker label, which says who and not how many.
+    pub fn names_a_speaker(&self) -> bool {
+        let before = self.before.last().map(|(word, _, _)| word.as_str());
+        before.is_some_and(|word| SPEAKER_WORDS.contains(&word))
+    }
+
     pub fn shares_value(&self, other: &Mention) -> bool {
         self.forms.iter().any(|f| other.forms.contains(f))
     }
@@ -729,7 +858,12 @@ impl Mention {
 
 /// Every number in a text (digits and number words). Strip citation markers first.
 pub fn mentions(text: &str) -> Vec<Mention> {
-    let toks = tokens(text);
+    mentions_in(text, None)
+}
+
+/// [`mentions`] of a text in a known language.
+pub fn mentions_in(text: &str, lang: Option<Lang>) -> Vec<Mention> {
+    let toks = tokens(text, lang);
     let mut out = Vec::new();
     for (i, tok) in toks.iter().enumerate() {
         let Kind::Number {
@@ -773,6 +907,7 @@ pub fn mentions(text: &str) -> Vec<Mention> {
             after,
             before,
             phrase_end,
+            lang,
         });
     }
     out
@@ -780,6 +915,15 @@ pub fn mentions(text: &str) -> Vec<Mention> {
 
 /// Canonical stems of one folded word: `°c` → degree + celsius, `€` / `ευρώ` → euro.
 pub fn canon(word: &str) -> Vec<String> {
+    canon_in(word, None)
+}
+
+/// [`canon`] of a word in a known language: `Grad` and `grados` are degrees too.
+fn canon_in(word: &str, lang: Option<Lang>) -> Vec<String> {
+    let own = lang.filter(|lang| number_words::speaks(*lang));
+    if let Some(unit) = own.and_then(|lang| number_words::unit(lang, word)) {
+        return vec![stem_token(unit, None)];
+    }
     let words: &[&str] = match word {
         "%" | "percent" | "pct" => &["percent"],
         "°c" | "κελσιου" => &["degree", "celsius"],
@@ -790,6 +934,7 @@ pub fn canon(word: &str) -> Vec<String> {
             &["dollar"]
         }
         "£" | "gbp" => &["pound"],
+        "r$" | "brl" | "reais" => &["brl"],
         "kg" | "kgs" | "kilo" | "kilos" | "kilogram" | "kilograms" | "kilogramme"
         | "kilogrammes" => &["kilogram"],
         "g" | "gr" | "gram" | "grams" | "gramme" | "grammes" => &["gram"],
@@ -805,11 +950,34 @@ pub fn canon(word: &str) -> Vec<String> {
         _ => &[],
     };
     if words.is_empty() {
-        vec![stem_token(word, None)]
+        let stem_as = own.filter(|_| !SAME_EVERYWHERE.contains(&word));
+        vec![stem_token(word, stem_as.map(Lang::code))]
     } else {
         words.iter().map(|w| stem_token(w, None)).collect()
     }
 }
+
+/// Units written alike in every language: no language's endings are taken off them.
+const SAME_EVERYWHERE: &[&str] = &[
+    "celsius",
+    "fahrenheit",
+    "kelvin",
+    "kcal",
+    "watt",
+    "watts",
+    "volt",
+    "volts",
+    "byte",
+    "bytes",
+    "kilobyte",
+    "kilobytes",
+    "megabyte",
+    "megabytes",
+    "gigabyte",
+    "gigabytes",
+    "terabyte",
+    "terabytes",
+];
 
 /// Units and measures (folded) whose addition next to a number changes what it says.
 const UNIT_WORDS: &[&str] = &[
@@ -873,6 +1041,7 @@ const UNIT_WORDS: &[&str] = &[
     "inches",
     "euro",
     "dollar",
+    "brl",
     "cent",
     "cents",
     "calorie",
@@ -1042,10 +1211,12 @@ pub fn qualifier(mention: &Mention, loose: bool) -> Option<(Qualifier, usize)> {
         return Some((Qualifier::Negative, mention.start));
     }
     let words: Vec<&str> = mention.before.iter().map(|(w, _, _)| w.as_str()).collect();
-    let mut table: Vec<&(&str, Qualifier)> = STRONG.iter().collect();
-    if loose {
-        table.extend(LOOSE.iter());
-    }
+    let own = mention.lang.filter(|lang| number_words::speaks(*lang));
+    let mut table: Vec<&(&str, Qualifier)> = match own {
+        Some(lang) => number_words::bounds(lang, loose),
+        None if loose => STRONG.iter().chain(LOOSE).collect(),
+        None => STRONG.iter().collect(),
+    };
     // Longest phrase first, so "no more than" wins over "more than".
     table.sort_by_key(|(phrase, _)| std::cmp::Reverse(phrase.split(' ').count()));
     for (phrase, kind) in table {
@@ -1066,16 +1237,17 @@ pub fn units_next_to(mention: &Mention) -> (Vec<String>, usize, usize) {
     let mut start = mention.start;
     let mut end = mention.end;
     if let Some((sign, sign_start, _)) = mention.before.last() {
-        if matches!(sign.as_str(), "€" | "$" | "£") {
-            out.extend(canon(sign));
+        if matches!(sign.as_str(), "€" | "$" | "£" | "r$") {
+            out.extend(canon_in(sign, mention.lang));
             start = *sign_start;
         }
     }
     for (word, _, word_end) in mention.after.iter().take(3) {
-        if is_stopword(word, None) {
+        let own = mention.lang.filter(|lang| number_words::speaks(*lang));
+        if is_stopword(word, own.map(Lang::code)) {
             break;
         }
-        for stem in canon(word) {
+        for stem in canon_in(word, mention.lang) {
             if is_unit(&stem) && !out.contains(&stem) {
                 out.push(stem);
                 end = *word_end;
@@ -1090,7 +1262,7 @@ pub fn context_stems(mention: &Mention) -> Vec<String> {
     let mut out = Vec::new();
     let before = mention.before.iter().rev().take(2);
     for (word, _, _) in mention.after.iter().chain(before) {
-        for stem in canon(word) {
+        for stem in canon_in(word, mention.lang) {
             if !out.contains(&stem) {
                 out.push(stem);
             }
@@ -1130,6 +1302,16 @@ mod tests {
         // A lone "one" is a pronoun or an article.
         assert!(values("one of them said it").is_empty());
         assert_eq!(values("one hundred"), vec!["100"]);
+        // The two ends of a range stay two numbers.
+        assert_eq!(
+            values("between two hundred and three hundred people"),
+            vec!["200", "300"]
+        );
+        assert_eq!(
+            values("between five thousand and ten thousand"),
+            vec!["5000", "10000"]
+        );
+        assert_eq!(values("two thousand and three hundred"), vec!["2300"]);
     }
 
     #[test]
@@ -1150,6 +1332,172 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].forms, vec!["5"]);
         assert_eq!(found[0].after[0].0, "percent");
+    }
+
+    #[test]
+    fn number_words_compose_in_the_other_languages() {
+        let cases: [(Lang, &[(&str, &str)]); 4] = [
+            (
+                Lang::Es,
+                &[
+                    ("dieciocho grados", "18"),
+                    ("veintiún días", "21"),
+                    ("trescientos setenta y cinco gramos", "375"),
+                    ("ciento cinco personas", "105"),
+                    ("cien euros", "100"),
+                    ("dos mil veinticuatro", "2024"),
+                    ("mil quinientos asistentes", "1500"),
+                    ("tres millones", "3000000"),
+                    ("2,5 millones", "2500000"),
+                    ("tres coma cinco", "3.5"),
+                ],
+            ),
+            (
+                Lang::Pt,
+                &[
+                    ("dezoito graus", "18"),
+                    ("vinte e um dias", "21"),
+                    ("trezentos e setenta e cinco gramas", "375"),
+                    ("cento e cinco pessoas", "105"),
+                    ("dois mil e vinte e quatro", "2024"),
+                    ("mil e quinhentos", "1500"),
+                    ("três milhões", "3000000"),
+                    ("três vírgula cinco", "3.5"),
+                ],
+            ),
+            (
+                Lang::Fr,
+                &[
+                    ("dix-huit degrés", "18"),
+                    ("vingt et un jours", "21"),
+                    ("trois cent soixante-quinze grammes", "375"),
+                    ("soixante et onze", "71"),
+                    ("quatre-vingts euros", "80"),
+                    ("quatre-vingt-dix-sept", "97"),
+                    ("deux mille vingt-quatre", "2024"),
+                    ("mille cinq cents", "1500"),
+                    ("deux cent mille", "200000"),
+                    ("un million", "1000000"),
+                    ("trois virgule cinq", "3.5"),
+                    ("10 000 euros", "10000"),
+                    ("10\u{202f}000 euros", "10000"),
+                ],
+            ),
+            (
+                Lang::De,
+                &[
+                    ("achtzehn Grad", "18"),
+                    ("einundzwanzig Tage", "21"),
+                    ("dreihundertfünfundsiebzig Gramm", "375"),
+                    ("hundert Euro", "100"),
+                    ("zweitausendvierundzwanzig", "2024"),
+                    ("neunzehnhundertfünfundneunzig", "1995"),
+                    ("eintausendfünfhundert", "1500"),
+                    ("zwei Millionen", "2000000"),
+                    ("2,5 Millionen", "2500000"),
+                    ("drei Komma fünf", "3.5"),
+                ],
+            ),
+        ];
+        for (lang, rows) in cases {
+            for (text, want) in rows {
+                let found: Vec<String> = mentions_in(text, Some(lang))
+                    .into_iter()
+                    .map(|m| m.forms.join("|"))
+                    .collect();
+                assert_eq!(found, vec![want.to_string()], "{lang:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn thousands_of_millions_and_ranges_in_the_other_languages() {
+        let read = |lang: Lang, text: &str| -> Vec<String> {
+            mentions_in(text, Some(lang))
+                .into_iter()
+                .map(|m| m.forms.join("|"))
+                .collect()
+        };
+        for (lang, text, want) in [
+            (Lang::Es, "dos mil millones de euros", "2000000000"),
+            (Lang::Es, "mil millones", "1000000000"),
+            (
+                Lang::Es,
+                "doscientos cincuenta mil millones",
+                "250000000000",
+            ),
+            (Lang::Es, "dos mil quinientos millones", "2500000000"),
+            (Lang::Es, "200 mil millones", "200000000000"),
+            (Lang::Es, "2 mil personas", "2000"),
+            (Lang::Pt, "dois mil milhões", "2000000000"),
+            (Lang::Pt, "um milhão e duzentos mil", "1200000"),
+            (Lang::Pt, "cento e dez mil", "110000"),
+            (Lang::Pt, "cinco mil e duzentos", "5200"),
+            (Lang::Fr, "mille et une nuits", "1001"),
+        ] {
+            assert_eq!(read(lang, text), vec![want.to_string()], "{lang:?}: {text}");
+        }
+        for (lang, text, want) in [
+            (Lang::Fr, "entre deux cents et trois cents", ["200", "300"]),
+            (
+                Lang::Fr,
+                "entre deux mille et trois mille",
+                ["2000", "3000"],
+            ),
+            (Lang::Fr, "entre cent et cent vingt", ["100", "120"]),
+            (Lang::Pt, "entre cinco mil e dez mil", ["5000", "10000"]),
+            (Lang::Pt, "entre duzentos e trezentos", ["200", "300"]),
+            (Lang::Es, "entre dos mil y tres mil", ["2000", "3000"]),
+            (
+                Lang::De,
+                "zwischen zweihundert und dreihundert",
+                ["200", "300"],
+            ),
+        ] {
+            assert_eq!(read(lang, text), want, "{lang:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn reais_are_not_dollars_and_celsius_is_celsius_in_every_language() {
+        let units = |lang: Lang, text: &str| units_next_to(&mentions_in(text, Some(lang))[0]).0;
+        assert_eq!(units(Lang::Pt, "custa R$ 10 por mês"), canon("r$"));
+        assert_eq!(units(Lang::Pt, "custa 10 reais por mês"), canon("r$"));
+        assert_ne!(units(Lang::Pt, "custa R$ 10"), canon("$"));
+        assert_eq!(units(Lang::Pt, "custa $ 10"), canon("$"));
+        for (lang, text) in [
+            (Lang::Es, "18 grados Celsius"),
+            (Lang::Pt, "18 graus Celsius"),
+            (Lang::Fr, "18 degrés Celsius"),
+            (Lang::De, "18 Grad Celsius"),
+        ] {
+            assert_eq!(units(lang, text), canon("°c"), "{text}");
+        }
+    }
+
+    #[test]
+    fn articles_and_percent_phrases_in_the_other_languages() {
+        for (lang, text) in [
+            (Lang::Es, "una vez más"),
+            (Lang::Es, "uno de ellos"),
+            (Lang::Pt, "uma vez e meia hora"),
+            (Lang::Fr, "une fois"),
+            (Lang::De, "eine Frage"),
+        ] {
+            assert!(mentions_in(text, Some(lang)).is_empty(), "{lang:?}: {text}");
+        }
+        for (lang, text) in [
+            (Lang::Es, "cinco por ciento"),
+            (Lang::Pt, "cinco por cento"),
+            (Lang::Fr, "cinq pour cent"),
+            (Lang::De, "fünf Prozent"),
+        ] {
+            let found = mentions_in(text, Some(lang));
+            assert_eq!(found.len(), 1, "{lang:?}: {text}");
+            assert_eq!(found[0].forms, vec!["5"], "{lang:?}");
+            let (units, _, _) = units_next_to(&found[0]);
+            assert_eq!(units, canon("percent"), "{lang:?}: {text}");
+        }
     }
 
     #[test]

@@ -1088,6 +1088,7 @@ fn a_question_ends_the_start_up_benchmark_and_waits_until_it_has_given_way() {
         "fake",
         &dir.join("bench-logs"),
         None,
+        None,
         &|| chat.is_asked(),
     );
     assert!(
@@ -1109,6 +1110,47 @@ fn a_question_ends_the_start_up_benchmark_and_waits_until_it_has_given_way() {
     let outcome = question.join().unwrap().unwrap();
     assert!(outcome.text.contains("42,500"), "{}", outcome.text);
     assert!(!chat.is_asked(), "answered");
+    server.stop();
+}
+
+#[test]
+fn a_question_during_the_benchmark_gets_the_model_that_is_already_loading() {
+    let dir = scratch("bench-shares-the-model");
+    // The model that answers takes 4 s to load ("lateready"), and the question comes meanwhile.
+    let name = "lateready-answers.gguf";
+    let server = ManagedServer::new(config(&dir, ServerRole::Chat, name, Device::Cpu));
+    let chat = Arc::new(LlamaChat::new(Arc::clone(&server), "Fake-2B", 4096));
+    chat.set_measuring(true);
+    let asking = Arc::clone(&chat);
+    let question = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        asking.stream(&ask("Budget?"), &GenParams::default(), &mut |_| true)
+    });
+    let choice = msd_hw::tier::TierChoice {
+        tier: msd_hw::tier::Tier::T1,
+        reason: String::new(),
+        gpu: None,
+    };
+    let file = msd_runtime::models::run_benchmark(
+        &fake_exe(),
+        &dir.join("models").join(name),
+        &msd_hw::probe(),
+        &choice,
+        &Device::Cpu,
+        None,
+        "Fake-2B",
+        "fake",
+        &dir.join("bench-logs"),
+        None,
+        Some(chat.as_ref()),
+        &|| chat.is_asked(),
+    );
+    assert_eq!(msd_runtime::models::bench_choice(&file), None);
+    assert!(chat.is_warm(), "the load was finished for the question");
+    chat.set_measuring(false);
+    let outcome = question.join().unwrap().unwrap();
+    assert!(outcome.text.contains("42,500"), "{}", outcome.text);
+    assert_eq!(server.generation(), 1, "loaded once");
     server.stop();
 }
 

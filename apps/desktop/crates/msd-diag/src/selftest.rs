@@ -49,7 +49,7 @@ pub fn quick_self_test(data_root_writable: bool, search_ready: bool) -> DiagRepo
     }
 }
 
-/// One start check. `kind` is a stable id the UI turns into English or Greek text with a next
+/// One start check. `kind` is a stable id the UI turns into text in its language with a next
 /// step; `ok: false` always carries one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartCheck {

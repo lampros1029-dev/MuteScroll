@@ -6,6 +6,9 @@
 //! Website (`apps/web/src/lib/transcript/markdown.ts`): `# Title`, then
 //! `Platform: Public video · Author: Ada · Duration: 2:05 · Language: English · Method: Platform captions · Source: <url>`,
 //! then one `[MM:SS] Speaker N: text` line per segment.
+//!
+//! Both can leave out the times, the speakers or the title and facts, and join lines into
+//! paragraphs. TXT and DOCX exports can carry the same title and facts lines ([`plain_head`]).
 
 use msd_types::{CanonicalSegment, CanonicalTranscript, TimeQuality};
 
@@ -13,6 +16,7 @@ use crate::merge::{
     drop_empty, fill_end_times, job_id_from_name, map_speakers, parse_timestamp_ms,
     plausible_duration, repair_non_monotonic, split_speaker_prefix, title_from_name,
 };
+use crate::untimed::untimed_segments;
 
 const SOURCE_LABELS: &[(&str, &str, Option<&str>)] = &[
     // (label, platform, content_type)
@@ -45,18 +49,69 @@ pub fn looks_like_copy_markdown(text: &str) -> bool {
     let Some((first, facts)) = first_two_lines(text) else {
         return false;
     };
-    first.starts_with("# ") && facts.starts_with("Platform:") && facts.contains("Duration:")
+    first.starts_with("# ") && is_copy_facts(facts)
+}
+
+/// The website's facts line. A partial transcript of a recording of unknown length has no
+/// `Duration:`; the method is always there.
+fn is_copy_facts(line: &str) -> bool {
+    line.starts_with("Platform:") && (line.contains("Duration:") || line.contains(" · Method: "))
+}
+
+/// The API's facts line in a TXT or DOCX file, where no `# ` tells the line above is a title.
+fn is_plain_api_facts(line: &str) -> bool {
+    let mut parts = line.split(" · ");
+    let first = parts.next().unwrap_or_default();
+    SOURCE_LABELS.iter().any(|(label, _, _)| first == *label)
+        && parts.any(|part| part.starts_with("method "))
 }
 
 #[derive(Default)]
-struct Facts {
-    language: Option<String>,
-    method: Option<String>,
-    creator: Option<String>,
-    source_url: Option<String>,
-    duration_s: Option<f64>,
-    platform: Option<String>,
-    content_type: Option<String>,
+pub(crate) struct Facts {
+    pub language: Option<String>,
+    pub method: Option<String>,
+    pub creator: Option<String>,
+    pub source_url: Option<String>,
+    pub duration_s: Option<f64>,
+    /// How far a partial transcript goes; its last line does not end with the recording.
+    pub transcribed_s: Option<f64>,
+    pub platform: Option<String>,
+    pub content_type: Option<String>,
+}
+
+impl Facts {
+    /// Where the last line ends at the latest.
+    pub fn end_s(&self) -> Option<f64> {
+        self.transcribed_s.or(self.duration_s)
+    }
+
+    pub fn put_into(self, transcript: &mut CanonicalTranscript) {
+        transcript.language = self.language;
+        transcript.method = self.method;
+        transcript.creator = self.creator;
+        transcript.source_url = self.source_url;
+        transcript.duration_s = self.duration_s;
+        transcript.platform = self.platform;
+        transcript.content_type = self.content_type;
+    }
+}
+
+/// The title and facts lines a TXT or DOCX export opens with when details are on, and the text
+/// after them. `None` when the second line is not a facts line, so no words are ever lost.
+pub(crate) fn plain_head(text: &str) -> Option<(String, Facts, &str)> {
+    let (title, line) = first_two_lines(text)?;
+    let mut facts = Facts::default();
+    if is_copy_facts(line) {
+        parse_copy_facts(line, &mut facts);
+    } else if is_plain_api_facts(line) {
+        parse_api_facts(line, &mut facts);
+    } else {
+        return None;
+    }
+    let after_title = text.find(title)? + title.len();
+    let body = after_title + text[after_title..].find(line)? + line.len();
+    let title = title.strip_prefix("# ").unwrap_or(title).trim();
+    Some((title.to_string(), facts, &text[body..]))
 }
 
 pub fn parse_markdown(file_name: &str, text: &str) -> CanonicalTranscript {
@@ -67,18 +122,29 @@ pub fn parse_markdown(file_name: &str, text: &str) -> CanonicalTranscript {
     let mut segments = Vec::new();
     let mut saw_heading = false;
     let mut saw_facts = false;
+    // Without a single time the export was made with timestamps off: paragraphs, not lines.
+    let untimed = !text
+        .lines()
+        .any(|line| markdown_stamp(line.trim()).is_some());
+    let mut untimed_body = String::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            untimed_body.push('\n');
             continue;
         }
-        if !saw_heading {
+        if !saw_heading && untimed_body.trim().is_empty() {
             if let Some(heading) = trimmed.strip_prefix("# ") {
                 title = unescape_markdown(heading.trim());
                 saw_heading = true;
                 continue;
             }
+        }
+        if untimed && !(saw_heading && !saw_facts && (copy_layout || api_layout)) {
+            untimed_body.push_str(&unescape_block_marker(trimmed));
+            untimed_body.push('\n');
+            continue;
         }
         if saw_heading && !saw_facts && segments.is_empty() && markdown_stamp(trimmed).is_none() {
             saw_facts = true;
@@ -105,30 +171,39 @@ pub fn parse_markdown(file_name: &str, text: &str) -> CanonicalTranscript {
         }
     }
 
-    let (mut segments, _) = drop_empty(segments);
-    repair_non_monotonic(&mut segments);
-    fill_end_times(&mut segments, facts.duration_s);
+    let (source_format, format_rank) = match (untimed, copy_layout) {
+        (true, _) => ("untimed", 9),
+        (false, true) => ("copy_markdown", 4),
+        (false, false) => ("api_markdown", 3),
+    };
+    let (mut segments, _) = drop_empty(if untimed {
+        untimed_segments(&untimed_body)
+    } else {
+        segments
+    });
+    if !untimed {
+        repair_non_monotonic(&mut segments);
+        fill_end_times(&mut segments, facts.end_s());
+    }
     map_speakers(&mut segments);
-    CanonicalTranscript {
+    let mut transcript = CanonicalTranscript {
         schema_v: 1,
         title,
-        creator: facts.creator,
-        language: facts.language,
-        method: facts.method,
-        source_url: facts.source_url,
+        creator: None,
+        language: None,
+        method: None,
+        source_url: None,
         job_id: job_id_from_name(file_name),
-        platform: facts.platform,
-        content_type: facts.content_type,
-        duration_s: facts.duration_s,
-        source_format: if copy_layout {
-            "copy_markdown".to_string()
-        } else {
-            "api_markdown".to_string()
-        },
-        format_rank: if copy_layout { 4 } else { 3 },
+        platform: None,
+        content_type: None,
+        duration_s: None,
+        source_format: source_format.to_string(),
+        format_rank,
         segments,
         uncertain_spans: Vec::new(),
-    }
+    };
+    facts.put_into(&mut transcript);
+    transcript
 }
 
 fn markdown_stamp(line: &str) -> Option<(&str, &str)> {
@@ -156,8 +231,16 @@ fn parse_api_facts(line: &str, facts: &mut Facts) {
             facts.method = non_empty(value);
         } else if let Some(value) = part.strip_prefix("duration ") {
             facts.duration_s = parse_duration(value.trim());
+        } else if let Some(value) = part.strip_prefix("first ") {
+            facts.transcribed_s = parse_coverage(value);
         }
     }
+}
+
+/// `first 00:10:00 of 01:00:00`, or without the length when it is not known.
+fn parse_coverage(value: &str) -> Option<f64> {
+    let covered = value.trim().trim_start_matches("first ");
+    parse_duration(covered.split(" of ").next()?.trim())
 }
 
 /// `Platform: … · Author: … · Duration: … · Language: English · Method: … · Source: <url>`.
@@ -186,6 +269,8 @@ fn parse_copy_facts(line: &str, facts: &mut Facts) {
             }
         } else if let Some(value) = part.strip_prefix("Duration:") {
             facts.duration_s = parse_duration(value.trim());
+        } else if let Some(value) = part.strip_prefix("Transcribed:") {
+            facts.transcribed_s = parse_coverage(value);
         }
     }
 }
@@ -267,6 +352,25 @@ fn unescape_markdown(text: &str) -> String {
     out
 }
 
+/// Reverse of the exporters' `escapeBlockMarkers`: without a time in front, a line that starts
+/// like a list, quote, heading, rule, fence or link definition gets a backslash there.
+fn unescape_block_marker(line: &str) -> String {
+    if let Some(rest) = line.strip_prefix('\\') {
+        if rest.starts_with(['<', '>', '#', '-', '+', '*', '_', '`', '~', '[']) {
+            return rest.to_string();
+        }
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if (1..=9).contains(&digits) {
+        if let Some(rest) = line[digits..].strip_prefix('\\') {
+            if rest.starts_with(['.', ')']) {
+                return format!("{}{rest}", &line[..digits]);
+            }
+        }
+    }
+    line.to_string()
+}
+
 fn non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -325,6 +429,49 @@ mod tests {
         assert_eq!(parsed.duration_s, Some(125.0));
         assert_eq!(parsed.segments[0].speaker.as_deref(), Some("Speaker 1"));
         assert_eq!(parsed.format_rank, 4);
+    }
+
+    #[test]
+    fn markdown_without_times_keeps_every_line_and_its_first_characters() {
+        let text = "# Shopping\n\nuploaded audio file · language en · method asr · duration 00:01:00\n\nSpeaker 1: My number is 3.\n\nSpeaker 2: Mine too.\n\n\\- five degrees outside\n\n7\\) seven\n";
+        let parsed = parse_markdown("transcript.md", text);
+        assert_eq!(parsed.title, "Shopping");
+        assert_eq!(parsed.source_format, "untimed");
+        assert_eq!(parsed.format_rank, 9);
+        assert_eq!(parsed.language.as_deref(), Some("en"));
+        assert_eq!(parsed.duration_s, Some(60.0));
+        let texts: Vec<&str> = parsed.segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "My number is 3.",
+                "Mine too.",
+                "- five degrees outside",
+                "7) seven"
+            ]
+        );
+        assert_eq!(parsed.segments[1].speaker.as_deref(), Some("Speaker 2"));
+        assert!(parsed.segments.iter().all(|s| s.start_ms.is_none()));
+        // With details off there is no heading, and with a heading of its own a note keeps it.
+        let bare = parse_markdown("a.md", "First words.\n\n\\# not a heading\n");
+        assert_eq!(bare.segments.len(), 2);
+        assert_eq!(bare.segments[1].text, "# not a heading");
+        let note = parse_markdown("b.md", "# My note\n\nOnly words.\n");
+        assert_eq!(note.title, "My note");
+        assert_eq!(note.segments[0].text, "Only words.");
+    }
+
+    #[test]
+    fn a_partial_transcript_ends_where_it_was_cut() {
+        let api = "# Long talk\n\npublic video · method captions · duration 01:00:00 · first 00:10:00 of 01:00:00\n\n[00:00:00] Start.\n\n[00:09:50] Last words.\n";
+        let copy = "# Long talk\n\nPlatform: Public video · Transcribed: first 10:00 · Method: Platform captions\n\n[00:00] Start.\n[09:50] Last words.\n";
+        assert!(looks_like_copy_markdown(copy));
+        for (text, duration) in [(api, Some(3600.0)), (copy, None)] {
+            let parsed = parse_markdown("long.md", text);
+            assert_eq!(parsed.duration_s, duration);
+            assert_eq!(parsed.segments[1].end_ms, Some(600_000));
+            assert_eq!(parsed.method.as_deref(), Some("captions"));
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ export const HERO = {
   slate: "MuteScroll Desktop · Free for Windows",
   lines: ["Ask your transcripts.", "Get the exact line, on your PC."],
   lede:
-    "For people who make transcripts with MuteScroll. Keep them in a private library on this PC, search them by meaning or by the exact words, in Greek and English, and ask questions. Every answer quotes the lines it used and, when the transcript has timestamps, the second they were said.",
+    "For people who make transcripts with MuteScroll. Keep them in a private library on this PC, search them by meaning or by the exact words, in six languages, and ask questions. Every answer quotes the lines it used and, when the transcript has timestamps, the second they were said.",
   effort: "No account. No setup. No graphics card needed.",
 } as const;
 
@@ -37,7 +37,7 @@ export interface StackItem {
 export const STACK: readonly StackItem[] = [
   {
     title: "A private library on your PC",
-    body: "Your MuteScroll transcripts in one place, searchable by meaning and by the exact words, in Greek and English.",
+    body: "Your MuteScroll transcripts in one place, searchable by meaning and by the exact words, in English, Greek, Spanish, German, French and Portuguese.",
   },
   {
     title: "Answers that show their proof",
@@ -72,7 +72,7 @@ export const STEPS: readonly StackItem[] = [
   },
   {
     title: "Ask",
-    body: "Ask in Greek or English. Each answer cites the transcript and the second. Select a citation to read the passage around it.",
+    body: "Ask in one of the six languages. Each answer cites the transcript and the second. Select a citation to read the passage around it.",
   },
 ];
 
@@ -200,7 +200,7 @@ export const FAQ: readonly FaqItem[] = [
   },
   {
     question: "Which languages does it understand?",
-    answer: "Greek and English, for search and for answers. The app answers in the language of the question.",
+    answer: "English, Greek, Spanish, German, French and Portuguese: for the app itself, for search and for answers. The app answers in the language of the question. You can add transcripts in other languages too, but search and answers in them are not tested.",
   },
   {
     question: "Can an answer be wrong?",

@@ -1,5 +1,10 @@
-/** Sizes, speeds and times for the shell screens, in English or Greek. */
+/**
+ * Sizes, speeds and times for the shell screens. `Intl` writes the numbers and picks singular or
+ * plural; the words and units are in the shell catalogs (`unit*`, `about*`).
+ */
+import { pluralForm } from "../../copy";
 import { localeFor, type UiLanguage } from "../theme";
+import { fill, shellStringsFor } from "./strings";
 
 const KB = 1024;
 const MB = KB * 1024;
@@ -17,30 +22,37 @@ function number(value: number, language: UiLanguage, digits: number): string {
  * people see in File Explorer. One decimal under 10 GB ("1.6 GB", "1,6 GB").
  */
 export function formatBytes(bytes: number | null | undefined, language: UiLanguage): string {
+  const s = shellStringsFor(language);
   const value = typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
   if (value >= GB) {
     const gb = value / GB;
-    return `${number(gb, language, gb < 10 ? 1 : 0)} GB`;
+    return fill(s.unitGigabytes, { n: number(gb, language, gb < 10 ? 1 : 0) });
   }
   if (value >= MB) {
-    return `${number(Math.round(value / MB), language, 0)} MB`;
+    return fill(s.unitMegabytes, { n: number(Math.round(value / MB), language, 0) });
   }
   if (value >= KB) {
-    return `${number(Math.round(value / KB), language, 0)} KB`;
+    return fill(s.unitKilobytes, { n: number(Math.round(value / KB), language, 0) });
   }
-  return `${number(value, language, 0)} B`;
+  return fill(s.unitBytes, { n: number(value, language, 0) });
+}
+
+/** A whole number of gigabytes ("16 GB"), for memory and video memory. */
+export function formatGigabytes(gigabytes: number, language: UiLanguage): string {
+  return fill(shellStringsFor(language).unitGigabytes, { n: number(gigabytes, language, 0) });
 }
 
 /** "12.4 MB/s" or "12,4 MB/s". */
 export function formatSpeed(bytesPerSecond: number | null | undefined, language: UiLanguage): string {
+  const s = shellStringsFor(language);
   const value = typeof bytesPerSecond === "number" && bytesPerSecond > 0 ? bytesPerSecond : 0;
-  if (value >= MB) {
-    return `${number(value / MB, language, 1)} MB/s`;
-  }
-  if (value >= KB) {
-    return `${number(Math.round(value / KB), language, 0)} KB/s`;
-  }
-  return `${number(Math.round(value), language, 0)} B/s`;
+  const size =
+    value >= MB
+      ? fill(s.unitMegabytes, { n: number(value / MB, language, 1) })
+      : value >= KB
+        ? fill(s.unitKilobytes, { n: number(Math.round(value / KB), language, 0) })
+        : fill(s.unitBytes, { n: number(Math.round(value), language, 0) });
+  return fill(s.unitPerSecond, { size });
 }
 
 /** "1 min 10 s" (row) — exact enough for one download. */
@@ -49,31 +61,34 @@ export function formatDuration(seconds: number, language: UiLanguage): string {
   const hours = Math.floor(total / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   const secs = total % 60;
-  const units =
-    language === "el" ? { h: "ώρ.", m: "λεπ.", s: "δευτ." } : { h: "h", m: "min", s: "s" };
+  const s = shellStringsFor(language);
+  const inHours = fill(s.unitHours, { n: number(hours, language, 0) });
+  const inMinutes = fill(s.unitMinutes, { n: minutes });
+  const inSeconds = fill(s.unitSeconds, { n: secs });
   if (hours > 0) {
-    return minutes > 0 ? `${hours} ${units.h} ${minutes} ${units.m}` : `${hours} ${units.h}`;
+    return minutes > 0 ? `${inHours} ${inMinutes}` : inHours;
   }
   if (minutes > 0) {
-    return secs > 0 ? `${minutes} ${units.m} ${secs} ${units.s}` : `${minutes} ${units.m}`;
+    return secs > 0 ? `${inMinutes} ${inSeconds}` : inMinutes;
   }
-  return `${secs} ${units.s}`;
+  return inSeconds;
 }
 
 /** "about 3 min" (header) — rounded up to whole minutes after the first minute. */
 export function formatAbout(seconds: number, language: UiLanguage): string {
+  const s = shellStringsFor(language);
   const total = Math.max(0, Math.round(seconds));
   if (total < 60) {
-    return language === "el" ? "λιγότερο από 1 λεπτό" : "less than 1 min";
+    return s.aboutUnderMinute;
   }
   const minutes = Math.ceil(total / 60);
   if (minutes >= 90) {
     const hours = Math.round((minutes / 60) * 10) / 10;
-    return language === "el"
-      ? `περίπου ${number(hours, language, 1)} ώρες`
-      : `about ${number(hours, language, 1)} h`;
+    const text = pluralForm(hours, language) === "one" ? s.aboutHoursOne : s.aboutHoursOther;
+    return fill(text, { n: number(hours, language, 1) });
   }
-  return language === "el" ? `περίπου ${minutes} λεπτά` : `about ${minutes} min`;
+  const text = pluralForm(minutes, language) === "one" ? s.aboutMinutesOne : s.aboutMinutesOther;
+  return fill(text, { n: minutes });
 }
 
 /** Drive letter of a Windows path ("D:"), or null. */

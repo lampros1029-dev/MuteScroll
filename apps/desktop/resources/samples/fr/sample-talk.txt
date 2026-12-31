@@ -1,0 +1,5 @@
+Exemple de conversation
+
+[00:03] Speaker 1: Nous avons gardé les mots tels qu'ils ont été dits.
+[00:11] Speaker 1: Chaque réponse montre où cela a été dit.
+[00:18] Speaker 2: La recherche trouve le moment où un mot a été dit.

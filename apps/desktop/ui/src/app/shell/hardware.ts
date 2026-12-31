@@ -3,7 +3,7 @@
  * `crates/msd-types/src/api.rs` (lane L2) and reads it defensively.
  */
 import { isRankingOff, type ComponentRow } from "./components-model";
-import { driveOf, formatBytes } from "./format";
+import { driveOf, formatBytes, formatGigabytes } from "./format";
 import { fill, type ShellStrings } from "./strings";
 import type { UiLanguage } from "../theme";
 
@@ -84,13 +84,12 @@ export function shortGpuName(name: string): string {
 
 /** "This PC: 16 GB memory · GTX 1660 SUPER 6 GB" */
 export function hardwareLine(probe: HardwareProbe, s: ShellStrings, language: UiLanguage): string {
-  const memory =
-    probe.memoryGb > 0 ? `${new Intl.NumberFormat(language === "el" ? "el-GR" : "en-GB").format(probe.memoryGb)} GB` : "—";
+  const memory = probe.memoryGb > 0 ? formatGigabytes(probe.memoryGb, language) : "—";
   let line = fill(s.obPcMemory, { memory });
   const gpu = bestGpu(probe);
   if (gpu) {
     const vramGb = Math.round(gpu.dedicatedVramMb / 1024);
-    line += ` · ${shortGpuName(gpu.name)}${vramGb > 0 ? ` ${vramGb} GB` : ""}`;
+    line += ` · ${shortGpuName(gpu.name)}${vramGb > 0 ? ` ${formatGigabytes(vramGb, language)}` : ""}`;
   }
   return line;
 }

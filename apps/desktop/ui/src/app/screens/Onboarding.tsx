@@ -14,7 +14,6 @@ import { Link } from "@astryxdesign/core/Link";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { RadioList, RadioListItem } from "@astryxdesign/core/RadioList";
-import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { Skeleton } from "@astryxdesign/core/Skeleton";
 import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { Step, Stepper } from "@astryxdesign/core/Stepper";
@@ -22,8 +21,10 @@ import { Heading, Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { toSearchResponse, toSegments } from "../../ipc/adapters";
 import type { SearchResponse, Transcript } from "../../ipc/bindings";
+import { pluralForm } from "../../copy";
 import { inTauri, invokeCommand } from "../../ipc/client";
 import { MeteredPrompt } from "./Components";
+import { LanguagePicker } from "../LanguagePicker";
 import { useLibrary } from "../library";
 import { downloadMeter } from "../shell/components-model";
 import { useComponents } from "../shell/components-store";
@@ -40,7 +41,7 @@ import { MuteScrollMark } from "../shell/icons";
 import { PaperSheet, StageScreen } from "../shell/stage";
 import { fill, useShellStrings, type ShellStrings } from "../shell/strings";
 import { suggestedSearches } from "../shell/suggest";
-import { saveLanguage, useUiLanguage, type UiLanguage } from "../theme";
+import { useUiLanguage } from "../theme";
 
 /** Where onboarding hands over: Search, Home, or the Reader at a found line. */
 export type OnboardingExit = "search" | "home" | "reader";
@@ -326,13 +327,6 @@ export function Onboarding({ onDone }: OnboardingProps) {
   const plans = useMemo(() => setupPlans(rows), [rows]);
   const card = probe ? hardwareCard(probe, rows, effectiveChoice, s, language) : null;
 
-  function chooseLanguage(value: string) {
-    if (value === "en" || value === "el") {
-      saveLanguage(value as UiLanguage);
-      void invokeCommand("settings_set", { language: value }).catch(() => undefined);
-    }
-  }
-
   async function start() {
     setStarting(true);
     writeChoice(effectiveChoice);
@@ -383,10 +377,7 @@ export function Onboarding({ onDone }: OnboardingProps) {
               <Text color="secondary">{s.promise}</Text>
             </VStack>
           </StackItem>
-          <SegmentedControl label={s.obLanguage} value={language} onChange={chooseLanguage}>
-            <SegmentedControlItem value="en" label="English" />
-            <SegmentedControlItem value="el" label="Ελληνικά" />
-          </SegmentedControl>
+          <LanguagePicker label={s.obLanguage} isLabelHidden />
         </HStack>
 
         <PaperSheet>
@@ -562,11 +553,10 @@ export function Onboarding({ onDone }: OnboardingProps) {
                 {hasTranscripts ? (
                   <Banner
                     status="success"
-                    title={
-                      transcripts.length === 1
-                        ? s.obAddedOne
-                        : fill(s.obAddedMany, { n: transcripts.length })
-                    }
+                    title={fill(
+                      pluralForm(transcripts.length, language) === "one" ? s.obAddedOne : s.obAddedMany,
+                      { n: transcripts.length },
+                    )}
                   />
                 ) : null}
                 <Text type="supporting" color="secondary">
