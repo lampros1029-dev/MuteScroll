@@ -45,7 +45,7 @@ pub const DISCOVER_TTL_MS: u64 = 60_000;
 /// Deadline for every tool except `search` and `ask` (ULTRAPLAN §5.1).
 pub const TOOL_DEADLINE: Duration = Duration::from_secs(8);
 /// `search` takes a tenth of a second, but on a slow PC that reads a new transcript its question
-/// waits up to 15 s for the search model. Giving up at 8 s would leave the assistant without a
+/// waits up to 20 s for the search model. Giving up at 8 s would leave the assistant without a
 /// result; clients wait 60 s or more.
 pub const SEARCH_DEADLINE: Duration = Duration::from_secs(25);
 /// `ask` runs the local model; Codex allows 60 s per tool call (we write `tool_timeout_sec = 60`).

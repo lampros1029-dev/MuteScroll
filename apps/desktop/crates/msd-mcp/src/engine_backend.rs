@@ -374,7 +374,7 @@ impl EngineBackend {
         let model_id = model.model_id();
         if context.refuse || context.sources.is_empty() {
             return Ok(AskOutcome {
-                answer: NOT_COVERED.to_string(),
+                answer: not_found(&context.search_mode).to_string(),
                 citations: Vec::new(),
                 confidence: "none".to_string(),
                 model: model_id,
@@ -470,6 +470,16 @@ impl EngineBackend {
 }
 
 const NOT_COVERED: &str = "Your transcripts don't cover this.";
+const NO_WORDS: &str = "No passage holds enough of these words. Search by meaning was not ready, so this does not show that the transcripts do not cover it. Try other words, or ask again in a minute.";
+
+/// The answer when nothing was found. Words alone say nothing about what the talks hold.
+fn not_found(search_mode: &str) -> &'static str {
+    if search_mode == "keyword_only" {
+        NO_WORDS
+    } else {
+        NOT_COVERED
+    }
+}
 
 const ASK_RULES: &str = "You answer questions using only the numbered sources. They are excerpts from transcripts the user imported.\n\
 1. Use only what the sources state. If they do not answer the question, reply exactly: \"Your transcripts don't cover this.\"\n\
@@ -585,6 +595,12 @@ mod tests {
             vec!["1000".to_string(), "2025".to_string()]
         );
         assert!(numbers_missing("Growth was 3.5 percent.", passages).is_empty());
+    }
+
+    #[test]
+    fn words_alone_never_say_that_the_talks_do_not_cover_it() {
+        assert_eq!(not_found("hybrid"), NOT_COVERED);
+        assert!(not_found("keyword_only").contains("does not show"));
     }
 
     #[test]

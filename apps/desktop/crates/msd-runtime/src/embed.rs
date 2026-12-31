@@ -27,7 +27,7 @@ const DOCUMENTS_WAIT: Duration = Duration::from_secs(180);
 const QUERY_WAIT: Duration = Duration::from_secs(8);
 const QUERY_WAIT_BUSY: Duration = Duration::from_millis(2500);
 /// The same for [`Embedder::embed_query_patiently`]: time for that one passage and the question.
-const QUERY_WAIT_PATIENT: Duration = Duration::from_secs(15);
+const QUERY_WAIT_PATIENT: Duration = Duration::from_secs(20);
 /// Characters per input; the server runs a 2,048-token window (Greek costs about 1.7× English).
 const MAX_CHARS: usize = 3000;
 

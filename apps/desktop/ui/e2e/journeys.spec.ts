@@ -274,7 +274,8 @@ test("keyboard shortcuts and Repair confirmations", async ({ page }) => {
   // Status footer: state in words next to each dot.
   const footer = page.getByRole("status", { name: "Status" });
   await expect(footer).toContainText("Search works on this PC");
-  await expect(footer).toContainText(/Answers after the download|Answers ready/);
+  // Nobody asked for the answer model here, so the footer does not speak of answers.
+  await expect(footer).not.toContainText("Answers");
   // Skip to content (AppShell's own link): the first Tab stop moves focus to the one main landmark.
   await expect(page.getByRole("main")).toHaveCount(1);
   await page.keyboard.press("Tab");

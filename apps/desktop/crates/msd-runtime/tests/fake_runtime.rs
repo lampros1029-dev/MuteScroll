@@ -992,6 +992,15 @@ fn reranks(dir: &Path) -> usize {
         .count()
 }
 
+/// The same, once `count` calls are in the log: the line can land just after the answer.
+fn reranks_reach(dir: &Path, count: usize) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reranks(dir) < count && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    reranks(dir)
+}
+
 #[test]
 fn a_search_never_waits_for_the_reranker_to_load() {
     let dir = scratch("rerank");
@@ -1023,11 +1032,11 @@ fn a_search_never_waits_for_the_reranker_to_load() {
     // Scores come back in the order of the passages, whatever order the server answers in.
     let scores = reranker.rerank("price per seat", &texts).unwrap();
     assert_eq!(scores, vec![-1.0, 2.0, 0.0]);
-    assert_eq!(reranks(&dir), 1);
+    assert_eq!(reranks_reach(&dir, 1), 1);
 
     // The same question again is remembered, one new passage is the only one read.
     assert_eq!(reranker.rerank("price per seat", &texts).unwrap(), scores);
-    assert_eq!(reranks(&dir), 1);
+    assert_eq!(reranks_reach(&dir, 1), 1);
     let more = passages(&["the price per seat is 20", "price per month"]);
     assert_eq!(
         reranker.rerank("price per seat", &more).unwrap(),
