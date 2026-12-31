@@ -10,10 +10,11 @@
 use msd_types::api::AnswerSource;
 
 use crate::focus::words;
-use crate::lang::Lang;
+use crate::lang::{detect_known, Lang};
 use crate::numbers::{mentions_in, Mention};
 use crate::verify::{
-    answer_language, citation_groups, citation_numbers, passage_lang, without_citations,
+    answer_language, citation_group_at, citation_groups, citation_numbers, passage_lang,
+    without_citations,
 };
 
 /// The other passage holds at least this part of the sentence's content words …
@@ -22,6 +23,8 @@ const HOLDS: f32 = 0.6;
 const CLEARER_BY: f32 = 0.35;
 /// … and at least this many.
 const MIN_WORDS: usize = 4;
+/// As many are enough when the answer already used this number for that passage by mistake.
+const MIN_WORDS_AGAIN: usize = 3;
 
 /// Short forms with a full stop that does not end the sentence, in the app's languages.
 const SHORT_FORMS: &[&str] = &[
@@ -56,9 +59,9 @@ pub(crate) fn sentence_slices(text: &str) -> Vec<(usize, &str)> {
         while more {
             let rest = &text[end..];
             let marker = rest.trim_start_matches([' ', '\t']);
-            match citation_groups(marker).first() {
-                Some(group) if group.start == 0 => end += rest.len() - marker.len() + group.end,
-                _ => more = false,
+            match citation_group_at(marker, 0) {
+                Some(group) => end += rest.len() - marker.len() + group.end,
+                None => more = false,
             }
         }
         if !text[start..end].trim().is_empty() {
@@ -164,7 +167,8 @@ pub fn repoint(answer: &str, sources: &[AnswerSource], expected: Lang) -> String
 }
 
 /// A number the answer uses for the wrong passage in one sentence means the same passage in its
-/// other sentences, unless one of them fits the passage it names or is moved elsewhere.
+/// other sentences that this passage holds too (see [`Held::holds_again`]), unless one of them
+/// fits the passage it names or is moved elsewhere.
 fn moved_numbers(judged: &[(usize, &str, Held)]) -> Vec<(usize, usize)> {
     let mut moved: Vec<(usize, usize)> = Vec::new();
     let mut kept: Vec<usize> = Vec::new();
@@ -199,6 +203,8 @@ pub(crate) fn stated_numbers(text: &str, lang: Option<Lang>) -> Vec<Mention> {
 
 struct Passage {
     lang: Lang,
+    /// The source or its text tells the language; else [`passage_lang`] assumes English.
+    known: bool,
     words: Vec<String>,
     numbers: Vec<Mention>,
 }
@@ -206,8 +212,10 @@ struct Passage {
 impl Passage {
     fn new(source: &AnswerSource) -> Self {
         let lang = passage_lang(source);
+        let tagged = source.language.as_deref().and_then(Lang::from_code);
         Self {
             lang,
+            known: tagged.or_else(|| detect_known(&source.text)).is_some(),
             words: words(&source.text, Some(lang.code())),
             numbers: stated_numbers(&source.text, Some(lang)),
         }
@@ -218,11 +226,14 @@ impl Passage {
 struct Held {
     /// The part of the sentence's words in each passage; 0 for one in another language.
     parts: Vec<f32>,
+    /// Whether each passage holds enough of it for a number moved there in another sentence.
+    again: Vec<bool>,
     /// Whether each passage states every number of the sentence.
     numbers: Vec<bool>,
     /// The sentence states a number.
     states_numbers: bool,
-    /// Whether each passage is in another language, where only numbers can be compared.
+    /// Whether each passage is in another or an unknown language, where only numbers can be
+    /// compared.
     foreign: Vec<bool>,
     /// The passage that holds most of it, when that is enough to go by.
     best: Option<(usize, f32)>,
@@ -242,6 +253,7 @@ impl Held {
             })
             .collect();
         let mut parts = Vec::with_capacity(passages.len());
+        let mut again = vec![false; passages.len()];
         let mut best: Option<(usize, f32)> = None;
         for (i, passage) in passages.iter().enumerate() {
             if passage.lang != lang || wanted.is_empty() {
@@ -251,16 +263,22 @@ impl Held {
             let found = wanted.iter().filter(|w| passage.words.contains(w)).count();
             let part = found as f32 / wanted.len() as f32;
             parts.push(part);
-            let enough = found >= MIN_WORDS && part >= HOLDS && numbers[i];
+            let holds = part >= HOLDS && numbers[i];
+            again[i] = holds && found >= MIN_WORDS_AGAIN;
+            let enough = holds && found >= MIN_WORDS;
             if enough && best.is_none_or(|(_, top)| part > top) {
                 best = Some((i + 1, part));
             }
         }
         Self {
             parts,
+            again,
             numbers,
             states_numbers: !stated.is_empty(),
-            foreign: passages.iter().map(|p| p.lang != lang).collect(),
+            foreign: passages
+                .iter()
+                .map(|p| p.lang != lang || !p.known)
+                .collect(),
             best,
         }
     }
@@ -274,6 +292,17 @@ impl Held {
     fn told_by_numbers(&self, n: usize) -> bool {
         let at = |list: &[bool]| n.checked_sub(1).and_then(|i| list.get(i).copied()) == Some(true);
         self.states_numbers && at(&self.foreign) && at(&self.numbers)
+    }
+
+    /// Passage `to`, where another sentence's `n` was moved, clearly holds this sentence too. The
+    /// words of a passage `n` in another language cannot be compared: it is only known to be the
+    /// wrong one when the sentence states a number that it does not (see [`Self::told_by_numbers`]).
+    fn holds_again(&self, n: usize, to: usize) -> bool {
+        let at = |list: &[bool], n: usize| n.checked_sub(1).and_then(|i| list.get(i).copied());
+        let comparable = at(&self.foreign, n) != Some(true) || self.states_numbers;
+        comparable
+            && at(&self.again, to) == Some(true)
+            && self.part(to) >= self.part(n) + CLEARER_BY
     }
 
     /// The number to write for `n`.
@@ -290,9 +319,7 @@ impl Held {
             Some((best, part)) if part >= named + CLEARER_BY => best,
             _ => moved
                 .iter()
-                .find(|&&(from, to)| {
-                    from == n && self.part(to) > named && self.numbers.get(to - 1) == Some(&true)
-                })
+                .find(|&&(from, to)| from == n && self.holds_again(n, to))
                 .map_or(n, |&(_, to)| to),
         }
     }
@@ -393,6 +420,62 @@ mod tests {
     }
 
     #[test]
+    fn a_corrected_number_stays_where_the_new_passage_does_not_hold_the_sentence() {
+        let first = "Trabajaban siete días a la semana y perdían dinero los domingos";
+        // Right about the Greek passage, whose words cannot be compared; "semana" is in both.
+        let hiring = "Las empresas buscan cocineros y camareras varias semanas antes [2].";
+        assert_eq!(
+            repoint(&format!("{first} [2]. {hiring}"), &two(), Lang::Es),
+            format!("{first} [1]. {hiring}")
+        );
+        // Three words of its own passage are not enough when the other one cannot be compared.
+        let short = "Perdían dinero los domingos [2].";
+        assert_eq!(
+            repoint(&format!("{first} [2]. {short}"), &two(), Lang::Es),
+            format!("{first} [1]. {short}")
+        );
+        // The same in one language, for a sentence in the model's own words.
+        let talks = vec![
+            source(
+                1,
+                "en",
+                "[00:10] We opened the café on Sundays and lost money every week for three months.",
+            ),
+            source(
+                2,
+                "en",
+                "[04:20] Hotels look for cooks and maids from March, well before the season.",
+            ),
+        ];
+        let opened = "They opened the café on Sundays and lost money every week";
+        let own_words = "Recruiting staff starts many a week ahead of summer [2].";
+        assert_eq!(
+            repoint(&format!("{opened} [2]. {own_words}"), &talks, Lang::En),
+            format!("{opened} [1]. {own_words}")
+        );
+        // A short sentence that the new passage clearly holds, and the named one does not.
+        assert_eq!(
+            repoint(
+                &format!("{opened} [2]. They lost money on Sundays [2]."),
+                &talks,
+                Lang::En
+            ),
+            format!("{opened} [1]. They lost money on Sundays [1].")
+        );
+        // Not when the named one is in a language the app cannot read.
+        let italian = "[04:20] Gli alberghi cercano cuochi e cameriere da marzo.";
+        let mixed = [talks[0].clone(), source(2, "it", italian)];
+        assert_eq!(
+            repoint(
+                &format!("{opened} [2]. They lost money on Sundays [2]."),
+                &mixed,
+                Lang::En
+            ),
+            format!("{opened} [1]. They lost money on Sundays [2].")
+        );
+    }
+
+    #[test]
     fn an_answer_that_copies_a_line_without_a_number_gets_one() {
         assert_eq!(
             repoint(
@@ -472,6 +555,13 @@ mod tests {
             ),
             "The battery goes into the flat [1]. It lasts 55 km when it is cold [1]."
         );
+    }
+
+    #[test]
+    fn a_long_text_is_cut_into_sentences_in_one_pass() {
+        let count =
+            crate::numbers::in_time(|| sentence_slices(&"Ab cd [1]. ".repeat(20_000)).len());
+        assert_eq!(count, 20_000);
     }
 
     #[test]

@@ -12,11 +12,13 @@
 //!   content words with the passages it cites (same language) is "not supported" too.
 //! - Language mismatch.
 
+use std::collections::HashSet;
+
 use msd_types::api::{AnswerBadge, AnswerSource};
 use msd_types::texts::{fill, texts};
 
 use crate::lang::{self, Lang};
-use crate::numbers::{self, number_forms, Mention};
+use crate::numbers::{self, number_forms, Mention, Qualifier};
 use crate::prompt::{refusal, source_header};
 
 /// Phase 1 badge type, kept for callers.
@@ -46,48 +48,53 @@ pub(crate) struct CitationGroup {
 }
 
 pub(crate) fn citation_groups(text: &str) -> Vec<CitationGroup> {
-    let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            let mut j = i + 1;
-            let mut numbers = Vec::new();
-            let mut current = String::new();
-            let mut ok = false;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if b.is_ascii_digit() {
-                    current.push(b as char);
-                } else if b == b',' || b == b' ' {
-                    if !current.is_empty() {
-                        numbers.push(current.parse().unwrap_or(0));
-                        current.clear();
-                    }
-                } else if b == b']' {
-                    if !current.is_empty() {
-                        numbers.push(current.parse().unwrap_or(0));
-                    }
-                    ok = !numbers.is_empty();
-                    break;
-                } else {
-                    break;
-                }
-                j += 1;
+    while i < text.len() {
+        match citation_group_at(text, i) {
+            Some(group) => {
+                i = group.end;
+                out.push(group);
             }
-            if ok {
-                out.push(CitationGroup {
-                    start: i,
-                    end: j + 1,
-                    numbers,
-                });
-                i = j + 1;
-                continue;
-            }
+            None => i += 1,
         }
-        i += 1;
     }
     out
+}
+
+/// The citation group that starts at byte `i`.
+pub(crate) fn citation_group_at(text: &str, i: usize) -> Option<CitationGroup> {
+    let bytes = text.as_bytes();
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    let mut j = i + 1;
+    let mut numbers = Vec::new();
+    let mut current = String::new();
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b.is_ascii_digit() {
+            current.push(b as char);
+        } else if b == b',' || b == b' ' {
+            if !current.is_empty() {
+                numbers.push(current.parse().unwrap_or(0));
+                current.clear();
+            }
+        } else if b == b']' {
+            if !current.is_empty() {
+                numbers.push(current.parse().unwrap_or(0));
+            }
+            return (!numbers.is_empty()).then_some(CitationGroup {
+                start: i,
+                end: j + 1,
+                numbers,
+            });
+        } else {
+            return None;
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Text with every citation group removed (so `[2]` is never read as a number).
@@ -204,16 +211,34 @@ struct Passage {
     lang: Lang,
     text: String,
     mentions: Vec<Mention>,
+    /// What stands around each mention: a long answer asks for it again and again.
+    wording: Vec<Wording>,
+}
+
+struct Wording {
+    /// Stems next to the number, and the units near it that it leaves out.
+    around: Vec<String>,
+    bound: Option<Qualifier>,
 }
 
 impl Passage {
     fn new(source: &AnswerSource) -> Self {
         let text = without_citations(&source_text(source));
         let lang = passage_lang(source);
+        let mentions = numbers::mentions_in(&text, Some(lang));
+        let wording = mentions.iter().enumerate().map(|(i, mention)| {
+            let mut around = numbers::context_stems(mention);
+            around.extend(units_left_out(&mentions, i));
+            Wording {
+                around,
+                bound: numbers::qualifier(mention, true).map(|q| q.0),
+            }
+        });
         Self {
             n: source.n,
             lang,
-            mentions: numbers::mentions_in(&text, Some(lang)),
+            wording: wording.collect(),
+            mentions,
             text,
         }
     }
@@ -223,23 +248,23 @@ impl Passage {
     fn has(&self, number: &Mention) -> bool {
         self.mentions
             .iter()
-            .any(|m| m.shares_value(number) && m.names_a_speaker() == number.names_a_speaker())
+            .any(|m| m.shares_value(number) && m.same_use(number))
     }
+}
 
-    /// Units near the mention at `i` that it leaves out: "80 Kilometer, bei Frost nur 55",
-    /// "two to three hours".
-    fn units_left_out(&self, i: usize) -> Vec<String> {
-        let at = &self.mentions[i];
-        if !numbers::units_next_to(at).0.is_empty() {
-            return Vec::new();
-        }
-        let before = i.checked_sub(1).and_then(|k| self.mentions.get(k));
-        let before = before.filter(|m| at.start.saturating_sub(m.end) <= NEAR_BYTES);
-        let after = self.mentions.get(i + 1);
-        let after = after.filter(|m| m.start.saturating_sub(at.end) <= NEAR_BYTES);
-        let near = before.into_iter().chain(after);
-        near.flat_map(|m| numbers::units_next_to(m).0).collect()
+/// Units near the mention at `i` that it leaves out: "80 Kilometer, bei Frost nur 55",
+/// "two to three hours".
+fn units_left_out(mentions: &[Mention], i: usize) -> Vec<String> {
+    let at = &mentions[i];
+    if !numbers::units_next_to(at).0.is_empty() {
+        return Vec::new();
     }
+    let before = i.checked_sub(1).and_then(|k| mentions.get(k));
+    let before = before.filter(|m| at.start.saturating_sub(m.end) <= NEAR_BYTES);
+    let after = mentions.get(i + 1);
+    let after = after.filter(|m| m.start.saturating_sub(at.end) <= NEAR_BYTES);
+    let near = before.into_iter().chain(after);
+    near.flat_map(|m| numbers::units_next_to(m).0).collect()
 }
 
 /// Whitespace collapsed, at most 80 characters.
@@ -272,17 +297,13 @@ fn wording_change(
     }
     let mut best: Option<(usize, &Passage, &Mention)> = None;
     for passage in pool.iter().filter(|p| p.lang == lang) {
-        for (i, other) in passage.mentions.iter().enumerate() {
+        for (other, wording) in passage.mentions.iter().zip(&passage.wording) {
             if !other.shares_value(number) || other.names_a_speaker() {
                 continue;
             }
-            let mut around = numbers::context_stems(other);
-            around.extend(passage.units_left_out(i));
-            let mut missing = units.iter().filter(|u| !around.contains(u)).count();
-            if let Some((kind, _)) = added {
-                if numbers::qualifier(other, true).map(|q| q.0) != Some(kind) {
-                    missing += 1;
-                }
+            let mut missing = units.iter().filter(|u| !wording.around.contains(u)).count();
+            if added.is_some_and(|(kind, _)| wording.bound != Some(kind)) {
+                missing += 1;
             }
             if missing == 0 {
                 return None;
@@ -360,13 +381,24 @@ pub fn sentences(answer: &str) -> Vec<String> {
     merged
 }
 
+/// The numbers the passages write with a space ("1 200"), each once.
+fn spaced_numbers(passages: &[Passage]) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    let grouped = passages.iter().flat_map(|p| &p.mentions);
+    grouped
+        .filter(|m| !m.words && m.raw.contains(' '))
+        .map(|m| m.raw.as_str())
+        .filter(|raw| seen.insert(*raw))
+        .collect()
+}
+
 /// A German answer that copies "1 200" from a French passage means 1200, not 1 and 200: only
 /// French groups its digits with a plain space, so the copy gets the narrow one here.
-fn with_the_groups_of(passages: &[Passage], mut sentence: String) -> String {
-    let grouped = passages.iter().flat_map(|p| &p.mentions);
-    for number in grouped.filter(|m| !m.words && m.raw.contains(' ')) {
-        let narrow = number.raw.replace(' ', "\u{202f}");
-        sentence = sentence.replace(&number.raw, &narrow);
+fn with_narrow_spaces(spaced: &[&str], mut sentence: String) -> String {
+    for raw in spaced {
+        if sentence.contains(raw) {
+            sentence = sentence.replace(raw, &raw.replace(' ', "\u{202f}"));
+        }
     }
     sentence
 }
@@ -379,6 +411,7 @@ pub fn check_numbers_against(
     lang: Lang,
 ) -> Vec<AnswerBadge> {
     let passages: Vec<Passage> = sources.iter().map(Passage::new).collect();
+    let spaced = spaced_numbers(&passages);
     let mut badges: Vec<AnswerBadge> = Vec::new();
     for sentence in sentences(answer) {
         let cited_numbers = citation_numbers(&sentence);
@@ -386,7 +419,7 @@ pub fn check_numbers_against(
             .iter()
             .filter(|p| cited_numbers.contains(&(p.n as usize)))
             .collect();
-        let clean = with_the_groups_of(&passages, without_citations(&sentence));
+        let clean = with_narrow_spaces(&spaced, without_citations(&sentence));
         let sentence_lang = answer_language(&clean, lang);
         for number in numbers::mentions_in(&clean, Some(sentence_lang)) {
             let in_cited = cited.iter().any(|p| p.has(&number));
@@ -604,6 +637,231 @@ mod tests {
     }
 
     #[test]
+    fn speakers_named_together_are_speakers_in_every_language() {
+        let talk = |lang: Lang| AnswerSource {
+            speakers: vec!["Speaker 1".into(), "Speaker 2".into()],
+            language: Some(lang.code().into()),
+            ..src(1, "Speaker 1: 20 %.\nSpeaker 2: 20 %.")
+        };
+        let read = |lang: Lang, said: &str| {
+            let badges = check_numbers_against(&format!("{said} [1]."), &[talk(lang)], lang);
+            let values = badges.into_iter().filter_map(|b| b.value);
+            values.collect::<Vec<_>>()
+        };
+        // (language, sentences about speakers of the passage, one with a speaker it does not have)
+        let cases: [(Lang, &[&str], &str); 6] = [
+            (
+                Lang::En,
+                &[
+                    "Speakers 1 and 2 agree that the price should rise",
+                    "The price should rise, say speakers one and two",
+                    "That is what they want (Speaker 1, 2)",
+                    "Speaker 1 & 2 agree that the price should rise",
+                ],
+                "Speakers 1 and 3 agree that the price should rise",
+            ),
+            (
+                Lang::El,
+                &[
+                    "Οι ομιλητές 1 και 2 συμφωνούν ότι η τιμή πρέπει να ανέβει",
+                    "Αυτή είναι η άποψη των ομιλητών 1, 2",
+                ],
+                "Οι ομιλητές 1 και 3 συμφωνούν ότι η τιμή πρέπει να ανέβει",
+            ),
+            (
+                Lang::Es,
+                &[
+                    "Los hablantes 1 y 2 creen que el precio debe subir",
+                    "Según el Interlocutor 1 y la Participante 2, el precio debe subir",
+                ],
+                "Los hablantes 1 y 3 creen que el precio debe subir",
+            ),
+            (
+                Lang::De,
+                &[
+                    "Die Sprecher 1 und 2 meinen, dass der Preis steigen soll",
+                    "Das ist die Meinung der Sprecherinnen 1, 2",
+                ],
+                "Die Sprecher 1 und 3 meinen, dass der Preis steigen soll",
+            ),
+            (
+                Lang::Fr,
+                &[
+                    "Les locuteurs 1 et 2 pensent que le prix doit monter",
+                    "Selon l'orateur 2, le prix doit monter",
+                ],
+                "Les locuteurs 1 et 3 pensent que le prix doit monter",
+            ),
+            (
+                Lang::Pt,
+                &[
+                    "Os falantes 1 e 2 acham que o preço deve subir",
+                    "Na opinião dos participantes 1, 2 e do orador 1, o preço deve subir",
+                ],
+                "Os falantes 1 e 3 acham que o preço deve subir",
+            ),
+        ];
+        for (lang, right, wrong) in cases {
+            for said in right {
+                assert!(
+                    read(lang, said).is_empty(),
+                    "{said}: {:?}",
+                    read(lang, said)
+                );
+            }
+            assert_eq!(read(lang, wrong), ["3"], "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_number_after_a_speaker_can_still_count_something() {
+        let talk = AnswerSource {
+            speakers: vec!["Speaker 1".into(), "Speaker 2".into()],
+            ..src(
+                1,
+                "Speaker 1: I met 20 people in five hours.\nSpeaker 2: Three topics came up.",
+            )
+        };
+        let read = |answer: &str| {
+            let badges = check_numbers_against(answer, std::slice::from_ref(&talk), Lang::En);
+            badges
+                .into_iter()
+                .filter_map(|b| b.value)
+                .collect::<Vec<_>>()
+        };
+        for right in [
+            "Speaker 1 and 20 people met [1].",
+            "According to Speaker 1, 5 hours were enough [1].",
+            "Between speakers 1 and 2, 3 topics came up [1].",
+            "Of the speakers 20 agreed [1].",
+        ] {
+            assert!(read(right).is_empty(), "{right}: {:?}", read(right));
+        }
+        // "2" is only the number of a speaker in this passage.
+        assert_eq!(
+            read("According to Speaker 1, 2 hours were enough [1]."),
+            ["2"]
+        );
+        assert_eq!(read("Speaker 1 and 30 people met [1]."), ["30"]);
+    }
+
+    /// The values of the badges for `said`, about a passage in which Speaker 1 and 2 speak.
+    fn flagged(lang: Lang, passage: &str, said: &str) -> Vec<String> {
+        let talk = AnswerSource {
+            speakers: vec!["Speaker 1".into(), "Speaker 2".into()],
+            language: Some(lang.code().into()),
+            ..src(1, passage)
+        };
+        let badges = check_numbers_against(&format!("{said} [1]."), &[talk], lang);
+        badges.into_iter().filter_map(|b| b.value).collect()
+    }
+
+    #[test]
+    fn what_each_speaker_got_is_a_number_like_any_other() {
+        for (lang, one, other) in [
+            (
+                Lang::Es,
+                "Le dimos a cada participante 20 euros",
+                "Dieron 20 euros a cada participante",
+            ),
+            (
+                Lang::Es,
+                "Hicimos a cada interlocutor 3 preguntas",
+                "Hicieron 3 preguntas a cada interlocutor",
+            ),
+            (
+                Lang::Pt,
+                "Demos a cada participante 20 euros",
+                "Deram 20 euros a cada participante",
+            ),
+            (
+                Lang::Fr,
+                "On a donné à chaque orateur 10 minutes",
+                "Il y avait 10 minutes pour chaque orateur",
+            ),
+            (
+                Lang::En,
+                "We gave each speaker 10 minutes",
+                "There were 10 minutes for each speaker",
+            ),
+            (
+                Lang::De,
+                "Wir gaben jedem Sprecher 10 Minuten",
+                "Es gab 10 Minuten für jeden Sprecher",
+            ),
+            (
+                Lang::El,
+                "Δώσαμε σε κάθε ομιλητή 10 λεπτά",
+                "Υπήρχαν 10 λεπτά για κάθε ομιλητή",
+            ),
+        ] {
+            for (passage, said) in [(one, other), (other, one)] {
+                let passage = format!("Speaker 2: {passage}.");
+                assert!(
+                    flagged(lang, &passage, said).is_empty(),
+                    "{passage} / {said}"
+                );
+            }
+        }
+        // The label "Speaker 2" does not make it two euros.
+        for said in [
+            "Le dieron a cada participante 2 euros",
+            "Dieron 2 euros a cada participante",
+        ] {
+            let passage = "Speaker 2: Le dimos a cada participante 20 euros.";
+            assert_eq!(flagged(Lang::Es, passage, said), ["2"], "{said}");
+        }
+    }
+
+    #[test]
+    fn a_number_after_a_speaker_and_a_comma_is_read_by_what_follows_it() {
+        // (language, a wrong number of people, the right numbers with the verb left out)
+        for (lang, wrong, right) in [
+            (
+                Lang::En,
+                "According to Speaker 1, 2 people came",
+                "Speaker 1 sold 40 units and Speaker 2, 25",
+            ),
+            (
+                Lang::El,
+                "Σύμφωνα με τον Ομιλητή 1, 2 άτομα ήρθαν",
+                "Ο Ομιλητής 1 πούλησε 40 τεμάχια και ο Ομιλητής 2, 25",
+            ),
+            (
+                Lang::Es,
+                "Según el Hablante 1, 2 personas vinieron",
+                "El Hablante 1 vendió 40 unidades y el Hablante 2, 25",
+            ),
+            (
+                Lang::De,
+                "So war es laut Sprecher 1, 2 Leute kamen",
+                "Sprecher 1 verkaufte 40 Stück und Sprecher 2 25",
+            ),
+            (
+                Lang::Fr,
+                "Selon le Locuteur 1, 2 personnes sont venues",
+                "Le Locuteur 1 a vendu 40 unités et le Locuteur 2, 25",
+            ),
+            (
+                Lang::Pt,
+                "Segundo o Falante 1, 2 pessoas vieram",
+                "O Falante 1 vendeu 40 unidades e o Falante 2, 25",
+            ),
+        ] {
+            let passage = "Speaker 1: 40, 5.\nSpeaker 2: 25.";
+            assert_eq!(flagged(lang, passage, wrong), ["2"], "{wrong}");
+            assert!(flagged(lang, passage, right).is_empty(), "{right}");
+            let changed = right.replace("25", "35");
+            assert_eq!(flagged(lang, passage, &changed), ["35"], "{changed}");
+        }
+        let passage = "Speaker 1: Five people came.\nSpeaker 2: Really?";
+        let said = "According to Speaker 1, 5 people came";
+        assert!(flagged(Lang::En, passage, said).is_empty());
+        // "seconds" is no unit here.
+        assert!(flagged(Lang::En, passage, "Speaker 2 seconds that").is_empty());
+    }
+
+    #[test]
     fn a_number_from_a_passage_in_another_language_is_not_judged_by_its_words() {
         let french = AnswerSource {
             language: Some("fr".into()),
@@ -652,6 +910,18 @@ mod tests {
         assert!(check("1.200").is_empty());
         assert_eq!(check("1.300"), ["number_not_found"]);
         assert!(!check("1 300").is_empty());
+    }
+
+    #[test]
+    fn a_long_answer_over_a_crafted_passage_is_checked_in_time() {
+        let badges = crate::numbers::in_time(|| {
+            let same = [lang_src(1, "en", &"20 cats ".repeat(5_000))];
+            let units = check_numbers_against(&"20 euros ".repeat(1_200), &same, Lang::En);
+            let spaced = [lang_src(1, "fr", &"1 200, ".repeat(5_000))];
+            let sentences = check_numbers_against(&"Oui. ".repeat(10_000), &spaced, Lang::Fr);
+            (units.len(), sentences.len())
+        });
+        assert_eq!(badges, (1, 0));
     }
 
     #[test]

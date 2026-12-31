@@ -19,7 +19,7 @@
 
 use msd_types::texts::{fill, texts};
 use msd_types::Lang;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -218,13 +218,12 @@ pub fn finish_recovery(engine: &Engine, recovery: &Recovery) -> Result<usize, St
     if !recovery.corpus_rebuild {
         return Ok(0);
     }
-    let count = engine.rebuild_from_sources()?;
-    let ids: HashMap<String, String> = HashMap::new();
+    let ids = engine.rebuild_from_sources()?;
     if !recovery.salvage.libraries.is_empty() {
         crate::backup::restore_libraries(engine, &recovery.salvage, &ids)?;
     }
     crate::backup::restore_titles(engine, &recovery.salvage.titles, &ids);
-    Ok(count)
+    Ok(ids.len())
 }
 
 /// Libraries, members, sharing switches and renamed titles: whatever of them the damaged file

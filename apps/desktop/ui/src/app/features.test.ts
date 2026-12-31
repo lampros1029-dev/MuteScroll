@@ -12,6 +12,7 @@ import {
   applyDone,
   citationLabel,
   defaultScopeLabel,
+  finishedChat,
   isRefusal,
   quotedLines,
   stoppedNote,
@@ -180,6 +181,18 @@ describe("Ask outcomes", () => {
   it("marks failures as errors and remembers the conversation", () => {
     expect(applyDone(base, { citations: [], status: "failed", error: "Ask is busy." }, copy).status).toBe("error");
     expect(applyDone(base, { citations: [], status: "answered", conversation_id: "c9" }, copy).conversationId).toBe("c9");
+  });
+
+  it("a finished answer keeps the chat that is on the screen", () => {
+    const done = { citations: [], status: "answered", answer: "Partial, now whole.", conversation_id: "c9" };
+    const own = finishedChat({ id: null, turns: [base] }, "k", done, copy);
+    expect(own.id).toBe("c9");
+    expect(own.turns[0]).toMatchObject({ answer: "Partial, now whole.", status: "done" });
+    // Without an id (stopped before anything was stored) the chat stays the one it was.
+    expect(finishedChat({ id: "c9", turns: [base] }, "k", { citations: [], stopped: true }, copy).id).toBe("c9");
+    // The question is no longer on the screen: the next one belongs to the chat that is.
+    const other = { id: "c2", turns: [{ ...base, key: "history-c2-0", status: "done" as const }] };
+    expect(finishedChat(other, "k", done, copy)).toBe(other);
   });
 
   it("shows answer checks except low confidence and Stop, which have their own lines", () => {

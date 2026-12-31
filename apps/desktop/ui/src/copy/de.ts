@@ -520,6 +520,7 @@ export const copyDe: Copy = {
   k_repair_not_local: "Wähle einen Ordner auf diesem PC. OneDrive- und Netzwerkordner werden nicht verwendet.",
   k_repair_nested: "Wähle einen Ordner außerhalb des aktuellen Datenordners.",
   k_repair_not_empty: "Wähle einen leeren Ordner. In diesem liegen schon andere Dateien.",
+  k_repair_has_library: "In diesem Ordner liegt schon eine MuteScroll-Bibliothek. Wähle einen leeren Ordner, damit nichts überschrieben wird.",
   k_repair_not_owner: "Dieser Ordner gehört einem anderen Konto auf diesem PC. Wähle einen Ordner, den du erstellt hast.",
   k_repair_disk_full: "Auf diesem Laufwerk ist nicht genug Platz für deine Daten. Wähle einen Ordner auf einem anderen Laufwerk.",
   k_repair_io: "Die Daten konnten nicht verschoben werden. Alles liegt noch im alten Ordner.",

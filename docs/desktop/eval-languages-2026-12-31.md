@@ -30,6 +30,10 @@ means that the cited source opens at the line that holds the answer.
 | **Opens at the right line, now** | **66** | **23** |
 | Questions without an answer: refused | 16 of 18 | 8 of 8 |
 
+After the review fixes of 31 December the citations of the saved answers were worked out again: the
+same answers open at the right line as before the fixes. The app itself was not run through the
+questions again.
+
 The 18 of 28 is the honest figure for questions nobody had tuned on. The 23 comes after a change
 that those questions led to, so a new set is needed to confirm it.
 

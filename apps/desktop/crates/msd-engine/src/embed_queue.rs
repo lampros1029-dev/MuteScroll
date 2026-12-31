@@ -531,13 +531,17 @@ impl Shared {
             .zip(vectors.iter())
             .map(|(chunk, values)| (chunk.chunk_id, encode(values)))
             .collect();
-        let rows: Vec<VectorRow> = encoded
+        let rows: Vec<(String, VectorRow)> = pending
             .iter()
-            .map(|(chunk_id, vector)| VectorRow {
-                chunk_id: *chunk_id,
-                dim: vector.dim as u32,
-                scale: vector.sfull,
-                v: vector.stored_bytes(),
+            .zip(encoded.iter())
+            .map(|(chunk, (chunk_id, vector))| {
+                let row = VectorRow {
+                    chunk_id: *chunk_id,
+                    dim: vector.dim as u32,
+                    scale: vector.sfull,
+                    v: vector.stored_bytes(),
+                };
+                (chunk.public_id.clone(), row)
             })
             .collect();
         {
@@ -546,7 +550,7 @@ impl Shared {
                 .lock()
                 .map_err(|_| "The library is busy.".to_string())?;
             let plan = store.vector_plan(&model_id)?;
-            store.store_embeddings(&model_id, &rows)?;
+            let written = store.store_embeddings(&model_id, &rows)?;
             if let Ok(mut guard) = self.vectors.write() {
                 // The in-memory matrix takes these vectors only when it holds this model (the
                 // live table, or the shadow of a model in another vector space). While the old
@@ -567,8 +571,11 @@ impl Shared {
                         *guard = Some(VectorIndex::new(model_id.clone(), encoded[0].1.dim));
                     }
                     if let Some(index) = guard.as_mut() {
+                        // A passage deleted while the model worked is not here any more.
                         for (chunk_id, vector) in &encoded {
-                            index.upsert(*chunk_id, vector);
+                            if written.contains(chunk_id) {
+                                index.upsert(*chunk_id, vector);
+                            }
                         }
                     }
                 }

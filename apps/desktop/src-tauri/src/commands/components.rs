@@ -10,7 +10,7 @@
 //! connection; Settings' `ask_on_metered` turns the question off. `components_network` tells the
 //! UI what the connection costs before anything downloads.
 
-use msd_types::texts::texts;
+use msd_types::texts::{kind_text, texts};
 use msd_types::Lang;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -418,8 +418,9 @@ pub fn components_move(
     check_not_nested(&manager.layout().root, &target, ui_lang())?;
     msd_runtime::shutdown();
     let moved = manager.move_to(&target);
+    let mut saved = true;
     if moved.is_ok() {
-        change_settings(|current| {
+        (_, _, saved) = change_settings(|current| {
             Ok(AppSettings {
                 models_dir: Some(target.display().to_string()),
                 ..current.clone()
@@ -428,6 +429,11 @@ pub fn components_move(
     }
     restart_runtime();
     moved?;
+    if !saved {
+        // The files are in the new folder and work until the app closes. The next start looks
+        // in the old one, so this must not pass for done.
+        return Err(kind_text(texts(ui_lang()).library_errors, "save_failed").to_string());
+    }
     row(manager, pick(id))
 }
 

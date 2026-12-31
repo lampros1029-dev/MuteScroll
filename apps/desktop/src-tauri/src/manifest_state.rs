@@ -180,8 +180,16 @@ pub fn refresh() {
 mod tests {
     use super::*;
 
+    /// The accepted manifest is one value for the whole program: these tests take turns.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn a_debug_build_without_a_test_feed_runs_nothing_and_the_compiled_flags_apply() {
+        let _turn = turn();
         assert!(!enabled());
         load_at_start();
         refresh();
@@ -197,6 +205,7 @@ mod tests {
 
     #[test]
     fn a_verified_manifest_reaches_the_components_and_the_gpu_check() {
+        let _turn = turn();
         let compiled = msd_components::Manifest::compiled();
         let answers = compiled.get(msd_components::STARTER_ID).unwrap();
         let embed = compiled.get(msd_components::EMBED_ID).unwrap();

@@ -5,7 +5,8 @@
 //!   answer engine run (`llama-server --version` within 5 s).
 //! - `repair_rebuild_index`: rebuild the search index from the canonical transcript copies.
 //! - `repair_restore_backup`: restore a backup file, or the newest one found.
-//! - `repair_reset_settings`: default settings, keeping the models folder and backup choices.
+//! - `repair_reset_settings`: default settings, keeping the language, the models folder, the backup
+//!   choices, offline mode and whether the app checks for updates.
 //! - `repair_safe_mode`: restart the answer engine on the CPU only (no GPU, no autoload).
 //! - `repair_remove_models`: delete the downloaded models (search keeps working; the answer
 //!   engine itself stays).
@@ -153,6 +154,9 @@ pub fn repair_reset_settings() -> Result<bool, String> {
             // Resetting settings does not bring the first-run walkthrough back.
             onboarded: current.onboarded,
             onboarding_step: current.onboarding_step,
+            // Nor does it connect the app to the internet where the person had switched that off.
+            offline: current.offline,
+            update_checks: current.update_checks,
             ..AppSettings::default()
         })
     })?;
@@ -223,6 +227,7 @@ pub const REPAIR_KINDS: &[&str] = &[
     "not_local",
     "nested",
     "not_empty",
+    "has_library",
     "not_owner",
     "disk_full",
     "io",

@@ -58,11 +58,14 @@ fn snippet_span(
         offset = seg_end + 1;
     }
     let (first, last) = (first?, last?.max(first?));
-    let start = segments[first].start_ms.or(chunk.start_ms);
-    let end = segments[last]
-        .end_ms
-        .or(segments[last].start_ms)
-        .or(chunk.end_ms);
+    // A line without a time has the one of the last timed line before it, never of a later one.
+    let start = segments[..=first].iter().rev().find_map(|s| s.start_ms);
+    let end = start.and_then(|_| {
+        segments[last]
+            .end_ms
+            .or(segments[last].start_ms)
+            .or(chunk.end_ms)
+    });
     Some((segments[first].idx, segments[last].idx, start, end))
 }
 
@@ -178,13 +181,28 @@ fn window_for(
             segments.sort_by_key(|s| s.idx);
             segments
         }
-        (None, _) => store.segments_range(
-            &chunk.transcript_id,
-            Some((
-                chunk.seg_from.saturating_sub(3),
-                chunk.seg_to.saturating_add(3),
-            )),
-        )?,
+        (None, _) => {
+            let mut segments = store.segments_range(
+                &chunk.transcript_id,
+                Some((
+                    chunk.seg_from.saturating_sub(3),
+                    chunk.seg_to.saturating_add(3),
+                )),
+            )?;
+            // A timed line around these would lend them its time.
+            let timed = |s: &CanonicalSegment| s.start_ms.is_some();
+            let to = segments
+                .iter()
+                .position(|s| s.idx > chunk.seg_to && timed(s))
+                .unwrap_or(segments.len());
+            segments.truncate(to);
+            let from = segments
+                .iter()
+                .rposition(|s| s.idx < chunk.seg_from && timed(s))
+                .map_or(0, |at| at + 1);
+            segments.drain(..from);
+            segments
+        }
     };
     let language = row.language.clone();
     let estimate = move |text: &str| estimate_tokens(text, language.as_deref());
@@ -393,12 +411,25 @@ fn passage_lines(
 }
 
 /// The lines in groups that read on without a gap, best hit first; each group is one passage.
-/// Ordinary segments always form one group. Groups that hold no hit are left out.
+/// Ordinary segments form one group, but text above the first time and the timed lines after it
+/// are two: a passage has one time. Groups that hold no hit are left out.
 fn without_gaps(lines: Vec<PassageLine>) -> Vec<Vec<PassageLine>> {
+    let times_begin = |group: &[PassageLine], line: &PassageLine| {
+        line.segment.start_ms.is_some()
+            && group.iter().all(|l| l.segment.start_ms.is_none())
+            // One passage of an older version may hold both; it stays whole.
+            && !group.iter().flat_map(|l| &l.hits).any(|hit| line.hits.contains(hit))
+    };
     let mut groups: Vec<Vec<PassageLine>> = Vec::new();
     for line in lines {
         match groups.last_mut() {
-            Some(group) if line.starts && group.last().is_some_and(|l| l.ends) => group.push(line),
+            Some(group)
+                if line.starts
+                    && group.last().is_some_and(|l| l.ends)
+                    && !times_begin(group, &line) =>
+            {
+                group.push(line)
+            }
             _ => groups.push(vec![line]),
         }
     }

@@ -310,6 +310,15 @@ pub fn detect_language(export_language: Option<&str>, text: &str) -> String {
     detect_latin(text).unwrap_or("en").to_string()
 }
 
+/// The language of a talk that this or an older version stored. Version 0.1.0 knew English and
+/// Greek only and called every other talk English, so `en` is checked against the words again.
+pub fn language_of_stored(stored: Option<&str>, text: &str) -> String {
+    match stored {
+        Some(code) if code != "en" => code.to_string(),
+        _ => detect_language(None, text),
+    }
+}
+
 pub fn greek_letter_ratio(text: &str) -> f64 {
     let mut letters = 0usize;
     let mut greek = 0usize;

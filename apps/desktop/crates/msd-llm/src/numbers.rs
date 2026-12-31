@@ -609,34 +609,53 @@ fn number_at(spans: &[Span], i: usize, lang: Option<Lang>) -> Option<(Word, usiz
     }
 }
 
+/// The word that joins the parts of a number: "one hundred and five".
+fn is_and(word: &str, lang: Option<Lang>) -> bool {
+    match lang.filter(|lang| number_words::speaks(*lang)) {
+        Some(lang) => number_words::joins(lang, word),
+        None => word == "and",
+    }
+}
+
+/// The value of the number behind each "and", at the span it starts at; 0 elsewhere. Read from
+/// the end of the text, so that every number finds the ones behind it already read: a long row
+/// of "… million and … thousand and …" takes one pass and no nesting.
+fn values_after_and(spans: &[Span], lang: Option<Lang>) -> Vec<u64> {
+    let mut ahead = vec![0; spans.len()];
+    for i in (1..spans.len()).rev() {
+        if word_at(spans, i - 1).is_some_and(|word| is_and(word, lang)) {
+            ahead[i] = compose(spans, i, lang, &ahead).0.value();
+        }
+    }
+    ahead
+}
+
 /// The number at span `i`, after an "and", is one of its own and not the rest of `acc`:
-/// "between two hundred and three hundred", "entre cinco mil e dez mil".
-fn starts_another(text: &str, spans: &[Span], i: usize, lang: Option<Lang>, acc: &Compose) -> bool {
+/// "between two hundred and three hundred", "entre cinco mil e dez mil". `ahead` has the values
+/// of [`values_after_and`].
+fn starts_another(
+    spans: &[Span],
+    i: usize,
+    lang: Option<Lang>,
+    acc: &Compose,
+    ahead: &[u64],
+) -> bool {
     match (acc.last, acc.last_scale) {
         (Some(Last::Hundred), _) => number_at(spans, i, lang)
             .and_then(|(_, used)| number_at(spans, i + used, lang))
             .is_some_and(|(next, _)| next == Word::Hundred),
-        (Some(Last::Scale), Some(scale)) => compose_at(text, spans, i, lang)
-            .and_then(|(tok, _)| match tok.kind {
-                Kind::Number { forms, .. } => forms.first()?.parse::<f64>().ok(),
-                _ => None,
-            })
-            .is_some_and(|value| value >= scale as f64),
+        (Some(Last::Scale), Some(scale)) => ahead.get(i).is_some_and(|value| *value >= scale),
         _ => false,
     }
 }
 
-/// Number words starting at `i`: the token and how many spans it used.
-fn compose_at(text: &str, spans: &[Span], i: usize, lang: Option<Lang>) -> Option<(Tok, usize)> {
+/// The number words from span `i` on, added up, and how many spans they take.
+fn compose(spans: &[Span], i: usize, lang: Option<Lang>, ahead: &[u64]) -> (Compose, usize) {
     let mut acc = Compose::default();
     let mut j = i;
     let mut used = 0;
     while let Some(word) = word_at(spans, j) {
-        let and = match lang.filter(|lang| number_words::speaks(*lang)) {
-            Some(lang) => number_words::joins(lang, word),
-            None => word == "and",
-        };
-        if and && matches!(acc.last, Some(Last::Hundred) | Some(Last::Scale)) {
+        if is_and(word, lang) && matches!(acc.last, Some(Last::Hundred) | Some(Last::Scale)) {
             // "one hundred and five", "dois mil e duzentos"
             let joins = number_at(spans, j + 1, lang).is_some_and(|(w, _)| match lang {
                 // Only "mille et un"; "deux cents et trois cents" are two numbers.
@@ -644,7 +663,7 @@ fn compose_at(text: &str, spans: &[Span], i: usize, lang: Option<Lang>) -> Optio
                 Some(Lang::Pt) if matches!(w, Word::Hundreds(_)) => true,
                 _ => matches!(w, Word::Unit(_) | Word::Teen(_) | Word::Tens(_)),
             });
-            if joins && !starts_another(text, spans, j + 1, lang, &acc) {
+            if joins && !starts_another(spans, j + 1, lang, &acc, ahead) {
                 j += 1;
                 continue;
             }
@@ -659,6 +678,18 @@ fn compose_at(text: &str, spans: &[Span], i: usize, lang: Option<Lang>) -> Optio
         j += words;
         used = j - i;
     }
+    (acc, used)
+}
+
+/// Number words starting at `i`: the token and how many spans it used.
+fn compose_at(
+    text: &str,
+    spans: &[Span],
+    i: usize,
+    lang: Option<Lang>,
+    ahead: &[u64],
+) -> Option<(Tok, usize)> {
+    let (acc, mut used) = compose(spans, i, lang, ahead);
     if acc.words == 0 || (acc.words == 1 && acc.value() == 1) {
         return None;
     }
@@ -709,6 +740,7 @@ fn scale_after(word: &str, lang: Option<Lang>) -> Option<u64> {
 
 fn tokens(text: &str, lang: Option<Lang>) -> Vec<Tok> {
     let spans = lex(text, lang);
+    let ahead = values_after_and(&spans, lang);
     let mut out: Vec<Tok> = Vec::new();
     let mut i = 0;
     while i < spans.len() {
@@ -783,7 +815,7 @@ fn tokens(text: &str, lang: Option<Lang>) -> Vec<Tok> {
                     i += 2;
                     continue;
                 }
-                if let Some((tok, used)) = compose_at(text, &spans, i, lang) {
+                if let Some((tok, used)) = compose_at(text, &spans, i, lang, &ahead) {
                     out.push(tok);
                     i += used;
                     continue;
@@ -824,31 +856,186 @@ pub struct Mention {
     pub phrase_end: usize,
     /// Language the words were read in (`None`: English and Greek together).
     pub lang: Option<Lang>,
+    pub speaker: Speaker,
 }
 
-/// "Speaker 2" in the words an answer may use for it.
+/// Whether a number is a speaker's ("Speaker 2"), which says who and not how many.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Speaker {
+    No,
+    /// The words next to it allow both: "Speaker 1 and 2 agree", "Speaker 1 and 20 people".
+    Maybe,
+    Yes,
+}
+
+/// "Speaker" in the words an answer may use for one: the number right after it is a speaker's.
 const SPEAKER_WORDS: &[&str] = &[
     "speaker",
     "ομιλητησ",
     "ομιλητη",
     "ομιλητρια",
+    "ομιλητριασ",
     "hablante",
     "orador",
     "oradora",
     "locutor",
+    "locutora",
     "sprecher",
+    "sprechers",
     "sprecherin",
     "locuteur",
     "locutrice",
-    "intervenant",
     "falante",
 ];
+
+/// Words after which a number may also count something: ordinary nouns that the importer reads as
+/// speakers too (`msd-ingest`, `merge.rs`; "a cada participante 20 euros"), and several speakers
+/// ("of the speakers 20 agreed").
+const PEOPLE_WORDS: &[&str] = &[
+    "participante",
+    "participantes",
+    "interlocutor",
+    "interlocutora",
+    "interlocutores",
+    "interlocutoras",
+    "intervenant",
+    "intervenante",
+    "intervenants",
+    "intervenantes",
+    "orateur",
+    "oratrice",
+    "orateurs",
+    "oratrices",
+    "speakers",
+    "ομιλητεσ",
+    "ομιλητων",
+    "ομιλητριεσ",
+    "ομιλητριων",
+    "hablantes",
+    "oradores",
+    "oradoras",
+    "locutores",
+    "locutoras",
+    "sprechern",
+    "sprecherinnen",
+    "locuteurs",
+    "locutrices",
+    "falantes",
+];
+
+/// "and" and "or" between the numbers of speakers.
+const JOINTS: &[&str] = &[
+    "and", "or", "και", "κι", "η", "y", "e", "o", "u", "und", "oder", "et", "ou",
+];
+
+/// What stands before a token, for [`speakers`].
+#[derive(Clone, Copy, PartialEq)]
+enum After {
+    SpeakerWord,
+    PeopleWord,
+    /// The number of a speaker, and what joins the next one to it.
+    SpeakerNumber,
+    Else,
+}
+
+/// For each token, whether it is the number of a speaker: the one after a speaker word, and those
+/// joined to it ("speakers 1 and 2", "Speaker 1, 2").
+fn speakers(text: &str, toks: &[Tok], lang: Option<Lang>) -> Vec<Speaker> {
+    let mut out = vec![Speaker::No; toks.len()];
+    let mut after = After::Else;
+    for (i, tok) in toks.iter().enumerate() {
+        if let Kind::Word(word) = &tok.kind {
+            // "l'orateur 2", "d'intervenants": folded into one word.
+            let bare = (lang == Some(Lang::Fr)).then(|| word.strip_prefix(['l', 'd']));
+            let any = [Some(word.as_str()), bare.flatten()];
+            let is_in = |list: &[&str]| any.iter().flatten().any(|w| list.contains(w));
+            if is_in(SPEAKER_WORDS) {
+                after = After::SpeakerWord;
+                continue;
+            }
+            if is_in(PEOPLE_WORDS) {
+                after = After::PeopleWord;
+                continue;
+            }
+        }
+        if after == After::Else {
+            continue;
+        }
+        let joined = after == After::SpeakerNumber;
+        let goes_on = match &tok.kind {
+            // "speakers one and two": a lone "one" is read as a word.
+            Kind::Word(word) => is_one(word, lang) || (joined && is_joint(toks, i)),
+            Kind::Break => joined && matches!(&text[tok.start..tok.end], "," | "–"),
+            Kind::Number { .. } => {
+                out[i] = speaker_number(text, toks, i, lang, after == After::SpeakerWord);
+                out[i] != Speaker::No
+            }
+        };
+        after = if goes_on {
+            After::SpeakerNumber
+        } else {
+            After::Else
+        };
+    }
+    out
+}
+
+fn is_joint(toks: &[Tok], i: usize) -> bool {
+    let kind = toks.get(i).map(|tok| &tok.kind);
+    matches!(kind, Some(Kind::Word(word)) if JOINTS.contains(&word.as_str()))
+}
+
+/// Whether the number at token `i` is a speaker's: `named` right after a speaker word, else after
+/// one of [`PEOPLE_WORDS`] or joined to the number of a speaker.
+fn speaker_number(text: &str, toks: &[Tok], i: usize, lang: Option<Lang>, named: bool) -> Speaker {
+    let short = |f: &String| f.len() <= 3 && f.chars().all(|c| c.is_ascii_digit());
+    match &toks[i].kind {
+        Kind::Number {
+            raw,
+            forms,
+            negative: false,
+            ..
+        } if !raw.ends_with('%') && forms.iter().all(short) => {}
+        _ => return Speaker::No,
+    }
+    let after_comma = i > 0 && &text[toks[i - 1].start..toks[i - 1].end] == ",";
+    let counts = match toks.get(i + 1).map(|next| &next.kind) {
+        // "20 euros"; after a comma any word goes on with the sentence: "According to Speaker 1,
+        // 2 people came". A list would have an "and" there, or end: "(Speaker 1, 2)".
+        Some(Kind::Word(word)) => {
+            canon_in(word, lang).iter().any(|stem| is_unit(stem))
+                || (after_comma && !is_joint(toks, i + 1))
+        }
+        _ => false,
+    };
+    match (named, counts) {
+        (true, false) => Speaker::Yes,
+        (false, true) => Speaker::No,
+        // "Each speaker 10 minutes", but also "Speaker 2 seconds that".
+        (true, true) | (false, false) => Speaker::Maybe,
+    }
+}
+
+/// "one" on its own, which is no [`Mention`].
+fn is_one(word: &str, lang: Option<Lang>) -> bool {
+    let read = match lang.filter(|lang| number_words::speaks(*lang)) {
+        Some(lang) => number_words::word_at(lang, &[word]).map(|(word, _)| word),
+        None => number_word(word),
+    };
+    read == Some(Word::Unit(1))
+}
 
 impl Mention {
     /// The number of a speaker label, which says who and not how many.
     pub fn names_a_speaker(&self) -> bool {
-        let before = self.before.last().map(|(word, _, _)| word.as_str());
-        before.is_some_and(|word| SPEAKER_WORDS.contains(&word))
+        self.speaker == Speaker::Yes
+    }
+
+    /// Both name a speaker or neither does, as far as their texts tell.
+    pub fn same_use(&self, other: &Mention) -> bool {
+        self.speaker == other.speaker
+            || self.speaker == Speaker::Maybe
+            || other.speaker == Speaker::Maybe
     }
 
     pub fn shares_value(&self, other: &Mention) -> bool {
@@ -864,6 +1051,7 @@ pub fn mentions(text: &str) -> Vec<Mention> {
 /// [`mentions`] of a text in a known language.
 pub fn mentions_in(text: &str, lang: Option<Lang>) -> Vec<Mention> {
     let toks = tokens(text, lang);
+    let speakers = speakers(text, &toks, lang);
     let mut out = Vec::new();
     for (i, tok) in toks.iter().enumerate() {
         let Kind::Number {
@@ -908,6 +1096,7 @@ pub fn mentions_in(text: &str, lang: Option<Lang>) -> Vec<Mention> {
             before,
             phrase_end,
             lang,
+            speaker: speakers[i],
         });
     }
     out
@@ -1271,6 +1460,15 @@ pub fn context_stems(mention: &Mention) -> Vec<String> {
     out
 }
 
+/// Does `work` on a thread of its own, so that work that would take for ever fails the test.
+#[cfg(test)]
+pub(crate) fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(work()));
+    let limit = std::time::Duration::from_secs(30);
+    wait.recv_timeout(limit).expect("not done in time")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1458,6 +1656,52 @@ mod tests {
         }
     }
 
+    fn values_in_time(text: String, lang: Option<Lang>) -> Vec<String> {
+        in_time(move || {
+            let found = mentions_in(&text, lang).into_iter();
+            found.map(|m| m.forms.join("|")).collect()
+        })
+    }
+
+    #[test]
+    fn a_long_row_of_joined_number_words_is_read_in_one_pass() {
+        let english = "one billion and one million and one thousand and ";
+        let greek = "ένα δισεκατομμύριο and ένα εκατομμύριο and πέντε χιλιάδες and ";
+        for (lang, row, want) in [
+            (None, english, vec!["1001001000"]),
+            (Some(Lang::En), english, vec!["1001001000"]),
+            (Some(Lang::El), greek, vec!["1001005000"]),
+            (
+                Some(Lang::Es),
+                "mil millones y un millón y dos mil y ",
+                vec!["1000000000", "1000000", "2000"],
+            ),
+            (
+                Some(Lang::De),
+                "eine Milliarde und eine Million und zwei Tausend und ",
+                vec!["1000000000", "1000000", "2000"],
+            ),
+            (
+                Some(Lang::Fr),
+                "un milliard et un million et un mille et ",
+                vec!["1001001000"],
+            ),
+            (
+                Some(Lang::Pt),
+                "um bilhão e um milhão e cem mil e ",
+                vec!["1001100000"],
+            ),
+        ] {
+            for repeats in [24, 5_000] {
+                let found = values_in_time(row.repeat(repeats), lang);
+                assert_eq!(found, want.repeat(repeats), "{lang:?}, {repeats} times");
+            }
+        }
+        // Every number starts another one: nothing is added up, and nothing nests.
+        let ranges = values_in_time("five thousand and ".repeat(5_000), None);
+        assert_eq!(ranges, vec!["5000"; 5_000]);
+    }
+
     #[test]
     fn reais_are_not_dollars_and_celsius_is_celsius_in_every_language() {
         let units = |lang: Lang, text: &str| units_next_to(&mentions_in(text, Some(lang))[0]).0;
@@ -1510,6 +1754,35 @@ mod tests {
         assert!(found[0].negative);
         assert!(!found[1].negative && !found[2].negative);
         assert_eq!(mentions("Seats grew 35%")[0].raw, "35%");
+    }
+
+    #[test]
+    fn the_words_next_to_a_number_tell_whether_it_is_a_speaker() {
+        use Speaker::{Maybe, No, Yes};
+        let cases: [(Lang, &str, &[Speaker]); 16] = [
+            (Lang::En, "Speaker 2 said so", &[Yes]),
+            (Lang::El, "ο ομιλητής 2 είπε", &[Yes]),
+            (Lang::En, "Speaker 1, 2 people came", &[Yes, No]),
+            (Lang::En, "Speaker 1, 1,200 people came", &[Yes, No]),
+            (Lang::En, "Speaker 1 and 2 hours later", &[Yes, No]),
+            (Lang::En, "the speaker, 2 days late", &[No]),
+            (Lang::En, "per speaker 3.5 pages", &[No]),
+            (Lang::Es, "a cada participante 20 euros", &[No]),
+            // What stays open: the number matches a speaker's and any other.
+            (Lang::En, "Speaker 1 and 20 people came", &[Yes, Maybe]),
+            (Lang::En, "Speaker 1 and 2 agree", &[Yes, Maybe]),
+            (Lang::En, "that is all (Speaker 1, 2)", &[Yes, Maybe]),
+            (Lang::En, "speakers 1 and 2 agree", &[Maybe, Maybe]),
+            (Lang::En, "speakers one and two agree", &[Maybe]),
+            (Lang::En, "each speaker 10 minutes", &[Maybe]),
+            (Lang::Es, "el participante 3 dijo", &[Maybe]),
+            (Lang::Fr, "selon l'orateur 2", &[Maybe]),
+        ];
+        for (lang, text, want) in cases {
+            let found = mentions_in(text, Some(lang));
+            let found: Vec<Speaker> = found.iter().map(|m| m.speaker).collect();
+            assert_eq!(found, want, "{text}");
+        }
     }
 
     #[test]

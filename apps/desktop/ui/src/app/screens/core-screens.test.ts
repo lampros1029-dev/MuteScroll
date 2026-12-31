@@ -1,4 +1,7 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { LANGUAGES, type Language } from "../../languages";
 import { toComponentRows, summarize } from "../shell/components-model";
 import { shellCatalogs } from "../shell/strings";
 import { modelOptions } from "./Advanced";
@@ -139,6 +142,27 @@ describe("Repair", () => {
     const confirmed = REPAIR_ACTIONS.filter((action) => action.confirm).map((action) => action.command);
     expect(confirmed).toEqual(["repair_restore_backup", "repair_reset_settings"]);
     expect(REPAIR_ACTIONS.map((action) => action.command)).toContain("repair_safe_mode");
+  });
+
+  const core = readFileSync(fileURLToPath(new URL("../../../../src-tauri/src/commands/repair.rs", import.meta.url)), "utf8");
+  const reset = /pub fn repair_reset_settings\b[\s\S]*?\n}/.exec(core)?.[0] ?? "";
+  /** "Language" in each language. */
+  const word: Record<Language, RegExp> = {
+    en: /language/i,
+    el: /γλώσσα/i,
+    es: /idioma/i,
+    de: /sprache/i,
+    fr: /langue/i,
+    pt: /idioma/i,
+  };
+
+  it.each(LANGUAGES)("says in $englishName that resetting settings keeps the language, as the core does", ({ code }) => {
+    expect(reset).toContain("language: current.language,");
+    expect(reset).not.toMatch(/\b(theme|model): current\./);
+    const [resets, stays, ...more] = shellCatalogs[code].repResetBody.split(/(?<=\.) /);
+    expect(resets).not.toMatch(word[code]);
+    expect(stays).toMatch(word[code]);
+    expect(more).toEqual([]);
   });
 });
 

@@ -111,6 +111,23 @@ export function profileForSave(profile: ChatbotProfile, starters: string[]): Cha
   };
 }
 
+/**
+ * What Save stores for the default profile: the core's own English text wherever the person left
+ * the default as the editor showed it (`shown`), so those fields go on following the app language
+ * and the transcripts. Every other profile is stored as it is.
+ */
+export function keepCoreDefaults(profile: ChatbotProfile, shown: ChatbotProfile): ChatbotProfile {
+  if (profile.id !== DEFAULT_CHATBOT_ID) {
+    return profile;
+  }
+  return {
+    ...profile,
+    name: profile.name === shown.name ? CORE_DEFAULT_NAME : profile.name,
+    description: profile.description === shown.description ? CORE_DEFAULT_DESCRIPTION : profile.description,
+    starters: sameList(profile.starters, shown.starters) ? CORE_DEFAULT_STARTERS : profile.starters,
+  };
+}
+
 export function newChatbotId(existing: ChatbotProfile[]): string {
   let index = existing.length + 1;
   while (existing.some((item) => item.id === `chatbot-${index}`)) {
@@ -134,6 +151,8 @@ export function Chatbot() {
   const [failed, setFailed] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const touched = useRef(false);
+  /** The untouched default profile as the editor shows it: Save stores only what differs from it. */
+  const shownDefault = useRef(profile);
 
   const voiceOptions = [
     { value: "neutral", label: copy.chatbotVoiceNeutral },
@@ -163,10 +182,17 @@ export function Chatbot() {
     setFailed(null);
   }
 
+  function localize(item: ChatbotProfile): ChatbotProfile {
+    if (item.id === DEFAULT_CHATBOT_ID) {
+      shownDefault.current = localizeChatbot(DEFAULT_CHATBOT, copy, titles);
+    }
+    return localizeChatbot(item, copy, titles);
+  }
+
   function reload(selectId?: string) {
     return invokeCommand<unknown>("chatbot_list").then((raw) => {
       const list = toChatbots(raw, DEFAULT_CHATBOT);
-      const next = (list.length > 0 ? list : [DEFAULT_CHATBOT]).map((item) => localizeChatbot(item, copy, titles));
+      const next = (list.length > 0 ? list : [DEFAULT_CHATBOT]).map(localize);
       setProfiles(next);
       return next.find((item) => item.id === selectId) ?? next[0] ?? DEFAULT_CHATBOT;
     });
@@ -344,10 +370,10 @@ export function Chatbot() {
         size="lg"
         onClick={() => {
           touched.current = true;
-          const nextProfile = profileForSave(profile, starters);
+          const nextProfile = keepCoreDefaults(profileForSave(profile, starters), shownDefault.current);
           void invokeCommand<unknown>("chatbot_save", { ...nextProfile, profile: nextProfile })
             .then((raw) => {
-              const savedProfile = toChatbot(raw, nextProfile) ?? nextProfile;
+              const savedProfile = localize(toChatbot(raw, nextProfile) ?? nextProfile);
               applyProfile({ ...nextProfile, ...savedProfile });
               setProfiles((current) => {
                 const exists = current.some((item) => item.id === savedProfile.id);

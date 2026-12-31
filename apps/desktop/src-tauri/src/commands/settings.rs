@@ -334,7 +334,7 @@ pub fn settings_set(
         onboarding_step,
         update_checks,
     };
-    let (was, next) = change_settings(|current| apply_patch(current, patch))?;
+    let (was, next, _) = change_settings(|current| apply_patch(current, patch))?;
     let language_changed = next.language != was.language;
     let theme_changed = next.theme != was.theme;
     let net_changed = next.proxy_mode != was.proxy_mode

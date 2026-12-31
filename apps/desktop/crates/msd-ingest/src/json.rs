@@ -4,8 +4,8 @@ use msd_types::{CanonicalSegment, CanonicalTranscript, TimeQuality, UncertainSpa
 use serde_json::Value;
 
 use crate::merge::{
-    drop_empty, fill_end_times, job_id_from_name, map_speakers, plausible_duration,
-    repair_non_monotonic, title_from_name,
+    declared_language, drop_empty, fill_end_times, job_id_from_name, map_speakers,
+    plausible_duration, repair_non_monotonic, title_from_name,
 };
 
 pub fn looks_like_json(text: &str) -> bool {
@@ -104,7 +104,7 @@ fn from_transcription(
     transcript.title = string_field(&metadata, "title")
         .or_else(|| string_field(transcription, "title"))
         .unwrap_or_else(|| title_from_name(file_name));
-    transcript.language = pick("language").map(|v| v.to_ascii_lowercase());
+    transcript.language = pick("language").and_then(|v| declared_language(&v));
     transcript.method = pick("method");
     transcript.source_url = string_field(&metadata, "source_url")
         .or_else(|| string_field(transcription, "source_url"))
@@ -161,7 +161,7 @@ fn from_segments(
         }
     }
     let (mut parsed, _) = drop_empty(parsed);
-    attach_uncertain(&mut parsed, &spans);
+    attach_uncertain(&mut parsed, &spans, MAX_SPAN_WORK);
     repair_non_monotonic(&mut parsed);
     map_speakers(&mut parsed);
     CanonicalTranscript {
@@ -203,21 +203,50 @@ fn parse_uncertain(value: Option<&Value>) -> Vec<UncertainSpan> {
         .collect()
 }
 
+/// How much text is compared with uncertain spans, in bytes, and what one comparison counts
+/// besides the text. A real transcript needs a small part of it; a damaged or crafted file in
+/// which every span covers every line would fill the memory, so its later lines get no marks.
+const MAX_SPAN_WORK: usize = 1 << 30;
+const SPAN_WORK: usize = 1_000;
+
 /// Attach spans by time overlap plus a case-insensitive text match (port of the website's
 /// uncertainty mapping). Display text is never rewritten.
-fn attach_uncertain(segments: &mut [CanonicalSegment], spans: &[UncertainSpan]) {
+fn attach_uncertain(segments: &mut [CanonicalSegment], spans: &[UncertainSpan], mut work: usize) {
+    // In order of their start, with the latest end so far, so that a line is compared with the
+    // spans around it and not with all of them.
+    let mut sorted: Vec<(usize, &UncertainSpan, String)> = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, span)| !span.text.trim().is_empty())
+        .map(|(at, span)| (at, span, span.text.to_lowercase()))
+        .collect();
+    sorted.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
+    let mut latest = f64::NEG_INFINITY;
+    let reach: Vec<f64> = sorted
+        .iter()
+        .map(|(_, span, _)| {
+            latest = latest.max(span.end);
+            latest
+        })
+        .collect();
     for segment in segments.iter_mut() {
         let start = segment.start_ms.unwrap_or(0) as f64 / 1000.0;
         let end = segment.end_ms.unwrap_or(segment.start_ms.unwrap_or(0)) as f64 / 1000.0;
+        let from = reach.partition_point(|reach| *reach < start);
+        let to = sorted.partition_point(|(_, span, _)| span.start <= end);
         let lowered = segment.text.to_lowercase();
-        for span in spans {
-            let overlap = span.start <= end && span.end >= start;
-            let text_hit =
-                !span.text.trim().is_empty() && lowered.contains(&span.text.to_lowercase());
-            if overlap && text_hit {
-                segment.uncertain.push(span.clone());
+        let mut hits: Vec<(usize, &UncertainSpan)> = Vec::new();
+        for (at, span, text) in sorted.iter().take(to).skip(from) {
+            work = work.saturating_sub(lowered.len() + SPAN_WORK);
+            if work == 0 {
+                return;
+            }
+            if span.end >= start && lowered.contains(text.as_str()) {
+                hits.push((*at, *span));
             }
         }
+        hits.sort_by_key(|(at, _)| *at);
+        segment.uncertain = hits.into_iter().map(|(_, span)| span.clone()).collect();
     }
 }
 
@@ -275,6 +304,49 @@ mod tests {
             assert!(last.text.contains("Second."), "{huge}: the text is kept");
             assert!(last.end_ms.unwrap_or(0) < 60_000, "{huge}");
         }
+    }
+
+    #[test]
+    fn uncertain_spans_go_to_the_lines_they_overlap_in_file_order() {
+        let raw = r#"{"title":"T","segments":[
+            {"start":0,"end":4,"text":"We paid 1,250 to ACME."},
+            {"start":4,"end":9,"text":"ACME sent 1,250 back."},
+            {"start":20,"end":24,"text":"ACME again."}],
+            "uncertain_spans":[
+            {"start":6,"end":7,"text":"1,250","reason":"b"},
+            {"start":1,"end":8,"text":"acme","reason":"a"},
+            {"start":2,"end":3,"text":"1,250","reason":"c"},
+            {"start":30,"end":31,"text":"ACME","reason":"d"},
+            {"start":5,"end":5,"text":" ","reason":"e"}]}"#;
+        let parsed = parse_json("t.json", raw).unwrap();
+        let reasons: Vec<String> = parsed
+            .segments
+            .iter()
+            .map(|s| {
+                s.uncertain
+                    .iter()
+                    .map(|span| span.reason.as_str())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(reasons, ["ac", "ba", ""]);
+        assert_eq!(parsed.uncertain_spans.len(), 5);
+    }
+
+    #[test]
+    fn a_file_in_which_every_span_covers_every_line_stops_in_time() {
+        let raw = r#"{"title":"T","segments":[
+            {"start":0,"end":9,"text":"a"},{"start":0,"end":9,"text":"a"}],
+            "uncertain_spans":[{"start":0,"end":9,"text":"a"},{"start":0,"end":9,"text":"a"}]}"#;
+        let mut parsed = parse_json("t.json", raw).unwrap();
+        let marks = |t: &CanonicalTranscript| -> Vec<usize> {
+            t.segments.iter().map(|s| s.uncertain.len()).collect()
+        };
+        assert_eq!(marks(&parsed), [2, 2]);
+        parsed.segments.iter_mut().for_each(|s| s.uncertain.clear());
+        let spans = parsed.uncertain_spans.clone();
+        attach_uncertain(&mut parsed.segments, &spans, 3 * (SPAN_WORK + 1));
+        assert_eq!(marks(&parsed), [2, 0]);
     }
 
     #[test]

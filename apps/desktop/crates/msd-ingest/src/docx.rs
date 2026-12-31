@@ -1,17 +1,29 @@
-//! DOCX: zip with `word/document.xml`. First bold paragraph is the title.
+//! DOCX: zip with `word/document.xml`. The title is a first paragraph that is a heading
+//! ([`starts_with_heading`]), and only that one leaves the text; else the first bold paragraph.
 //! Zip-bomb guard: 100 MB uncompressed and 1,000 entries. Limits are enforced on the bytes that
 //! really come out of inflate: an entry must inflate to exactly its declared size with a matching
 //! CRC-32, and entries may not share or overlap their local data.
 
+use std::collections::HashSet;
+
 use msd_types::CanonicalTranscript;
 
 use crate::markdown::plain_head;
-use crate::txt::parse_txt;
+use crate::merge::{may_start_with_name, split_speaker_prefix};
+use crate::txt::{looks_like_txt, parse_timed, timestamp_line, FirstLine};
 use crate::untimed::parse_untimed;
 
 const MAX_UNCOMPRESSED: usize = 100 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1_000;
 const MAX_HEADING_CHARS: usize = 120;
+
+/// How the website's own export begins when it has a title (`apps/api-mcp/src/export/docx.ts`).
+/// Word and other programs add name spaces, attributes and settings of their own.
+const OWN_EXPORT_START: &str = concat!(
+    "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\n",
+    "  <w:body>\n",
+    "    <w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">",
+);
 
 /// Cheap check: a zip directory that names `word/document.xml`. Nothing is inflated here.
 pub fn looks_like_docx(bytes: &[u8]) -> bool {
@@ -25,35 +37,35 @@ pub fn looks_like_docx(bytes: &[u8]) -> bool {
 }
 
 pub fn parse_docx(file_name: &str, bytes: &[u8]) -> Result<CanonicalTranscript, String> {
-    let xml = extract_document_xml(bytes)?;
-    let paragraphs = xml_paragraphs(&xml);
+    let (xml, styles) = extract_xml(bytes)?;
+    let paragraphs = xml_paragraphs(&xml, &heading_styles(&styles));
     if paragraphs.is_empty() {
         return Err("DOCX has no readable paragraphs.".to_string());
     }
+    // A blank line between them keeps them apart where there are no times.
+    let join = |items: &[Paragraph]| {
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        texts.join("\n\n")
+    };
+    let body = join(&paragraphs);
+    let timed = looks_like_txt(&body);
+    // With the facts below the title, the reader takes both lines off itself.
+    let heading = plain_head(&body).is_none() && starts_with_heading(&xml, &paragraphs, timed);
     let title = paragraphs
         .iter()
-        .find(|item| item.bold)
-        .map(|item| item.text.clone())
-        .filter(|text| !text.is_empty());
-    let join = |items: &[Paragraph], between: &str| {
-        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
-        texts.join(between)
-    };
-    let body = join(&paragraphs, "\n");
-    let mut transcript = if crate::txt::looks_like_txt(&body) {
-        parse_txt(file_name, &body)
+        .find(|item| heading || item.bold)
+        .map(|item| item.text.clone());
+    let spoken = if heading {
+        join(&paragraphs[1..])
     } else {
-        // A short bold first paragraph is the title, not words that were said. With the facts
-        // below it, the reader takes both lines off itself.
-        let first = &paragraphs[0];
-        let heading = first.bold
-            && first.text.chars().count() <= MAX_HEADING_CHARS
-            && paragraphs.len() > 1
-            && plain_head(&body).is_none();
-        parse_untimed(
-            file_name,
-            &join(&paragraphs[usize::from(heading)..], "\n\n"),
-        )
+        body
+    };
+    let mut transcript = if !timed {
+        parse_untimed(file_name, &spoken)
+    } else if heading {
+        parse_timed(file_name, &spoken, FirstLine::Text)
+    } else {
+        parse_timed(file_name, &spoken, FirstLine::TitleAndText)
     };
     if let Some(title) = title {
         transcript.title = title;
@@ -63,23 +75,104 @@ pub fn parse_docx(file_name: &str, bytes: &[u8]) -> Result<CanonicalTranscript, 
     Ok(transcript)
 }
 
-struct Paragraph {
+/// True when the first paragraph is certainly a heading, not words that were said: the title of
+/// the website's own export, or a short paragraph that is the only one in Word's title style, in
+/// a heading style or bold from end to end. In doubt it stays in the text: in an interview with
+/// every question in bold the first one is no heading, and "Anna: Welcome" in bold is what Anna
+/// said, unless the lines with times name nobody ("Rome: how it fell").
+fn starts_with_heading(xml: &str, paragraphs: &[Paragraph], timed: bool) -> bool {
+    let [first, rest @ ..] = paragraphs else {
+        return false;
+    };
+    let short = first.text.chars().count() <= MAX_HEADING_CHARS;
+    if rest.is_empty() {
+        return false;
+    }
+    if first.all_bold && xml.contains(OWN_EXPORT_START) {
+        return short || timed;
+    }
+    let said =
+        timestamp_line(&first.text).is_some() || split_speaker_prefix(&first.text).0.is_some();
+    if said || !short {
+        return false;
+    }
+    if first.heading.is_some() {
+        return !rest.iter().any(|item| item.heading == first.heading);
+    }
+    first.all_bold
+        && !rest.iter().any(|item| item.all_bold)
+        && (!first.text.contains([':', '：']) || (timed && !times_have_names(rest)))
+}
+
+/// Whether the lines with times name who speaks: "[00:05] Ben: Thanks.". The "Speaker 1" of an
+/// export is no name, and neither is one "First point: …" in a long talk.
+fn times_have_names(paragraphs: &[Paragraph]) -> bool {
+    let (mut timed, mut named) = (0, 0);
+    for (_, spoken) in paragraphs.iter().filter_map(|p| timestamp_line(&p.text)) {
+        let numbered = split_speaker_prefix(spoken).0.is_some();
+        timed += 1;
+        named += usize::from(!numbered && may_start_with_name(spoken));
+    }
+    named > 0 && named * 10 >= timed
+}
+
+/// Word's own styles for titles: "Title" and "heading 1" to "heading 9".
+fn is_heading_style(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let level = name.strip_prefix("heading").map(str::trim);
+    name == "title" || level.is_some_and(|level| level.parse::<u8>().is_ok())
+}
+
+/// The ids of those styles in this file, from `styles.xml`. Paragraphs name a style by its id,
+/// which depends on the language of Word ("berschrift1", "a3"); the names there are English.
+fn heading_styles(styles: &str) -> HashSet<&str> {
+    let mut out = HashSet::new();
+    for style in styles.split("<w:style ").skip(1) {
+        let name = style
+            .split_once("<w:name ")
+            .and_then(|(_, rest)| attribute(rest, "w:val"));
+        if name.is_some_and(is_heading_style) {
+            out.extend(attribute(style, "w:styleId"));
+        }
+    }
+    out
+}
+
+/// The value of an attribute in `w:val="Title" …`.
+fn attribute<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let (_, after) = attrs.split_once(name)?;
+    after.split(['"', '\'']).nth(1)
+}
+
+struct Paragraph<'a> {
     text: String,
+    /// Some of it is bold.
     bold: bool,
+    /// All of the text one can see is bold.
+    all_bold: bool,
+    /// The id of its style when that is a title or heading style.
+    heading: Option<&'a str>,
 }
 
 /// Walk `document.xml` tag by tag: `<w:p>` paragraphs, `<w:t>` text, `<w:tab/>` and `<w:br/>` as
-/// spaces, bold from `<w:b/>` (not `<w:b w:val="0"/>`). Other markup is ignored.
-fn xml_paragraphs(xml: &str) -> Vec<Paragraph> {
+/// spaces, bold from `<w:b/>` (not `<w:b w:val="0"/>`), the style from `<w:pStyle/>`. Other
+/// markup is ignored.
+fn xml_paragraphs<'a>(xml: &'a str, headings: &HashSet<&str>) -> Vec<Paragraph<'a>> {
     let mut out = Vec::new();
     let mut in_paragraph = false;
     let mut in_text = false;
     let mut text = String::new();
     let mut bold = false;
+    let mut in_run = false;
+    let mut run_bold = false;
+    let mut plain = false;
+    let mut style: Option<&str> = None;
     let mut rest = xml;
     while let Some(lt) = rest.find('<') {
         if in_text {
-            text.push_str(&unescape_xml(&rest[..lt]));
+            let piece = unescape_xml(&rest[..lt]);
+            plain |= !run_bold && !piece.trim().is_empty();
+            text.push_str(&piece);
         }
         let after = &rest[lt..];
         let Some(gt) = after.find('>') else {
@@ -98,6 +191,9 @@ fn xml_paragraphs(xml: &str) -> Vec<Paragraph> {
                 in_paragraph = true;
                 text.clear();
                 bold = false;
+                run_bold = false;
+                plain = false;
+                style = None;
                 if tag.ends_with('/') {
                     in_paragraph = false;
                 }
@@ -109,19 +205,32 @@ fn xml_paragraphs(xml: &str) -> Vec<Paragraph> {
                         out.push(Paragraph {
                             text: trimmed,
                             bold,
+                            all_bold: !plain,
+                            heading: style
+                                .filter(|id| is_heading_style(id) || headings.contains(id)),
                         });
                     }
                 }
                 in_paragraph = false;
                 in_text = false;
             }
+            // The first one: a tracked change keeps the old style behind the new one.
+            ("w:pStyle", false) if in_paragraph && style.is_none() => {
+                style = attribute(attrs, "w:val");
+            }
+            ("w:r", _) => {
+                in_run = !closing;
+                run_bold = false;
+            }
             ("w:t", false) if in_paragraph => in_text = !tag.ends_with('/'),
             ("w:t", true) => in_text = false,
             ("w:tab", false) | ("w:br", false) | ("w:cr", false) if in_paragraph => text.push(' '),
             ("w:b", false) if in_paragraph => {
-                let off = attrs.contains("w:val=\"0\"") || attrs.contains("w:val=\"false\"");
-                if !off {
+                let value = attrs.split(['"', '\'']).nth(1);
+                if !matches!(value, Some("0" | "false" | "off")) {
                     bold = true;
+                    // Outside a run it is the format of the paragraph mark, not of the text.
+                    run_bold = in_run;
                 }
             }
             _ => {}
@@ -227,7 +336,9 @@ fn unescape_xml(text: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp..];
-        let Some(semi) = after.find(';').filter(|i| *i <= 10) else {
+        // Only as far as an entity can reach: a search to the end of the text for every sign
+        // would take hours for a file full of them.
+        let Some(semi) = after.bytes().take(11).position(|byte| byte == b';') else {
             out.push('&');
             rest = &after[1..];
             continue;
@@ -268,7 +379,8 @@ fn unescape_xml(text: &str) -> String {
     out
 }
 
-fn extract_document_xml(bytes: &[u8]) -> Result<String, String> {
+/// `word/document.xml`, and `word/styles.xml` or nothing: a file can be read without it.
+fn extract_xml(bytes: &[u8]) -> Result<(String, String), String> {
     let entries = list_zip_entries(bytes)?;
     if entries.len() > MAX_ENTRIES {
         return Err("DOCX has too many zip entries.".to_string());
@@ -281,12 +393,17 @@ fn extract_document_xml(bytes: &[u8]) -> Result<String, String> {
             return Err("DOCX uncompressed size is over 100 MB.".to_string());
         }
     }
-    let document = entries
-        .iter()
-        .find(|entry| entry.name == "word/document.xml")
-        .ok_or_else(|| "DOCX is missing word/document.xml.".to_string())?;
-    let data = read_zip_entry(bytes, document)?;
-    String::from_utf8(data).map_err(|_| "DOCX document.xml is not UTF-8.".to_string())
+    let read = |name: &str| {
+        let entry = entries.iter().find(|entry| entry.name == name)?;
+        Some(read_zip_entry(bytes, entry))
+    };
+    let data = read("word/document.xml")
+        .ok_or_else(|| "DOCX is missing word/document.xml.".to_string())??;
+    let document =
+        String::from_utf8(data).map_err(|_| "DOCX document.xml is not UTF-8.".to_string())?;
+    let styles = read("word/styles.xml").and_then(Result::ok);
+    let styles = styles.and_then(|data| String::from_utf8(data).ok());
+    Ok((document, styles.unwrap_or_default()))
 }
 
 struct ZipEntry {
@@ -800,6 +917,278 @@ mod tests {
         let transcript = parse_docx("a.docx", &bytes).unwrap();
         assert_eq!(transcript.title, "Title");
         assert_eq!(transcript.source_format, "docx");
+    }
+
+    /// A Word file as other programs write it, from paragraphs of (bold, text) runs.
+    fn word_file(paragraphs: &[&[(bool, &str)]]) -> Vec<u8> {
+        let mut xml = String::from(
+            "<w:document xmlns:r=\"r\" xmlns:w=\"w\"><w:body><w:sectPr><w:cols/></w:sectPr>",
+        );
+        for runs in paragraphs {
+            xml.push_str("<w:p w:rsidR=\"00A1\">");
+            for (bold, text) in *runs {
+                let format = if *bold { "<w:rPr><w:b/></w:rPr>" } else { "" };
+                xml.push_str(&format!("<w:r>{format}<w:t>{text}</w:t></w:r>"));
+            }
+            xml.push_str("</w:p>");
+        }
+        xml.push_str("</w:body></w:document>");
+        deflated_zip(&[("word/document.xml", xml.as_bytes())])
+    }
+
+    fn texts(transcript: &CanonicalTranscript) -> Vec<&str> {
+        transcript
+            .segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_bold_name_does_not_take_the_first_line_out_of_the_text() {
+        let bytes = word_file(&[
+            &[
+                (true, "Anna:"),
+                (
+                    false,
+                    " Welcome, today we talk about the 2027 budget of 3.2 million.",
+                ),
+            ],
+            &[(true, "Ben:"), (false, " Thanks for having me.")],
+        ]);
+        let parsed = parse_docx("interview.docx", &bytes).unwrap();
+        assert_eq!(
+            texts(&parsed),
+            [
+                "Anna: Welcome, today we talk about the 2027 budget of 3.2 million.",
+                "Ben: Thanks for having me."
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_certain_heading_leaves_the_text() {
+        let plain: &[(bool, &str)] = &[(false, "We start with the numbers.")];
+        // In two runs, as Word cuts them, with a space that is not bold between them.
+        let heading: &[(bool, &str)] = &[(true, "Board"), (false, " "), (true, "meeting")];
+        let parsed = parse_docx("a.docx", &word_file(&[heading, plain])).unwrap();
+        assert_eq!(parsed.title, "Board meeting");
+        assert_eq!(texts(&parsed), ["We start with the numbers."]);
+
+        for (first, second) in [
+            // What a person said, all of it bold.
+            ("Anna: Welcome, everyone.", false),
+            ("Anna:", false),
+            // Every question of the interview is bold, so bold is no heading here.
+            ("How did you start the company?", true),
+        ] {
+            let bytes = word_file(&[&[(true, first)], plain, &[(second, "And then?")], plain]);
+            let parsed = parse_docx("a.docx", &bytes).unwrap();
+            assert_eq!(parsed.title, first);
+            assert_eq!(parsed.segments[0].text, first);
+            assert_eq!(parsed.segments.len(), 4);
+        }
+
+        // Bold switched off, and bold that belongs to the paragraph mark only.
+        for format in [
+            "<w:r><w:rPr><w:b w:val=\"0\"/></w:rPr><w:t>We begin.</w:t></w:r>",
+            "<w:r><w:rPr><w:b w:val='false'/></w:rPr><w:t>We begin.</w:t></w:r>",
+            "<w:pPr><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:t>We begin.</w:t></w:r>",
+        ] {
+            let xml = format!("<w:p>{format}</w:p><w:p><w:r><w:t>Next.</w:t></w:r></w:p>");
+            let bytes = deflated_zip(&[("word/document.xml", xml.as_bytes())]);
+            let parsed = parse_docx("a.docx", &bytes).unwrap();
+            assert_eq!(texts(&parsed), ["We begin.", "Next."], "{format}");
+        }
+    }
+
+    #[test]
+    fn words_before_the_first_time_stay_in_the_text() {
+        let timed: [&[(bool, &str)]; 3] = [
+            &[(false, "[00:05] Ben: Thanks.")],
+            &[(false, "[00:09] Anna: So, the budget.")],
+            &[(false, "[00:14] Ben: It is 3.2 million.")],
+        ];
+        let with = |first: &[&[(bool, &str)]]| {
+            let paragraphs: Vec<_> = first.iter().chain(&timed).copied().collect();
+            parse_docx("a.docx", &word_file(&paragraphs)).unwrap()
+        };
+        let parsed = with(&[&[(true, "Anna:"), (false, " Welcome, everyone.")]]);
+        assert_eq!(parsed.segments.len(), 4);
+        assert_eq!(parsed.segments[0].text, "Anna: Welcome, everyone.");
+        assert_eq!(parsed.segments[0].start_ms, None);
+        assert_eq!(parsed.segments[1].start_ms, Some(5_000));
+
+        let parsed = with(&[&[(true, "Budget talk")], &[(false, "Anna: Welcome.")]]);
+        assert_eq!(parsed.title, "Budget talk");
+        assert_eq!(parsed.segments.len(), 4);
+        assert_eq!(parsed.segments[0].text, "Anna: Welcome.");
+
+        let parsed = with(&[&[(false, "Good morning")]]);
+        assert_eq!(parsed.title, "Good morning");
+        assert_eq!(parsed.segments[0].text, "Good morning");
+    }
+
+    /// A Word file with styles, from (style id, all of it bold, text) paragraphs.
+    fn styled_file(styles: &str, paragraphs: &[(&str, bool, &str)]) -> Vec<u8> {
+        let mut xml = String::from("<w:document xmlns:r=\"r\" xmlns:w=\"w\"><w:body>");
+        for (style, bold, text) in paragraphs {
+            let style = match *style {
+                "" => String::new(),
+                id => format!("<w:pPr><w:pStyle w:val=\"{id}\"/></w:pPr>"),
+            };
+            let format = if *bold {
+                "<w:rPr><w:b/><w:bCs/></w:rPr>"
+            } else {
+                ""
+            };
+            xml.push_str(&format!(
+                "<w:p w:rsidR=\"00A1\">{style}<w:r>{format}<w:t>{text}</w:t></w:r></w:p>"
+            ));
+        }
+        xml.push_str("</w:body></w:document>");
+        deflated_zip(&[
+            ("word/styles.xml", styles.as_bytes()),
+            ("word/document.xml", xml.as_bytes()),
+        ])
+    }
+
+    /// The names of Word's own styles are English in every language of Word, the ids are not.
+    const STYLES: &str = concat!(
+        "<w:styles xmlns:w=\"w\"><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"a\">",
+        "<w:name w:val=\"Normal\"/></w:style>",
+        "<w:style w:type=\"paragraph\" w:styleId=\"a3\"><w:name w:val=\"Title\"/></w:style>",
+        "<w:style w:type=\"paragraph\" w:styleId=\"berschrift1\"><w:name w:val=\"heading 1\"/>",
+        "</w:style></w:styles>"
+    );
+
+    #[test]
+    fn the_title_of_a_file_with_times_is_not_said_as_well() {
+        let title = "Rome: how it fell";
+        let named = [
+            ("", false, "[00:05] Ann: Thanks."),
+            ("", false, "[00:09] Ben: So, the budget."),
+        ];
+        // Word's own title and heading styles, by their English ids and by those of other
+        // languages, also when the lines below name who speaks.
+        for style in ["Title", "Heading1", "a3", "berschrift1"] {
+            let mut paragraphs = vec![(style, false, title)];
+            paragraphs.extend(named);
+            let parsed = parse_docx("a.docx", &styled_file(STYLES, &paragraphs)).unwrap();
+            assert_eq!(parsed.title, title, "{style}");
+            assert_eq!(texts(&parsed), ["Ann: Thanks.", "Ben: So, the budget."]);
+        }
+
+        // The website's file saved again in Word: a bold title, and nobody is named but
+        // "Speaker 1". One line of a long talk may still have a colon near its start.
+        let mut lines = vec!["[00:01] Speaker 1: It began long ago.".to_string()];
+        lines.extend((2..40).map(|second| format!("[00:{second:02}] And then it went on.")));
+        lines.push("[00:41] One thing: the army.".into());
+        let mut paragraphs = vec![("", true, title)];
+        paragraphs.extend(lines.iter().map(|line| ("", false, line.as_str())));
+        let parsed = parse_docx("a.docx", &styled_file("", &paragraphs)).unwrap();
+        assert_eq!(parsed.title, title);
+        assert_eq!(parsed.segments.len(), lines.len());
+        assert_eq!(parsed.segments[0].text, "It began long ago.");
+
+        // What stands under the title is text, one paragraph each.
+        let mut paragraphs = vec![
+            ("a3", false, title),
+            ("", false, "12 May 2026"),
+            ("", false, "Participants: Ann, Ben"),
+        ];
+        paragraphs.extend(named.iter().cycle().take(6));
+        let parsed = parse_docx("a.docx", &styled_file(STYLES, &paragraphs)).unwrap();
+        assert_eq!(parsed.title, title);
+        assert_eq!(
+            texts(&parsed)[..3],
+            ["12 May 2026", "Participants: Ann, Ben", "Ann: Thanks."]
+        );
+    }
+
+    #[test]
+    fn a_first_line_that_was_said_stays_whatever_its_format() {
+        let ben = ("", false, "[00:05] Ben: Thanks.");
+        let more = ("", false, "[00:09] We can begin.");
+        for (first, rest, want) in [
+            // All of it bold, above lines that name who speaks.
+            (
+                ("", true, "Anna: Welcome, everyone."),
+                [ben, more],
+                "Anna: Welcome, everyone.",
+            ),
+            // The name of a speaker, and a time of its own.
+            (
+                ("Heading1", true, "Speaker 1: Welcome, everyone."),
+                [more, more],
+                "Welcome, everyone.",
+            ),
+            (
+                ("", true, "[00:01] Welcome, everyone."),
+                [more, more],
+                "Welcome, everyone.",
+            ),
+            // Every question is a heading.
+            (
+                ("Heading1", false, "How did you start?"),
+                [more, ("Heading1", false, "And then?")],
+                "How did you start?",
+            ),
+        ] {
+            let parsed =
+                parse_docx("a.docx", &styled_file(STYLES, &[first, rest[0], rest[1]])).unwrap();
+            assert_eq!(parsed.segments[0].text, want, "{first:?}");
+        }
+    }
+
+    #[test]
+    fn the_title_of_our_own_export_never_becomes_text() {
+        let long = "A very long title of a talk ".repeat(6);
+        for title in ["Interview: the budget", "How did Rome fall?", long.trim()] {
+            for stamp in ["[00:05]", ""] {
+                let line = |text: &str| {
+                    format!(
+                        "<w:p><w:r><w:t xml:space=\"preserve\">{stamp} {text}</w:t></w:r></w:p>\n    "
+                    )
+                };
+                let xml = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+                     <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\n  \
+                     <w:body>\n    <w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">{title}</w:t></w:r></w:p>\n    \
+                     {}{}<w:sectPr/>\n  </w:body>\n</w:document>\n",
+                    line("Welcome."),
+                    line("It is 3.2 million.")
+                );
+                let bytes = deflated_zip(&[("word/document.xml", xml.as_bytes())]);
+                let parsed = parse_docx("a.docx", &bytes).unwrap();
+                assert_eq!(parsed.title, title);
+                // Without times a title this long has always stayed in the text as well.
+                if title.len() < 120 || !stamp.is_empty() {
+                    assert_eq!(
+                        texts(&parsed),
+                        ["Welcome.", "It is 3.2 million."],
+                        "{title}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entities_are_read_and_a_bare_sign_stays() {
+        for (raw, want) in [
+            (
+                "a &amp; b &lt;c&gt; &#233; &#x3B1;",
+                "a & b <c> \u{e9} \u{3b1}",
+            ),
+            ("R&D; &é;é &", "R&D; &é;é &"),
+            (
+                "&unknown; &ααααααααα; &#1114112;",
+                "&unknown; &ααααααααα; &#1114112;",
+            ),
+        ] {
+            assert_eq!(unescape_xml(raw), want);
+        }
     }
 
     #[test]

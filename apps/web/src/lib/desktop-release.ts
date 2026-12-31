@@ -99,7 +99,7 @@ export const DESKTOP_COMPONENTS: readonly DesktopComponent[] = [
   {
     id: "embed",
     name: "Meaning search",
-    purpose: "Finds passages by meaning, in Greek and English.",
+    purpose: "Finds passages by meaning, not only by the words.",
     madeFrom: "EmbeddingGemma-2",
     sizeBytes: 309_855_456,
     sha256: "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",

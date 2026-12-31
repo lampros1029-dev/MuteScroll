@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use msd_normalize::V1Normalizer;
+use msd_normalize::{language_of_stored, V1Normalizer};
 use msd_types::{CanonicalSegment, CanonicalTranscript, IndexedChunk, Normalizer, TimeQuality};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::chunk::chunk_transcript;
+use crate::chunk::{chunk_transcript, long_segment_pieces};
 use crate::fts::{fts_document, match_terms, query_terms, QueryTerms, BM25_WEIGHTS};
-use crate::identity::{content_sha, identity_key, transcript_id};
+use crate::identity::{content_sha, identity_key, is_transcript_id, transcript_id};
 use crate::migrate::migrate;
 use crate::schema::{DEFAULT_LIBRARY_ID, DEFAULT_LIBRARY_NAME};
 use crate::store::StoredTranscript;
@@ -238,6 +238,8 @@ fn chunk_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChunkRow> {
 #[derive(Debug, Clone)]
 pub struct PendingChunk {
     pub chunk_id: i64,
+    /// Says which passage this is, whatever its row id ([`crate::identity::public_id`]).
+    pub public_id: String,
     pub title: String,
     pub text: String,
 }
@@ -571,6 +573,18 @@ impl SqliteStore {
         library_id: Option<&str>,
         near_check: bool,
     ) -> Result<UpsertOutcome, String> {
+        self.upsert_as(transcript, library_id, near_check, None)
+    }
+
+    /// [`Self::upsert_checked`] that gives a talk which is new here `own_id`, the id it had where
+    /// a backup was made: the chats in that backup point to it.
+    pub fn upsert_as(
+        &mut self,
+        transcript: CanonicalTranscript,
+        library_id: Option<&str>,
+        near_check: bool,
+        own_id: Option<&str>,
+    ) -> Result<UpsertOutcome, String> {
         let language = transcript.language.clone();
         let normalized =
             V1Normalizer.normalize_for_lang(&transcript.joined_text(), language.as_deref());
@@ -614,6 +628,10 @@ impl SqliteStore {
                 }
             }
         }
+        let own_id = match own_id {
+            Some(id) if is_transcript_id(id) && !self.transcript_row_exists(id)? => Some(id),
+            _ => None,
+        };
         let now = now_ms();
         let tx = self.conn.transaction().map_err(|err| err.to_string())?;
         let (id, verdict, removed) = match existing {
@@ -676,7 +694,7 @@ impl SqliteStore {
                 }
             }
             None => {
-                let id = transcript_id(&key);
+                let id = own_id.map_or_else(|| transcript_id(&key), str::to_string);
                 insert_transcript_row(&tx, &id, &key, &sha, &transcript, now)?;
                 insert_rows(&tx, &id, &transcript)?;
                 (id, UpsertVerdict::Imported, Vec::new())
@@ -705,6 +723,60 @@ impl SqliteStore {
             near_duplicate,
             near_merged: near_merge,
         })
+    }
+
+    /// Put a saved source back under its own id (a rebuild from `sources\`). Libraries, titles and
+    /// chats point to that id, so it is never derived again: the words of an older version can
+    /// have another hash today. A talk that is still here keeps its passages and their vectors;
+    /// its language and its word index are written again. When its words differ from the copy, the
+    /// library is ahead of a copy that could not be saved, so the library's words stay.
+    /// Returns the id the talk has now (another one when the same talk is here under that id) and
+    /// the rows of passages that went.
+    pub fn restore_source(
+        &mut self,
+        id: &str,
+        mut transcript: CanonicalTranscript,
+    ) -> Result<(String, Vec<i64>), String> {
+        let words = transcript.joined_text();
+        let language = language_of_stored(transcript.language.as_deref(), &words);
+        transcript.language = Some(language.clone());
+        let sha = content_sha(&V1Normalizer.normalize_for_lang(&words, Some(&language)));
+        let key = identity_key(
+            transcript.job_id.as_deref(),
+            transcript.source_url.as_deref(),
+            &sha,
+        );
+        let known = match self.id_by_identity(&key)? {
+            Some(other) => Some(other),
+            None => self.id_by_content_sha(&sha)?,
+        };
+        let here = joined_segments(&self.conn, id).map_err(|err| err.to_string())?;
+        let known_elsewhere = known.is_some_and(|other| other != id);
+        if self.transcript_row_exists(id)? && (here == words || !known_elsewhere) {
+            let language = language_of_stored(Some(&language), &here);
+            let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+            relabel(&tx, id, &here, &language)?;
+            let removed = recut_long_paragraphs(&tx, id, &language)?;
+            if removed.is_empty() {
+                reindex_fts(&tx, id)?;
+            }
+            tx.commit().map_err(|err| err.to_string())?;
+            return Ok((id.to_string(), removed));
+        }
+        if known_elsewhere || !is_transcript_id(id) {
+            let outcome = self.upsert_checked(transcript, None, false)?;
+            return Ok((outcome.stored.id, outcome.removed_chunk_ids));
+        }
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        insert_transcript_row(&tx, id, &key, &sha, &transcript, now_ms())?;
+        insert_rows(&tx, id, &transcript)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO library_transcript(library_id, transcript_id) VALUES (?1, ?2)",
+            params![DEFAULT_LIBRARY_ID, id],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok((id.to_string(), Vec::new()))
     }
 
     // ---------------------------------------------------------------- query cache
@@ -1849,7 +1921,7 @@ impl SqliteStore {
         let mut stmt = self
             .conn
             .prepare_cached(&format!(
-                "SELECT c.id, COALESCE(t.title_override, t.title), {CHUNK_TEXT_SQL}
+                "SELECT c.id, COALESCE(t.title_override, t.title), {CHUNK_TEXT_SQL}, c.public_id
                  FROM chunk c JOIN transcript t ON t.id = c.transcript_id
                  LEFT JOIN {table} v ON v.chunk_id = c.id
                  WHERE v.chunk_id IS NULL OR v.model_id != ?1
@@ -1863,6 +1935,7 @@ impl SqliteStore {
                     chunk_id: row.get(0)?,
                     title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
                     text: row.get(2)?,
+                    public_id: row.get(3)?,
                 })
             })
             .map_err(|err| err.to_string())?;
@@ -1978,36 +2051,43 @@ impl SqliteStore {
         Ok(moved)
     }
 
-    /// Write vectors in one transaction, to the table [`Self::vector_plan`] picks. Rows whose
-    /// chunk vanished meanwhile are skipped. Transcripts whose chunks are all embedded with this
-    /// model move to `ready`.
+    /// Write vectors in one transaction, to the table [`Self::vector_plan`] picks. Each vector
+    /// comes with the `public_id` of the passage it was made from: SQLite gives the row id of a
+    /// deleted passage to a new one, so a passage that vanished or was replaced meanwhile is
+    /// skipped. Transcripts whose chunks are all embedded with this model move to `ready`.
+    /// Returns the row ids that were written.
     pub fn store_embeddings(
         &mut self,
         model_id: &str,
-        rows: &[VectorRow],
-    ) -> Result<usize, String> {
+        rows: &[(String, VectorRow)],
+    ) -> Result<HashSet<i64>, String> {
         let table = self.vector_plan(model_id)?.table();
         let tx = self.conn.transaction().map_err(|err| err.to_string())?;
-        let mut written = 0usize;
+        let mut written = HashSet::new();
         {
             let mut insert = tx
                 .prepare_cached(&format!(
                     "INSERT INTO {table}(chunk_id, model_id, dim, scale, v)
-                     SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM chunk WHERE id = ?1)
+                     SELECT ?1, ?2, ?3, ?4, ?5
+                     WHERE EXISTS (SELECT 1 FROM chunk WHERE id = ?1 AND public_id = ?6)
                      ON CONFLICT(chunk_id) DO UPDATE SET model_id = excluded.model_id,
                         dim = excluded.dim, scale = excluded.scale, v = excluded.v"
                 ))
                 .map_err(|err| err.to_string())?;
-            for row in rows {
-                written += insert
+            for (public_id, row) in rows {
+                let changed = insert
                     .execute(params![
                         row.chunk_id,
                         model_id,
                         row.dim,
                         f64::from(row.scale),
-                        row.v
+                        row.v,
+                        public_id
                     ])
                     .map_err(|err| err.to_string())?;
+                if changed > 0 {
+                    written.insert(row.chunk_id);
+                }
             }
         }
         update_statuses(&tx, table, model_id)?;
@@ -2386,11 +2466,14 @@ pub(crate) fn write_minhash(
     Ok(())
 }
 
-/// Version of the `stem` column. 2 (31 Dec 2026): Spanish, German, French and Portuguese words
-/// are stemmed; before, they were stored as they are.
-const STEM_V: &str = "2";
+/// Version of the words in the index. 2 (31 Dec 2026): Spanish, German, French and Portuguese
+/// words are stemmed; before, they were stored as they are. 3: talks in these languages that
+/// version 0.1.0 had called English get their language too.
+const STEM_V: &str = "3";
 
-/// Once after an update: rewrite the rows of the languages whose stems changed.
+/// Once after an update: rewrite the rows of the languages whose stems changed, and find the
+/// talks that only have the wrong language. Passages, their ids and their vectors stay, except
+/// where [`recut_long_paragraphs`] has to cut a talk again.
 fn refresh_stems(conn: &mut Connection) -> Result<(), String> {
     let found = |err: rusqlite::Error| err.to_string();
     let current: Option<String> = conn
@@ -2402,13 +2485,23 @@ fn refresh_stems(conn: &mut Connection) -> Result<(), String> {
     if current.as_deref() == Some(STEM_V) {
         return Ok(());
     }
-    let ids: Vec<String> = conn
-        .prepare("SELECT id FROM transcript WHERE language IN ('es', 'de', 'fr', 'pt')")
-        .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+    let talks: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT id, language FROM transcript WHERE language IN ('en', 'es', 'de', 'fr', 'pt')",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
         .map_err(found)?;
     let tx = conn.transaction().map_err(found)?;
-    for id in &ids {
-        reindex_fts(&tx, id)?;
+    for (id, stored) in &talks {
+        let words = joined_segments(&tx, id).map_err(found)?;
+        let language = language_of_stored(Some(stored), &words);
+        relabel(&tx, id, &words, &language)?;
+        if language != "en" && recut_long_paragraphs(&tx, id, &language)?.is_empty() {
+            reindex_fts(&tx, id)?;
+        }
     }
     tx.execute(
         "INSERT INTO meta(key, value) VALUES ('stem_v', ?1)
@@ -2419,7 +2512,121 @@ fn refresh_stems(conn: &mut Connection) -> Result<(), String> {
     tx.commit().map_err(found)
 }
 
-/// Rewrite every FTS row of one transcript (after a title change).
+/// [`CanonicalTranscript::joined_text`] of a stored transcript.
+fn joined_segments(conn: &Connection, id: &str) -> rusqlite::Result<String> {
+    let texts: Vec<String> = conn
+        .prepare_cached("SELECT text FROM segment WHERE transcript_id = ?1 ORDER BY idx")?
+        .query_map(params![id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(texts.join(" "))
+}
+
+/// Give a stored transcript its language, and the hashes its words have in that language (the
+/// same file imported again must meet this one). Its id stays. The caller rewrites the FTS rows.
+fn relabel(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    words: &str,
+    language: &str,
+) -> Result<(), String> {
+    let found = |err: rusqlite::Error| err.to_string();
+    let (old_language, old_sha, title, creator): (
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+    ) = tx
+        .query_row(
+            "SELECT language, content_sha, title, creator FROM transcript WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(found)?;
+    let sha = content_sha(&V1Normalizer.normalize_for_lang(words, Some(language)));
+    if old_language.as_deref() == Some(language) && old_sha == sha {
+        return Ok(());
+    }
+    let normalized = |text: Option<String>| {
+        text.map(|text| V1Normalizer.normalize_for_lang(&text, Some(language)))
+    };
+    tx.execute(
+        "UPDATE transcript SET language = ?2, content_sha = ?3, title_norm = ?4, creator_norm = ?5
+         WHERE id = ?1",
+        params![id, language, sha, normalized(title), normalized(creator)],
+    )
+    .map_err(found)?;
+    // The same words may be here a second time under that key: then this one keeps its old key.
+    tx.execute(
+        "UPDATE OR IGNORE transcript SET identity_key = ?2
+         WHERE id = ?1 AND identity_key LIKE 'hash:%'",
+        params![id, identity_key(None, None, &sha)],
+    )
+    .map_err(found)?;
+    write_minhash(tx, id, words, Some(language)).map_err(found)
+}
+
+/// Cut a talk again when `language` cuts its long paragraphs at other words than its passages
+/// were cut at. A paragraph without full stops (auto captions pasted as one block) is cut by
+/// length, and how much text is one passage depends on the language. Whoever shows a passage
+/// makes the same cut, and would find no text for a passage of another one. The words and the id
+/// stay; the vectors are made again. Returns the rows of the passages that went.
+fn recut_long_paragraphs(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    language: &str,
+) -> Result<Vec<i64>, String> {
+    let found = |err: rusqlite::Error| err.to_string();
+    let segments: Vec<CanonicalSegment> = tx
+        .prepare_cached(
+            "SELECT idx, start_ms, end_ms, speaker, text, uncertain_json, time_quality
+             FROM segment WHERE transcript_id = ?1 ORDER BY idx",
+        )
+        .and_then(|mut stmt| stmt.query_map(params![id], segment_from_row)?.collect())
+        .map_err(found)?;
+    let pieces: Vec<String> = segments
+        .iter()
+        .filter_map(|segment| long_segment_pieces(&segment.text, Some(language)))
+        .flatten()
+        .collect();
+    if pieces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let passages: Vec<String> = tx
+        .prepare(&format!(
+            "SELECT {CHUNK_TEXT_SQL} FROM chunk c WHERE c.transcript_id = ?1"
+        ))
+        .and_then(|mut stmt| stmt.query_map(params![id], |row| row.get(0))?.collect())
+        .map_err(found)?;
+    let whole = |piece: &String| passages.iter().any(|text| text.contains(piece.as_str()));
+    if pieces.iter().all(whole) {
+        return Ok(Vec::new());
+    }
+    let removed = clear_transcript_rows(tx, id)?;
+    insert_rows(tx, id, &words_only(language, segments))?;
+    Ok(removed)
+}
+
+/// What [`insert_rows`] needs of a talk whose own row is already there.
+fn words_only(language: &str, segments: Vec<CanonicalSegment>) -> CanonicalTranscript {
+    CanonicalTranscript {
+        schema_v: 1,
+        title: String::new(),
+        creator: None,
+        language: Some(language.to_string()),
+        method: None,
+        source_url: None,
+        job_id: None,
+        platform: None,
+        content_type: None,
+        duration_s: None,
+        source_format: String::new(),
+        format_rank: 0,
+        segments,
+        uncertain_spans: Vec::new(),
+    }
+}
+
+/// Rewrite every FTS row of one transcript (after a title or language change).
 fn reindex_fts(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<(), String> {
     let (title, language): (String, Option<String>) = tx
         .query_row(
@@ -2847,12 +3054,15 @@ mod tests {
         store
             .store_embeddings(
                 "m1",
-                &[VectorRow {
-                    chunk_id: chunk_ids[0],
-                    dim: 2,
-                    scale: 0.1,
-                    v: vec![1, 2],
-                }],
+                &[(
+                    stored.chunks[0].public_id.clone(),
+                    VectorRow {
+                        chunk_id: chunk_ids[0],
+                        dim: 2,
+                        scale: 0.1,
+                        v: vec![1, 2],
+                    },
+                )],
             )
             .unwrap();
         assert_eq!(store.load_vectors("m1").unwrap().len(), 1);
@@ -2960,15 +3170,8 @@ mod tests {
         let stored = store.upsert(sample()).unwrap();
         let pending = store.pending_embeddings("m1", 10).unwrap();
         assert_eq!(pending.len(), stored.chunks.len());
-        let rows: Vec<VectorRow> = pending
-            .iter()
-            .map(|p| VectorRow {
-                chunk_id: p.chunk_id,
-                dim: 2,
-                scale: 1.0,
-                v: vec![1, 1],
-            })
-            .collect();
+        let rows = vec_rows(&store, "m1");
+        assert_eq!(rows.len(), pending.len());
         store.store_embeddings("m1", &rows).unwrap();
         assert_eq!(store.pending_embedding_count("m1").unwrap(), 0);
         assert_eq!(
@@ -2982,18 +3185,198 @@ mod tests {
         );
     }
 
-    fn vec_rows(store: &SqliteStore, model: &str) -> Vec<VectorRow> {
+    fn vec_rows(store: &SqliteStore, model: &str) -> Vec<(String, VectorRow)> {
         store
             .pending_embeddings(model, 1_000)
             .unwrap()
             .iter()
-            .map(|p| VectorRow {
-                chunk_id: p.chunk_id,
-                dim: 2,
-                scale: 0.5,
-                v: vec![3, 4],
+            .map(|p| {
+                let row = VectorRow {
+                    chunk_id: p.chunk_id,
+                    dim: 2,
+                    scale: 0.5,
+                    v: vec![3, 4],
+                };
+                (p.public_id.clone(), row)
             })
             .collect()
+    }
+
+    /// The model works on a passage without the lock. Meanwhile the talk is deleted and another
+    /// one gets its row ids: the vector of the deleted words must not become the new one's.
+    #[test]
+    fn a_vector_never_lands_on_a_passage_that_took_the_row_of_a_deleted_one() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let first = store.upsert(sample()).unwrap();
+        let old = vec_rows(&store, "m1");
+        store.delete_transcript(&first.id).unwrap();
+        store.upsert(greek()).unwrap();
+        let new = vec_rows(&store, "m1");
+        assert_eq!(
+            old[0].1.chunk_id, new[0].1.chunk_id,
+            "SQLite reuses the row id"
+        );
+        assert!(store.store_embeddings("m1", &old).unwrap().is_empty());
+        assert!(store.load_vectors("m1").unwrap().is_empty());
+        let written = store.store_embeddings("m1", &new).unwrap();
+        assert_eq!(written.len(), new.len());
+        assert_eq!(store.pending_embedding_count("m1").unwrap(), 0);
+    }
+
+    fn prices_in_spanish() -> CanonicalTranscript {
+        let mut talk = sample();
+        talk.title = "Precios del año".into();
+        talk.creator = None;
+        talk.segments = vec![
+            segment(0, 1, "El curso cuesta 10.000 euros y dura una semana."),
+            segment(1, 8, "Los clientes que ya pagan se quedan con su precio."),
+        ];
+        talk
+    }
+
+    /// Version 0.1.0 called every talk without a language English, and hashed it as English.
+    fn called_english(store: &mut SqliteStore) -> StoredTranscript {
+        let mut old = prices_in_spanish();
+        old.language = Some("en".into());
+        let stored = store.upsert(old).unwrap();
+        store
+            .conn
+            .execute("DELETE FROM meta WHERE key = 'stem_v'", [])
+            .unwrap();
+        stored
+    }
+
+    #[test]
+    fn a_talk_that_an_older_version_called_english_gets_its_language_in_place() {
+        let dir = std::env::temp_dir().join(format!("msd-relabel-{}", now_ms()));
+        let path = dir.join("corpus.sqlite");
+        let mut store = SqliteStore::open(&path).unwrap();
+        let english = store.upsert(sample()).unwrap();
+        let old = called_english(&mut store);
+        let private = store.create_library("Work", None, false).unwrap();
+        store.add_to_library(&private.id, &old.id).unwrap();
+        let rows = vec_rows(&store, "m1");
+        store.store_embeddings("m1", &rows).unwrap();
+        assert!(store.search_fts("cuestan", 5).unwrap().is_empty());
+        drop(store);
+
+        let mut store = SqliteStore::open(&path).unwrap();
+        let row = store.transcript_row(&old.id).unwrap().unwrap();
+        assert_eq!(row.language.as_deref(), Some("es"));
+        assert_eq!(store.search_fts("cuestan", 5).unwrap().len(), 1);
+        assert_eq!(store.libraries_of(&old.id).unwrap(), vec![private.id]);
+        assert_eq!(store.load_vectors("m1").unwrap().len(), rows.len());
+        assert_eq!(
+            store.transcript_row(&english.id).unwrap().unwrap().language,
+            Some("en".into())
+        );
+        // The same file again is the same talk, not a second one that assistants could read.
+        let mut again = prices_in_spanish();
+        again.language = Some("es".into());
+        let again = store.upsert_checked(again, None, false).unwrap();
+        assert_eq!(again.verdict, UpsertVerdict::Duplicate);
+        assert_eq!(again.stored.id, old.id);
+        assert_eq!(store.transcript_count().unwrap(), 2);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_paragraph_that_is_cut_elsewhere_is_cut_again() {
+        let sentences: Vec<String> = (0..120)
+            .map(|n| format!("El equipo {n} de la casa decidió que los precios suben en marzo"))
+            .collect();
+        let paragraph = |end: &str| {
+            let mut talk = prices_in_spanish();
+            talk.language = Some("en".into());
+            talk.segments = vec![segment(0, 1, &sentences.join(end))];
+            talk
+        };
+        for (end, cut_again) in [(". ", false), (" ", true)] {
+            let dir = std::env::temp_dir().join(format!("msd-recut-{}-{cut_again}", now_ms()));
+            let path = dir.join("corpus.sqlite");
+            let mut store = SqliteStore::open(&path).unwrap();
+            let id = store.upsert(paragraph(end)).unwrap().id;
+            let rows = vec_rows(&store, "m1");
+            store.store_embeddings("m1", &rows).unwrap();
+            store
+                .conn
+                .execute("DELETE FROM meta WHERE key = 'stem_v'", [])
+                .unwrap();
+            drop(store);
+            let store = SqliteStore::open(&path).unwrap();
+            let kept = store.load_vectors("m1").unwrap().len();
+            assert_eq!(kept, if cut_again { 0 } else { rows.len() });
+            let passages = store.chunks_of(&id).unwrap();
+            for piece in long_segment_pieces(&paragraph(end).segments[0].text, Some("es")).unwrap()
+            {
+                assert!(passages.iter().any(|p| p.text.contains(&piece)));
+            }
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_source_comes_back_under_its_own_id() {
+        // The id of the file's name, as an older version made it from the English hash.
+        let old_id = called_english(&mut SqliteStore::open_in_memory().unwrap()).id;
+        let mut source = prices_in_spanish();
+        source.language = Some("en".into());
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                store.restore_source(&old_id, source.clone()).unwrap().0,
+                old_id
+            );
+            assert_eq!(store.transcript_count().unwrap(), 1);
+        }
+        let row = store.transcript_row(&old_id).unwrap().unwrap();
+        assert_eq!(row.language.as_deref(), Some("es"));
+        assert_eq!(store.search_fts("cuestan", 5).unwrap().len(), 1);
+        // The same talk under a second name is the talk that is here.
+        assert_eq!(
+            store
+                .restore_source("tr_0123456789abcdef", source.clone())
+                .unwrap()
+                .0,
+            old_id
+        );
+        // A name that is no id of ours gets a real one.
+        let (other, _) = store.restore_source("..\\notes", greek()).unwrap();
+        assert!(is_transcript_id(&other));
+        assert_eq!(store.transcript_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_rebuild_writes_a_broken_word_index_again_and_keeps_the_vectors() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let stored = store.upsert(sample()).unwrap();
+        let rows = vec_rows(&store, "m1");
+        store.store_embeddings("m1", &rows).unwrap();
+        store.conn.execute("DELETE FROM chunk_fts", []).unwrap();
+        assert!(store.search_fts("kept", 5).unwrap().is_empty());
+        store.restore_source(&stored.id, sample()).unwrap();
+        assert_eq!(store.search_fts("kept", 5).unwrap().len(), 1);
+        assert_eq!(store.load_vectors("m1").unwrap().len(), rows.len());
+        // The library has newer words than its copy in `sources`: they stay.
+        let mut older = sample();
+        older.segments = vec![segment(0, 754, "An older text of the same talk.")];
+        for job in [None, Some("job_1".to_string())] {
+            // With a job id too, which finds the talk whatever its words are.
+            older.job_id = job.clone();
+            store
+                .conn
+                .execute(
+                    "UPDATE transcript SET identity_key = COALESCE('job:' || ?2, identity_key) WHERE id = ?1",
+                    params![stored.id, job],
+                )
+                .unwrap();
+            let (id, removed) = store.restore_source(&stored.id, older.clone()).unwrap();
+            assert_eq!((id, removed.len()), (stored.id.clone(), 0));
+            assert_eq!(store.search_fts("kept", 5).unwrap().len(), 1);
+            assert_eq!(store.transcript_count().unwrap(), 1);
+        }
     }
 
     #[test]

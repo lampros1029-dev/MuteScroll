@@ -283,7 +283,7 @@ export const en = {
   repRestore: "Restore database backup",
   repRestoreBody: "Restores libraries, chats and chat profiles from the last backup on this PC.",
   repReset: "Reset settings",
-  repResetBody: "Theme, language and model choice go back to their defaults. Libraries stay.",
+  repResetBody: "Theme and model choice go back to their defaults. Language and libraries stay.",
   repRun: "Run",
   repDone: "{action}: finished on this PC.",
   repFailed: "{action}: did not finish. {reason}",

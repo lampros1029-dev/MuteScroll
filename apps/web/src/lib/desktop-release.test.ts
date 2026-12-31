@@ -185,6 +185,7 @@ describe("components table", () => {
         const urls = /^urls\s*=\s*\[([^\]]*)\]/m.exec(block)?.[1];
         return {
           id: field("id"),
+          purpose: field("purpose"),
           sizeBytes: size === undefined ? undefined : Number(size),
           sha256: field("sha256"),
           license: field("license"),
@@ -206,6 +207,7 @@ describe("components table", () => {
     for (const component of DESKTOP_COMPONENTS) {
       const row = pinned.find((item) => item.id === component.id);
       expect(row, component.id).toBeDefined();
+      expect(row?.purpose, `${component.id} purpose`).toBe(component.purpose);
       expect(row?.sizeBytes, `${component.id} size`).toBe(component.sizeBytes);
       expect(row?.sha256, `${component.id} sha256`).toBe(component.sha256);
       expect(row?.license, `${component.id} license`).toBe(component.license);

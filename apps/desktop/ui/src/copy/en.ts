@@ -525,6 +525,7 @@ export const copy = {
   k_repair_not_local: "Choose a folder on this PC. OneDrive and network folders are not used.",
   k_repair_nested: "Choose a folder outside the current data folder.",
   k_repair_not_empty: "Choose an empty folder. That folder already holds other files.",
+  k_repair_has_library: "That folder already holds a MuteScroll library. Choose an empty folder, so nothing gets overwritten.",
   k_repair_not_owner: "That folder belongs to another account on this PC. Choose a folder you created.",
   k_repair_disk_full: "That drive does not have enough free space for your data. Choose a folder on another drive.",
   k_repair_io: "The data could not be moved. Everything is still in the old folder.",

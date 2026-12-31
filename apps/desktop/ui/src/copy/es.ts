@@ -520,6 +520,7 @@ export const copyEs: Copy = {
   k_repair_not_local: "Elige una carpeta de este PC. No se usan carpetas de OneDrive ni de red.",
   k_repair_nested: "Elige una carpeta que esté fuera de la carpeta de datos actual.",
   k_repair_not_empty: "Elige una carpeta vacía. Esa carpeta ya contiene otros archivos.",
+  k_repair_has_library: "Esa carpeta ya contiene una biblioteca de MuteScroll. Elige una carpeta vacía para que no se sobrescriba nada.",
   k_repair_not_owner: "Esa carpeta pertenece a otra cuenta de este PC. Elige una carpeta que hayas creado tú.",
   k_repair_disk_full: "Esa unidad no tiene suficiente espacio libre para tus datos. Elige una carpeta en otra unidad.",
   k_repair_io: "No se pudieron mover los datos. Todo sigue en la carpeta anterior.",

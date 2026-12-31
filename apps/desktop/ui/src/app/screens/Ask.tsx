@@ -335,6 +335,20 @@ export function applyDone(turn: Turn, done: ChatDone, copy: Copy): Turn {
   };
 }
 
+/** The chat on the screen: its questions and answers, and the id the core stores them under. */
+type ShownChat = { id: string | null; turns: Turn[] };
+
+/** Puts a finished answer into the shown chat. A chat without that question stays as it is. */
+export function finishedChat(chat: ShownChat, key: string, done: ChatDone, copy: Copy): ShownChat {
+  if (!chat.turns.some((turn) => turn.key === key)) {
+    return chat;
+  }
+  return {
+    id: done.conversation_id || chat.id,
+    turns: chat.turns.map((turn) => (turn.key === key ? applyDone(turn, done, copy) : turn)),
+  };
+}
+
 /**
  * A `chat://` event belongs to the running turn only when it carries that turn's request id
  * (the core always sends it; the browser mock may leave it out).
@@ -408,7 +422,7 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
   const { rows: componentRows, summary: componentSummary } = useComponents();
   const settingsView = useSettingsView();
   const [question, setQuestion] = useState("");
-  const [turns, setTurns] = useState<Turn[]>([]);
+  const [{ id: conversationId, turns }, setChat] = useState<ShownChat>({ id: null, turns: [] });
   const [history, setHistory] = useState<ChatTurn[]>([]);
   const [chatbots, setChatbots] = useState<ChatbotProfile[]>([DEFAULT_CHATBOT]);
   const [chatbotId, setChatbotId] = useState<string>(DEFAULT_CHATBOT.id);
@@ -416,7 +430,6 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
   const [scopedTranscript, setScopedTranscript] = useState<{ id: string; title: string } | null>(null);
   const [model, setModel] = useState<ModelState | null>(null);
   const [becameReady, setBecameReady] = useState(false);
-  const [conversationId, setConversationId] = useState<string | null>(null);
   const [exported, setExported] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearProblem, setClearProblem] = useState<string | null>(null);
@@ -497,7 +510,7 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
   }, [waiting]);
 
   const updateTurn = useCallback((key: string, change: (turn: Turn) => Turn) => {
-    setTurns((current) => current.map((turn) => (turn.key === key ? change(turn) : turn)));
+    setChat((current) => ({ ...current, turns: current.turns.map((turn) => (turn.key === key ? change(turn) : turn)) }));
   }, []);
 
   const finish = useCallback(
@@ -511,10 +524,7 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
       }
       unlisten.current.forEach((stop) => stop());
       unlisten.current = [];
-      setTurns((current) => current.map((turn) => (turn.key === key ? applyDone(turn, done, copy) : turn)));
-      if (done.conversation_id) {
-        setConversationId(done.conversation_id);
-      }
+      setChat((current) => finishedChat(current, key, done, copy));
       setAnnounce(copy.askComplete);
       loadHistory();
     },
@@ -531,7 +541,7 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
       active.current = key;
       setExported(null);
       setAnnounce("");
-      setTurns((current) => [...current, newTurn(key, asked, summary)]);
+      setChat((current) => ({ ...current, turns: [...current.turns, newTurn(key, asked, summary)] }));
       setQuestion("");
       const accept = (requestId: string | undefined) => acceptsEvent(active.current, key, requestId);
       unlisten.current = await Promise.all([
@@ -644,6 +654,10 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
   }, [send, stop]);
 
   async function openConversation(turn: ChatTurn, index: number) {
+    // An answer that is being written stays on the screen, with its Stop button.
+    if (active.current) {
+      return;
+    }
     const id = turn.conversation_id ?? turn.id ?? null;
     let loaded: Turn[] = [];
     if (id) {
@@ -664,6 +678,10 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
         ),
       ];
     }
+    // A question asked while the chat was loading comes first.
+    if (active.current) {
+      return;
+    }
     if (loaded.length === 0) {
       setQuestion(turn.question);
       return;
@@ -671,8 +689,7 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
     if (turn.chatbot && chatbots.some((item) => item.id === turn.chatbot)) {
       setChatbotId(turn.chatbot);
     }
-    setConversationId(id);
-    setTurns(loaded);
+    setChat({ id, turns: loaded });
   }
 
   useEffect(() => {
@@ -788,10 +805,12 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
               label={copy.askChatbot}
               options={chatbotOptions}
               value={chatbot.id}
+              isDisabled={busy}
               onChange={(value) => {
-                if (typeof value === "string" && value !== chatbot.id) {
+                // Another profile starts another chat, so not while this one is being answered.
+                if (typeof value === "string" && value !== chatbot.id && !active.current) {
                   setChatbotId(value);
-                  setConversationId(null);
+                  setChat((current) => ({ ...current, id: null }));
                 }
               }}
             />
@@ -834,9 +853,8 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
             size="lg"
             isDisabled={busy}
             onClick={() => {
-              setTurns([]);
+              setChat({ id: null, turns: [] });
               setExported(null);
-              setConversationId(null);
             }}
           />
         </HStack>
@@ -850,6 +868,7 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
                 key={turn.id ?? `${turn.question}-${index}`}
                 label={turn.question}
                 description={turn.chatbot ? (shownChatbots.find((item) => item.id === turn.chatbot)?.name ?? undefined) : undefined}
+                isDisabled={busy}
                 onClick={() => {
                   void openConversation(turn, index);
                 }}
@@ -878,10 +897,9 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
               setClearProblem(null);
               void invokeCommand("chat_delete", { all: true })
                 .then(() => {
-                  setTurns([]);
+                  setChat({ id: null, turns: [] });
                   setHistory([]);
                   setExported(null);
-                  setConversationId(null);
                 })
                 .catch((problem: unknown) => {
                   setClearProblem(fill(s.repFailed, { action: copy.askClear, reason: errorText(problem) }).trim());

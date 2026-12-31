@@ -274,7 +274,7 @@ export const pt: ShellStrings = {
   repRestore: "Restaurar backup do banco de dados",
   repRestoreBody: "Restaura bibliotecas, chats e perfis de chat do último backup neste PC.",
   repReset: "Redefinir configurações",
-  repResetBody: "O tema, o idioma e o modelo escolhido voltam ao padrão. As bibliotecas não mudam.",
+  repResetBody: "O tema e o modelo escolhido voltam ao padrão. O idioma e as bibliotecas não mudam.",
   repRun: "Executar",
   repDone: "{action}: concluído neste PC.",
   repFailed: "{action}: não terminou. {reason}",

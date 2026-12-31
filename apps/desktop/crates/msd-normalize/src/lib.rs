@@ -10,7 +10,7 @@ pub mod words;
 
 use msd_types::{Normalizer, NORMALIZER_V};
 
-pub use lang::{detect_language, detect_latin};
+pub use lang::{detect_language, detect_latin, language_of_stored};
 pub use normalize::{normalize_text, tokens};
 pub use stem::{stem_all, stem_token};
 

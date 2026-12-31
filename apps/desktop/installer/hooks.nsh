@@ -26,6 +26,8 @@
 
 Var MsdDataRoot   ; libraries, catalog, components, logs and bin
 Var MsdModelsRoot ; models folder when the user moved it, else empty
+Var MsdEarlierDataRoot   ; both as they were when this installer started
+Var MsdEarlierModelsRoot
 Var MsdDataSize   ; for example "1.3 GB", shown next to the data checkbox
 Var MsdRmSession  ; Restart Manager session handle
 Var MsdDpi        ; DPI of the installer window
@@ -207,6 +209,23 @@ Var MsdQuitArgs   ; set before MsdCloseImage: arguments that ask the image to qu
     !endif
     Pop $0
   FunctionEnd
+
+  ; In: a folder. Out: the same folder, or "" when it holds no data of ours. A folder on
+  ; a drive that is not connected right now counts as ours: the app checks the marker
+  ; itself before it uses the folder.
+  Function ${UN}MsdFolderToRemember
+    Exch $0
+    Push $1
+    ${If} $0 != ""
+    ${AndIfNot} ${FileExists} "$0\${MSD_DATA_MARKER}"
+      StrCpy $1 $0 3 ; "E:\"
+      ${If} ${FileExists} "$1*.*"
+        StrCpy $0 ""
+      ${EndIf}
+    ${EndIf}
+    Pop $1
+    Exch $0
+  FunctionEnd
 !macroend
 
 !insertmacro MSD_SHARED_FUNCTIONS ""
@@ -226,6 +245,9 @@ Function MsdOnInit
   Push $0
   Push $R0
   Push $R1
+  ; Before the page that offers "uninstall first": the uninstaller of 0.1.0 forgets both.
+  ReadRegStr $MsdEarlierDataRoot HKCU "${MSD_REGKEY}" "DataRoot"
+  ReadRegStr $MsdEarlierModelsRoot HKCU "${MSD_REGKEY}" "ModelsRoot"
   ${IfNot} ${RunningX64}
   ${AndIfNot} ${IsNativeARM64}
     IfSilent +2
@@ -261,11 +283,26 @@ FunctionEnd
 
 ; Data root for a new install: MSD_DATA_ROOT (dev and test runs, the same
 ; variable the app reads), then the folder a previous install recorded, then
-; %LOCALAPPDATA%\MuteScrollDesktop.
+; %LOCALAPPDATA%\MuteScrollDesktop. A folder that an uninstall on the way here
+; forgot counts unless its data is gone (the user may have deleted it there).
 Function MsdResolveDataRootForInstall
   ReadEnvStr $MsdDataRoot "MSD_DATA_ROOT"
   ${If} $MsdDataRoot == ""
     ReadRegStr $MsdDataRoot HKCU "${MSD_REGKEY}" "DataRoot"
+  ${EndIf}
+  ${If} $MsdDataRoot == ""
+    Push $MsdEarlierDataRoot
+    Call MsdFolderToRemember
+    Pop $MsdDataRoot
+  ${EndIf}
+  ReadRegStr $MsdModelsRoot HKCU "${MSD_REGKEY}" "ModelsRoot"
+  ${If} $MsdModelsRoot == ""
+    Push $MsdEarlierModelsRoot
+    Call MsdFolderToRemember
+    Pop $MsdModelsRoot
+    ${If} $MsdModelsRoot != ""
+      WriteRegStr HKCU "${MSD_REGKEY}" "ModelsRoot" "$MsdModelsRoot"
+    ${EndIf}
   ${EndIf}
   ${If} $MsdDataRoot == ""
     StrCpy $MsdDataRoot "$LOCALAPPDATA\${MSD_DATA_DIRNAME}"
@@ -521,9 +558,30 @@ FunctionEnd
       Push $MsdDataRoot
       Call un.MsdDeleteMarkedFolder
     ${EndIf}
+    ; The data stays: a reinstall must find the folder the user moved it to, or the app would
+    ; open an empty library next to the full one. Nothing is kept for the usual folder.
+    ${If} $DeleteAppDataCheckboxState = 1
+    ${OrIf} $MsdDataRoot == "$LOCALAPPDATA\${MSD_DATA_DIRNAME}"
+      StrCpy $MsdDataRoot ""
+    ${EndIf}
+    ${If} $DeleteAppDataCheckboxState = 1
+      StrCpy $MsdModelsRoot ""
+    ${EndIf}
+    Push $MsdDataRoot
+    Call un.MsdFolderToRemember
+    Pop $MsdDataRoot
+    Push $MsdModelsRoot
+    Call un.MsdFolderToRemember
+    Pop $MsdModelsRoot
     DeleteRegKey HKCU "${MSD_REGKEY}"
+    ${If} $MsdDataRoot != ""
+      WriteRegStr HKCU "${MSD_REGKEY}" "DataRoot" "$MsdDataRoot"
+    ${EndIf}
+    ${If} $MsdModelsRoot != ""
+      WriteRegStr HKCU "${MSD_REGKEY}" "ModelsRoot" "$MsdModelsRoot"
+    ${EndIf}
     ; The template keeps Software\MuteScroll\MuteScroll Desktop (install folder, language)
-    ; unless app data is deleted; 7.9 removes every HKCU key.
+    ; unless app data is deleted; 7.9 removes it.
     DeleteRegKey HKCU "${MANUPRODUCTKEY}"
     DeleteRegKey /ifempty HKCU "${MSD_REGROOT_KEY}"
   ${EndIf}

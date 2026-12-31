@@ -6,7 +6,7 @@ export const CORE_KINDS = {
   updateState: ["idle", "checking", "up_to_date", "not_yet", "downloading", "ready", "installing", "error"],
   updateOff: ["unsigned_build", "offline", "safe_mode", "switched_off"],
   updateError: ["network", "signature", "disk", "other", "answer", "import", "download", "backup", "nothing", "installing", "safe_mode"],
-  repair: ["busy_answer", "busy_download", "busy_import", "nothing_to_remove", "not_local", "nested", "not_empty", "not_owner", "disk_full", "io", "dev_override", "restarting", "opened_releases", "installer_failed"],
+  repair: ["busy_answer", "busy_download", "busy_import", "nothing_to_remove", "not_local", "nested", "not_empty", "has_library", "not_owner", "disk_full", "io", "dev_override", "restarting", "opened_releases", "installer_failed"],
   runtime: ["low_memory", "crashed", "blocked", "missing_dll", "missing_vc_runtime", "start_failed", "component_blocked", "stopped", "not_installed", "exited", "timeout", "io", "downloading", "damaged", "other"],
   component: ["offline", "metered", "blocked", "disk_full", "hash_mismatch", "installed_damaged", "network", "source_failed", "io", "other"],
   integrity: ["corpus_rebuilding", "catalog_restored", "catalog_fresh"],

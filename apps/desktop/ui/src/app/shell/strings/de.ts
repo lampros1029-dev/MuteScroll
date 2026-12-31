@@ -274,7 +274,7 @@ export const de: ShellStrings = {
   repRestore: "Datenbank wiederherstellen",
   repRestoreBody: "Stellt Bibliotheken, Chats und Chatprofile aus der letzten Sicherung auf diesem PC wieder her.",
   repReset: "Einstellungen zurücksetzen",
-  repResetBody: "Design, Sprache und Modellwahl werden auf die Standardwerte zurückgesetzt. Bibliotheken bleiben.",
+  repResetBody: "Design und Modellwahl werden auf die Standardwerte zurückgesetzt. Sprache und Bibliotheken bleiben.",
   repRun: "Ausführen",
   repDone: "{action}: auf diesem PC abgeschlossen.",
   repFailed: "{action}: nicht abgeschlossen. {reason}",

@@ -520,6 +520,7 @@ export const copyPt: Copy = {
   k_repair_not_local: "Escolha uma pasta neste PC. Pastas do OneDrive e de rede não são usadas.",
   k_repair_nested: "Escolha uma pasta fora da pasta de dados atual.",
   k_repair_not_empty: "Escolha uma pasta vazia. Essa pasta já tem outros arquivos.",
+  k_repair_has_library: "Essa pasta já tem uma biblioteca do MuteScroll. Escolha uma pasta vazia, para que nada seja substituído.",
   k_repair_not_owner: "Essa pasta pertence a outra conta deste PC. Escolha uma pasta que você criou.",
   k_repair_disk_full: "Essa unidade não tem espaço livre suficiente para seus dados. Escolha uma pasta em outra unidade.",
   k_repair_io: "Não foi possível mover os dados. Tudo continua na pasta antiga.",

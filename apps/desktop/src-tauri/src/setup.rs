@@ -383,18 +383,19 @@ fn load_settings() -> AppSettings {
 /// Changes to the settings go one after another, from the change to the save.
 static CHANGING_SETTINGS: Mutex<()> = Mutex::new(());
 
-/// Change the settings and save them; returns the settings before and after. The new ones count
+/// Change the settings and save them; returns the settings before and after, and whether they
+/// were saved. The new ones count
 /// at once: a save can wait seconds for a busy hard disk, and the settings are not locked
 /// meanwhile, because nearly every command reads them. When they cannot be saved, the change
 /// counts until the app closes.
 pub fn change_settings(
     change: impl FnOnce(&AppSettings) -> Result<AppSettings, String>,
-) -> Result<(AppSettings, AppSettings), String> {
+) -> Result<(AppSettings, AppSettings, bool), String> {
     let (before, after, saved) = change_settings_with(settings(), change, persist_settings, true)?;
-    if let Err(err) = saved {
+    if let Err(err) = &saved {
         tracing::warn!("settings kept for this session only: {err}");
     }
-    Ok((before, after))
+    Ok((before, after, saved.is_ok()))
 }
 
 /// [`change_settings`] for a change that is worth nothing unsaved (a backup schedule): when it

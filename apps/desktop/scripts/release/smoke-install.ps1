@@ -82,6 +82,13 @@ if (Test-Path $UninstKey) {
   $existing = (Get-ItemProperty $UninstKey).InstallLocation
   if ($existing -and ($existing.Trim('"') -ne $InstallDir)) { throw "MuteScroll Desktop is already installed in $existing; refusing to touch it." }
 }
+# After a real uninstall that kept the data, only the places of the library and the models are left.
+if (Test-Path $MsdKey) {
+  $kept = Get-ItemProperty $MsdKey
+  if ($kept.DataRoot -ne $DataRoot -or ($kept.ModelsRoot -and $kept.ModelsRoot -ne $MovedModels)) {
+    throw "This account remembers the data of a real MuteScroll Desktop ($($kept.DataRoot) $($kept.ModelsRoot)); refusing to touch it."
+  }
+}
 # A shell inside a packaged app has its own copy of HKCU and does not see the key above. The
 # shortcut is there all the same (this script installs with /NS and never makes one).
 $link = Join-Path ([Environment]::GetFolderPath("Programs")) "MuteScroll Desktop.lnk"
@@ -215,8 +222,14 @@ function Uninstall-Test([string]$Label, [string[]]$ExtraArgs) {
   Check "$Label uninstaller started" ($p.ExitCode -eq 0) "exit $($p.ExitCode)"
   Check "$Label install folder removed" (-not (Test-Path "$InstallDir\MuteScrollDesktop.exe") -and -not (Test-Path "$InstallDir\uninstall.exe")) ("{0:n0} s" -f ((Get-Date) - $started).TotalSeconds)
   Check "$Label uninstall entry removed" (-not (Test-Path $UninstKey))
-  Check "$Label HKCU Software\MuteScroll\Desktop removed" (-not (Test-Path $MsdKey))
-  Check "$Label HKCU Software\MuteScroll removed" (-not (Test-Path "HKCU:\Software\MuteScroll"))
+  if ($ExtraArgs -contains "/DELETEAPPDATA") {
+    Check "$Label HKCU Software\MuteScroll\Desktop removed" (-not (Test-Path $MsdKey))
+    Check "$Label HKCU Software\MuteScroll removed" (-not (Test-Path "HKCU:\Software\MuteScroll"))
+  } else {
+    # The data stays in a folder of the user's choice: a reinstall finds it here.
+    $kept = Get-Item $MsdKey -ErrorAction SilentlyContinue
+    Check "$Label HKCU holds only the folder with the kept data" ($kept -and $kept.ValueCount -eq 1 -and $kept.GetValue("DataRoot") -eq $DataRoot)
+  }
   Check "$Label bridge copy in DATA_ROOT\bin removed" (-not (Test-Path (Join-Path $DataRoot "bin\mutescroll-desktop-mcp.exe")))
 }
 
@@ -424,6 +437,11 @@ finally {
     New-Item -ItemType Directory -Force $webviewDir | Out-Null
     Copy-Item -Recurse -Force (Join-Path $webviewBackup "*") $webviewDir -ErrorAction SilentlyContinue
     $results.Add("note: dev WebView2 cache restored to $webviewDir")
+  }
+  # A run that stopped half way must not leave the test folder as this account's data folder.
+  if ((Get-ItemProperty $MsdKey -ErrorAction SilentlyContinue).DataRoot -eq $DataRoot) {
+    Remove-Item -Recurse -Force $MsdKey
+    $results.Add("note: removed $MsdKey, which this run left behind")
   }
   $leftover = Get-ItemProperty "HKCU:\Software\MuteScroll\MuteScroll Desktop" -ErrorAction SilentlyContinue
   $results.Add("note: HKCU\Software\MuteScroll\MuteScroll Desktop after the run: $(if ($leftover) { 'present (Tauri template keeps it unless app data is deleted)' } else { 'absent' })")

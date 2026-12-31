@@ -20,10 +20,27 @@ pub fn chunk_transcript(
 ) -> Vec<IndexedChunk> {
     let language = transcript.language.as_deref();
     let pieces = split_long_segments(&transcript.segments, language);
-    if pieces.is_empty() {
-        return Vec::new();
+    // Text above the first time ("Notes of the call") has no time, and a passage has only one:
+    // together with timed lines it would be cited at a second where nobody says it.
+    let first_timed = pieces
+        .iter()
+        .position(|piece| piece.start_ms.is_some())
+        .unwrap_or(0);
+    let (untimed, rest) = pieces.split_at(first_timed);
+    let mut chunks = chunk_pieces(transcript_id, untimed, language);
+    chunks.extend(chunk_pieces(transcript_id, rest, language));
+    for (ord, chunk) in chunks.iter_mut().enumerate() {
+        chunk.ord = ord as u32;
+        chunk.public_id = public_id(transcript_id, chunk.ord, &chunk.text);
     }
+    chunks
+}
 
+fn chunk_pieces(
+    transcript_id: &str,
+    pieces: &[CanonicalSegment],
+    language: Option<&str>,
+) -> Vec<IndexedChunk> {
     let mut chunks: Vec<IndexedChunk> = Vec::new();
     let mut start = 0usize;
     while start < pieces.len() {
@@ -67,10 +84,6 @@ pub fn chunk_transcript(
     }
 
     merge_short_tail(&mut chunks, language);
-    for (ord, chunk) in chunks.iter_mut().enumerate() {
-        chunk.ord = ord as u32;
-        chunk.public_id = public_id(transcript_id, chunk.ord, &chunk.text);
-    }
     chunks
 }
 

@@ -274,7 +274,7 @@ export const es: ShellStrings = {
   repRestore: "Restaurar copia de la base de datos",
   repRestoreBody: "Restaura bibliotecas, chats y perfiles de chat de la última copia de seguridad de este PC.",
   repReset: "Restablecer ajustes",
-  repResetBody: "El tema, el idioma y el modelo elegido vuelven a sus valores predeterminados. Las bibliotecas se conservan.",
+  repResetBody: "El tema y el modelo elegido vuelven a sus valores predeterminados. El idioma y las bibliotecas se conservan.",
   repRun: "Ejecutar",
   repDone: "{action}: terminado en este PC.",
   repFailed: "{action}: no se completó. {reason}",

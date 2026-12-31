@@ -569,6 +569,7 @@ export const copyFr: Copy = {
     "Choisissez un dossier sur ce PC. Les dossiers OneDrive et les dossiers réseau ne sont pas utilisés.",
   k_repair_nested: "Choisissez un dossier en dehors du dossier de données actuel.",
   k_repair_not_empty: "Choisissez un dossier vide. Celui-ci contient déjà d'autres fichiers.",
+  k_repair_has_library: "Ce dossier contient déjà une bibliothèque MuteScroll. Choisissez un dossier vide pour que rien ne soit écrasé.",
   k_repair_not_owner: "Ce dossier appartient à un autre compte de ce PC. Choisissez un dossier que vous avez créé.",
   k_repair_disk_full:
     "Ce disque n'a pas assez d'espace libre pour vos données. Choisissez un dossier sur un autre disque.",

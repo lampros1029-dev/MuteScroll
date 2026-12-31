@@ -310,7 +310,7 @@ export const fr: ShellStrings = {
     "Restaure les bibliothèques, les conversations et les profils de conversation à partir de la dernière sauvegarde sur ce PC.",
   repReset: "Réinitialiser les paramètres",
   repResetBody:
-    "Le thème, la langue et le choix du modèle reprennent leurs valeurs par défaut. Vos bibliothèques ne changent pas.",
+    "Le thème et le choix du modèle reprennent leurs valeurs par défaut. La langue et vos bibliothèques ne changent pas.",
   repRun: "Lancer",
   repDone: "{action} : terminé sur ce PC.",
   repFailed: "{action} : l'opération n'a pas abouti. {reason}",

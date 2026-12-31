@@ -18,7 +18,7 @@ const MAX_PARAGRAPH_CHARS: usize = 1_200;
 pub fn parse_untimed(file_name: &str, text: &str) -> CanonicalTranscript {
     let head = plain_head(text);
     let body = head.as_ref().map_or(text, |(_, _, body)| body);
-    let (mut segments, _) = drop_empty(untimed_segments(body));
+    let mut segments = with_untimed_start(body, Vec::new());
     map_speakers(&mut segments);
     let mut transcript = CanonicalTranscript {
         schema_v: 1,
@@ -43,9 +43,19 @@ pub fn parse_untimed(file_name: &str, text: &str) -> CanonicalTranscript {
     transcript
 }
 
+/// What stands before the first time as paragraphs without one, then the lines with times.
+pub(crate) fn with_untimed_start(
+    text: &str,
+    timed: Vec<CanonicalSegment>,
+) -> Vec<CanonicalSegment> {
+    let mut segments = untimed_segments(text);
+    segments.extend(timed);
+    drop_empty(segments).0
+}
+
 /// Paragraphs of a text without times. A blank line, a `Speaker N:` at the start of a line or
 /// the length above starts a new one.
-pub(crate) fn untimed_segments(text: &str) -> Vec<CanonicalSegment> {
+fn untimed_segments(text: &str) -> Vec<CanonicalSegment> {
     let mut segments: Vec<CanonicalSegment> = Vec::new();
     let mut open = false;
     for line in text.lines().map(str::trim) {

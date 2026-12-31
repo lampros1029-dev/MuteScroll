@@ -9,14 +9,17 @@
 //!
 //! Both can leave out the times, the speakers or the title and facts, and join lines into
 //! paragraphs. TXT and DOCX exports can carry the same title and facts lines ([`plain_head`]).
+//!
+//! Any other `.md` file is a note: only its `# ` heading leaves the text, as the title.
 
 use msd_types::{CanonicalSegment, CanonicalTranscript, TimeQuality};
 
 use crate::merge::{
-    drop_empty, fill_end_times, job_id_from_name, map_speakers, parse_timestamp_ms,
-    plausible_duration, repair_non_monotonic, split_speaker_prefix, title_from_name,
+    declared_language, drop_empty, fill_end_times, job_id_from_name, map_speakers,
+    parse_timestamp_ms, plausible_duration, repair_non_monotonic, split_speaker_prefix,
+    title_from_name,
 };
-use crate::untimed::untimed_segments;
+use crate::untimed::with_untimed_start;
 
 const SOURCE_LABELS: &[(&str, &str, Option<&str>)] = &[
     // (label, platform, content_type)
@@ -39,10 +42,7 @@ pub fn looks_like_api_markdown(text: &str) -> bool {
     let Some((first, facts)) = first_two_lines(text) else {
         return false;
     };
-    first.starts_with("# ")
-        && SOURCE_LABELS
-            .iter()
-            .any(|(label, _, _)| facts.starts_with(label))
+    first.starts_with("# ") && is_api_facts(facts)
 }
 
 pub fn looks_like_copy_markdown(text: &str) -> bool {
@@ -55,14 +55,15 @@ pub fn looks_like_copy_markdown(text: &str) -> bool {
 /// The website's facts line. A partial transcript of a recording of unknown length has no
 /// `Duration:`; the method is always there.
 fn is_copy_facts(line: &str) -> bool {
-    line.starts_with("Platform:") && (line.contains("Duration:") || line.contains(" · Method: "))
+    line.starts_with("Platform:") && line.contains(" · Method: ")
 }
 
-/// The API's facts line in a TXT or DOCX file, where no `# ` tells the line above is a title.
-fn is_plain_api_facts(line: &str) -> bool {
+/// The API's facts line: a source label (until October 2026 the id of the source, one word),
+/// and the method, which is always there.
+fn is_api_facts(line: &str) -> bool {
     let mut parts = line.split(" · ");
     let first = parts.next().unwrap_or_default();
-    SOURCE_LABELS.iter().any(|(label, _, _)| first == *label)
+    (SOURCE_LABELS.iter().any(|(label, _, _)| first == *label) || !first.contains(' '))
         && parts.any(|part| part.starts_with("method "))
 }
 
@@ -103,7 +104,7 @@ pub(crate) fn plain_head(text: &str) -> Option<(String, Facts, &str)> {
     let mut facts = Facts::default();
     if is_copy_facts(line) {
         parse_copy_facts(line, &mut facts);
-    } else if is_plain_api_facts(line) {
+    } else if is_api_facts(line) {
         parse_api_facts(line, &mut facts);
     } else {
         return None;
@@ -119,38 +120,32 @@ pub fn parse_markdown(file_name: &str, text: &str) -> CanonicalTranscript {
     let api_layout = !copy_layout && looks_like_api_markdown(text);
     let mut title = title_from_name(file_name);
     let mut facts = Facts::default();
-    let mut segments = Vec::new();
+    let mut segments: Vec<CanonicalSegment> = Vec::new();
     let mut saw_heading = false;
-    let mut saw_facts = false;
-    // Without a single time the export was made with timestamps off: paragraphs, not lines.
-    let untimed = !text
-        .lines()
-        .any(|line| markdown_stamp(line.trim()).is_some());
-    let mut untimed_body = String::new();
+    // Only an export of ours has a facts line; in a note the first line is text.
+    let mut saw_facts = !(copy_layout || api_layout);
+    let mut before_times = String::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            untimed_body.push('\n');
+            if !before_times.is_empty() {
+                before_times.push('\n');
+            }
             continue;
         }
-        if !saw_heading && untimed_body.trim().is_empty() {
+        if !saw_heading && before_times.is_empty() && segments.is_empty() {
             if let Some(heading) = trimmed.strip_prefix("# ") {
                 title = unescape_markdown(heading.trim());
                 saw_heading = true;
                 continue;
             }
         }
-        if untimed && !(saw_heading && !saw_facts && (copy_layout || api_layout)) {
-            untimed_body.push_str(&unescape_block_marker(trimmed));
-            untimed_body.push('\n');
-            continue;
-        }
-        if saw_heading && !saw_facts && segments.is_empty() && markdown_stamp(trimmed).is_none() {
+        if !saw_facts {
             saw_facts = true;
             if copy_layout {
                 parse_copy_facts(trimmed, &mut facts);
-            } else if api_layout {
+            } else {
                 parse_api_facts(&unescape_markdown(trimmed), &mut facts);
             }
             continue;
@@ -167,24 +162,25 @@ pub fn parse_markdown(file_name: &str, text: &str) -> CanonicalTranscript {
                 uncertain: Vec::new(),
             });
         } else if let Some(last) = segments.last_mut() {
-            last.text = format!("{} {}", last.text, trimmed);
+            last.text.push(' ');
+            last.text.push_str(trimmed);
+        } else {
+            before_times.push_str(&unescape_block_marker(trimmed));
+            before_times.push('\n');
         }
     }
 
+    // Without a single time the export was made with timestamps off: paragraphs, not lines.
+    let untimed = segments.is_empty();
     let (source_format, format_rank) = match (untimed, copy_layout) {
         (true, _) => ("untimed", 9),
         (false, true) => ("copy_markdown", 4),
         (false, false) => ("api_markdown", 3),
     };
-    let (mut segments, _) = drop_empty(if untimed {
-        untimed_segments(&untimed_body)
-    } else {
-        segments
-    });
-    if !untimed {
-        repair_non_monotonic(&mut segments);
-        fill_end_times(&mut segments, facts.end_s());
-    }
+    let (mut segments, _) = drop_empty(segments);
+    repair_non_monotonic(&mut segments);
+    fill_end_times(&mut segments, facts.end_s());
+    let mut segments = with_untimed_start(&before_times, segments);
     map_speakers(&mut segments);
     let mut transcript = CanonicalTranscript {
         schema_v: 1,
@@ -226,7 +222,7 @@ fn parse_api_facts(line: &str, facts: &mut Facts) {
         } else if let Some(value) = part.strip_prefix("by ") {
             facts.creator = non_empty(value);
         } else if let Some(value) = part.strip_prefix("language ") {
-            facts.language = non_empty(value).map(|v| v.to_ascii_lowercase());
+            facts.language = declared_language(value);
         } else if let Some(value) = part.strip_prefix("method ") {
             facts.method = non_empty(value);
         } else if let Some(value) = part.strip_prefix("duration ") {
@@ -459,6 +455,100 @@ mod tests {
         let note = parse_markdown("b.md", "# My note\n\nOnly words.\n");
         assert_eq!(note.title, "My note");
         assert_eq!(note.segments[0].text, "Only words.");
+    }
+
+    fn texts(transcript: &CanonicalTranscript) -> Vec<&str> {
+        transcript
+            .segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_note_with_one_time_keeps_what_stands_before_it() {
+        let note = "# Weekly meeting\n\nWe agreed on the plan.\n\nThe budget is 3.2 million.\nIt starts in May.\n\n[10:30] Call with Ann about the contract\n\nShe signs on Friday.\n";
+        let parsed = crate::ingest_bytes("meeting-notes.md", note.as_bytes())
+            .unwrap()
+            .transcript;
+        assert_eq!(parsed.title, "Weekly meeting");
+        assert_eq!(
+            texts(&parsed),
+            [
+                "We agreed on the plan.",
+                "The budget is 3.2 million. It starts in May.",
+                "Call with Ann about the contract She signs on Friday."
+            ]
+        );
+        let first = &parsed.segments[0];
+        assert_eq!((first.start_ms, first.end_ms), (None, None));
+        assert_eq!(first.time_quality, TimeQuality::None);
+        assert_eq!(parsed.segments[2].start_ms, Some(630_000));
+        assert_eq!(parsed.segments[2].idx, 2);
+    }
+
+    #[test]
+    fn a_first_line_of_words_is_no_facts_line() {
+        for line in [
+            "public video platforms are growing fast.",
+            "public video · we watched it together",
+            "Platform: phones only. Duration: 3 weeks.",
+            "Platform: the new one · Duration: 45 min",
+        ] {
+            for rest in ["[10:30] Call with Ann\n", "Call with Ann\n"] {
+                let text = format!("# Ideas\n\n{line}\n\nMore words.\n\nAnd more.\n\n{rest}");
+                let parsed = crate::ingest_bytes("ideas.md", text.as_bytes())
+                    .unwrap()
+                    .transcript;
+                assert_eq!(parsed.title, "Ideas");
+                assert_eq!(
+                    texts(&parsed),
+                    [line, "More words.", "And more.", "Call with Ann"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_with_a_time_on_most_lines_keeps_the_others() {
+        let times = "[00:01] One.\n[00:02] Two.\n[00:03] Three.\n# Part two\n[00:04] Four.\n[00:05] Five.\n";
+        let text = format!("# Talk\n\nRecorded in May.\n\n{times}");
+        let parsed = crate::ingest_bytes("talk.md", text.as_bytes())
+            .unwrap()
+            .transcript;
+        assert_eq!(parsed.title, "Talk");
+        assert_eq!(
+            texts(&parsed),
+            [
+                "Recorded in May.",
+                "One.",
+                "Two.",
+                "Three. # Part two",
+                "Four.",
+                "Five."
+            ]
+        );
+        // Without `# ` nothing says that the first line is a title: it names the talk and stays.
+        let text = format!("Welcome, everyone.\n{times}");
+        let parsed = crate::ingest_bytes("talk.md", text.as_bytes())
+            .unwrap()
+            .transcript;
+        assert_eq!(parsed.title, "Welcome, everyone.");
+        assert_eq!(texts(&parsed)[..2], ["Welcome, everyone.", "One."]);
+        // A heading further down belongs to the text, also when no title stands above.
+        let parsed = parse_markdown("talk.md", "[00:01] One.\n# Part two\n[00:04] Four.\n");
+        assert_eq!(parsed.title, "talk");
+        assert_eq!(texts(&parsed), ["One. # Part two", "Four."]);
+    }
+
+    #[test]
+    fn the_first_layout_of_the_export_is_still_read() {
+        // Until October 2026 the facts line began with the id of the source.
+        let text = "# Talk\n\nupload · by Ada · language en · method captions\\_auto · duration 00:01:00\n\n[00:01] One.\n";
+        assert!(looks_like_api_markdown(text));
+        let parsed = parse_markdown("talk.md", text);
+        assert_eq!(texts(&parsed), ["One."]);
+        assert_eq!(parsed.method.as_deref(), Some("captions_auto"));
     }
 
     #[test]
