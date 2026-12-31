@@ -253,7 +253,15 @@ fn search_only_pc() -> bool {
 fn panel_rows(components: Vec<ComponentState>) -> Vec<ComponentState> {
     let mut rows = vec![search_row()];
     rows.extend(usable_rows(components, &search_only_pc));
+    mark_queue(&mut rows, &|id| manager().is_pending(id));
     rows
+}
+
+/// Says on every row whether it is in the queue: the text `queued` alone does not tell.
+fn mark_queue(rows: &mut [ComponentState], pending: &dyn Fn(&str) -> bool) {
+    for row in rows {
+        row.in_queue = Some(pending(&row.id));
+    }
 }
 
 /// The built-in keyword search row: always ready, nothing to download.
@@ -277,6 +285,7 @@ fn search_row() -> ComponentState {
         folder: None,
         error_kind: None,
         url: None,
+        in_queue: None,
     }
 }
 
@@ -555,6 +564,19 @@ mod tests {
             rows_to_pause(&rows, &|id| id == "embed" || id == "chat"),
             vec!["embed", "chat"]
         );
+    }
+
+    #[test]
+    fn a_row_says_whether_its_file_was_asked_for() {
+        let row = |id: &str| ComponentState {
+            id: id.into(),
+            status: "queued".into(),
+            ..search_row()
+        };
+        let mut rows = vec![row("embed"), row("answers")];
+        mark_queue(&mut rows, &|id| id == "embed");
+        let marks: Vec<_> = rows.iter().map(|r| r.in_queue).collect();
+        assert_eq!(marks, vec![Some(true), Some(false)]);
     }
 
     #[test]

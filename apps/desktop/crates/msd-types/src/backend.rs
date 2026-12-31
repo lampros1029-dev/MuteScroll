@@ -11,6 +11,20 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+/// How many texts the next step takes, after `last` texts took `took`: as many as fit in
+/// `target`, at most twice as many as before and never more than `max`. A slow PC reads one
+/// text in 12 seconds, a graphics card a hundred in one, so the size has to be found out.
+pub fn paced_batch(last: usize, took: Duration, target: Duration, max: usize) -> usize {
+    let last = last.max(1);
+    let each = took.as_secs_f64() / last as f64;
+    let fits = if each > 0.0 {
+        (target.as_secs_f64() / each) as usize
+    } else {
+        max
+    };
+    fits.min(last * 2).clamp(1, max.max(1))
+}
+
 /// Text embeddings for retrieval.
 pub trait Embedder: Send + Sync {
     /// Stable id stored in each library so a model change triggers a re-embed.
@@ -262,5 +276,26 @@ mod tests {
         );
         reg.set_embedder(None);
         assert!(reg.embedder().is_none());
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::paced_batch;
+    use std::time::Duration;
+
+    #[test]
+    fn the_size_follows_the_speed_of_the_pc() {
+        let (s, ms) = (Duration::from_secs, Duration::from_millis);
+        // 12 s a text: one at a time, also when more were tried first.
+        assert_eq!(paced_batch(1, s(12), s(2), 16), 1);
+        assert_eq!(paced_batch(16, s(192), s(2), 16), 1);
+        // A fast PC doubles up to the limit.
+        assert_eq!(paced_batch(1, ms(10), s(2), 16), 2);
+        assert_eq!(paced_batch(8, ms(80), s(2), 16), 16);
+        assert_eq!(paced_batch(16, ms(160), s(2), 16), 16);
+        // In between, what fits.
+        assert_eq!(paced_batch(4, s(2), s(2), 16), 4);
+        assert_eq!(paced_batch(0, s(0), s(2), 16), 2);
     }
 }

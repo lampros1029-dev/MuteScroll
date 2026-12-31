@@ -31,6 +31,7 @@ import { useComponents } from "../shell/components-store";
 import { formatBytes } from "../shell/format";
 import {
   defaultChoice,
+  fullSetupLabel,
   hardwareCard,
   setupPlans,
   toHardwareProbe,
@@ -463,7 +464,7 @@ export function Onboarding({ onDone }: OnboardingProps) {
                   >
                     <RadioListItem
                       value="recommended"
-                      label={fill(s.obSetupRecommended, { size: sizeOf(plans.recommended.bytes) })}
+                      label={fullSetupLabel(probe, sizeOf(plans.recommended.bytes), s)}
                       description={s.obSetupRecommendedBody}
                     />
                     {plans.smaller.bytes < plans.recommended.bytes ? (

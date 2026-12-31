@@ -1186,6 +1186,8 @@ function jobRow(job: MockJob): ComponentRow {
   // Like the core: a download resumed while offline mode is on waits with the `offline` kind.
   const offlineWait = job.status === "waiting" && settings.offline;
   return {
+    // The preview starts every asked-for file at once, so nothing waits in a queue.
+    in_queue: job.status === "downloading",
     ...job,
     role: job.role as ComponentRow["role"],
     speed_bps: job.status === "downloading" ? 12 * 1024 * 1024 : null,

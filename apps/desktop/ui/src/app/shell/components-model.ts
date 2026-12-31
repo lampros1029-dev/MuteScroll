@@ -40,6 +40,8 @@ export type ComponentRow = {
   folder: string | null;
   /** First download address (`ComponentState.url`). */
   url: string | null;
+  /** Nobody asked for this file yet (`ComponentState.in_queue` is false on an untouched row). */
+  untouched: boolean;
 };
 
 export type ErrorKind =
@@ -170,6 +172,7 @@ export function toComponentRow(raw: unknown): ComponentRow | null {
     errorKind: toErrorKind(item.error_kind),
     folder: str(item.folder),
     url: str(item.url),
+    untouched: status === "queued" && received === 0 && item.in_queue === false,
   };
 }
 
@@ -284,6 +287,8 @@ export type PanelSummary = {
   anyWaiting: boolean;
   /** Rows held until the person says yes on a metered connection. */
   anyMetered: boolean;
+  /** False on a search-only PC: the answer model was never asked for. */
+  answersAsked: boolean;
   /** The same as `busy` and `anyMetered`, for the files answers need (not the ranking model). */
   answersBusy: boolean;
   answersMetered: boolean;
@@ -337,7 +342,11 @@ export function readyWithoutRanking(rows: ComponentRow[]): boolean {
 
 /** Header numbers for the download panel and the status footer. */
 export function summarize(rows: ComponentRow[]): PanelSummary {
-  const counted = rows.filter((row) => !isRankingOff(row));
+  const offered = rows.filter((row) => !isRankingOff(row));
+  // A search-only setup is not measured against the answer model nobody asked for. The answer
+  // engine comes with the app, so on its own it does not mean that a setup began.
+  const asked = offered.filter((row) => !row.untouched);
+  const counted = asked.some((row) => row.role !== "runtime") ? asked : offered;
   const total = counted.reduce((sum, row) => sum + row.total, 0);
   const received = counted.reduce((sum, row) => sum + Math.min(row.received, row.total || row.received), 0);
   const remaining = counted
@@ -354,7 +363,9 @@ export function summarize(rows: ComponentRow[]): PanelSummary {
   const embed = rows.filter((row) => row.role === "embed");
   const runtime = rows.filter((row) => row.role === "runtime");
   const runtimeReady = runtime.length === 0 || runtime.some((row) => row.status === "ready");
-  const forAnswers = rows.filter((row) => row.role !== "rerank");
+  // Meaning search on its own way in says nothing about answers nobody asked for.
+  const answersAsked = !(chat.length > 0 && chat.every((row) => row.untouched));
+  const forAnswers = answersAsked ? rows.filter((row) => row.role !== "rerank") : [];
   const metered = (row: ComponentRow) => row.status === "waiting" && row.errorKind === "metered";
   return {
     total,
@@ -369,6 +380,7 @@ export function summarize(rows: ComponentRow[]): PanelSummary {
     anyPaused: rows.some((row) => row.status === "paused"),
     anyWaiting: rows.some((row) => row.status === "waiting"),
     anyMetered: rows.some(metered),
+    answersAsked,
     answersBusy: forAnswers.some((row) => isBusy(row.status)),
     answersMetered: forAnswers.some(metered),
     chatReady: runtimeReady && chat.some((row) => row.status === "ready"),
@@ -579,6 +591,10 @@ export function answersStatus(
   }
   if (summary.anyWaiting) {
     return { variant: "warning", label: s.statusWaiting };
+  }
+  if (!summary.answersAsked) {
+    // Search only: no download will bring answers. The meter shows how far search is.
+    return summary.embedReady ? { variant: "success", label: s.statusSearchReady } : null;
   }
   return { variant: "neutral", label: s.statusAnswersLater };
 }

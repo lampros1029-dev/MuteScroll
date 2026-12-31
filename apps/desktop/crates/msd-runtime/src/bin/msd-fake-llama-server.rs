@@ -208,6 +208,12 @@ fn handle(
                 serde_json::Value::String(s) => vec![s.clone()],
                 _ => Vec::new(),
             };
+            if opts.model.contains("slowembed") {
+                // One slot, like the real one: requests wait for each other, 400 ms a text.
+                static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+                std::thread::sleep(Duration::from_millis(400 * inputs.len() as u64));
+            }
             let data: Vec<serde_json::Value> = inputs
                 .iter()
                 .enumerate()

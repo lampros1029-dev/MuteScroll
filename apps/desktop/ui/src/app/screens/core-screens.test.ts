@@ -80,6 +80,20 @@ describe("Home and Components lines", () => {
     expect(headerLine(timed, summarize(timed), en, "en")).toMatch(/^Setting up · .+ · about \d+ min left$/);
   });
 
+  it("does not promise answers to a search-only setup while meaning search downloads", () => {
+    const setup = (chatInQueue: boolean, embed: Record<string, unknown> = { status: "downloading" }) =>
+      toComponentRows([
+        { id: "runtime", role: "runtime", status: "ready", total: 40 * MB, received: 40 * MB, in_queue: false },
+        { id: "embed", role: "embed", total: 310 * MB, received: 90 * MB, in_queue: true, ...embed },
+        { id: "answers", role: "chat", status: "queued", total: 1300 * MB, received: 0, in_queue: chatInQueue },
+      ]);
+    const title = (rows: typeof ROWS) => chatbotReadiness(summarize(rows), true, en)?.title;
+    expect(title(setup(false))).toBe(en.homeChatbotNeedsDownload);
+    expect(title(setup(false, { status: "waiting", error_kind: "metered" }))).toBe(en.homeChatbotNeedsDownload);
+    // Asked for and waiting its turn: they are on the way.
+    expect(title(setup(true))).toBe("Answers are getting ready · 0%. You can search now.");
+  });
+
   it("does not promise answers while only the ranking model downloads", () => {
     const rerank = (status: string, error_kind?: string) =>
       toComponentRows([{ id: "rerank", role: "rerank", status, error_kind, total: 157 * MB, received: 9 * MB }]);

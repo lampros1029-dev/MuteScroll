@@ -532,6 +532,8 @@ export type ComponentRow = ComponentState & {
   error_kind?: string | null;
   /** First download address. */
   url?: string | null;
+  /** Downloading or waiting its turn; false for a `queued` row nobody asked for. */
+  in_queue?: boolean | null;
 };
 
 export type ComponentProgress = {

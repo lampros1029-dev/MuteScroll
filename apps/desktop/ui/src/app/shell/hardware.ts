@@ -148,6 +148,11 @@ export function defaultChoice(probe: HardwareProbe): SetupChoice {
   return probe.tier === "t0" ? "search" : "recommended";
 }
 
+/** The large setup is "Recommended", except on a PC where the card recommends search only. */
+export function fullSetupLabel(probe: HardwareProbe | null, size: string, s: ShellStrings): string {
+  return fill(probe && defaultChoice(probe) === "search" ? s.obSetupWithAnswers : s.obSetupRecommended, { size });
+}
+
 /** Drive the components live on ("D:"), from a row's folder. */
 export function componentsDrive(rows: ComponentRow[]): string | null {
   for (const row of rows) {
@@ -194,7 +199,7 @@ export function hardwareCard(
     pcLine: hardwareLine(probe, s, language),
     setupLine:
       chosen.bytes > 0
-        ? fill(choice === "recommended" ? s.obRecommended : s.obSetupSize, {
+        ? fill(choice === "recommended" && defaultChoice(probe) === choice ? s.obRecommended : s.obSetupSize, {
             size: size(chosen.bytes),
             letter: drive.replace(/:$/, ""),
           })

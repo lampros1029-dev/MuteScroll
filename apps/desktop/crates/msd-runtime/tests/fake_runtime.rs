@@ -92,6 +92,37 @@ fn embedder_round_trip_and_key_redaction() {
 }
 
 #[test]
+fn a_search_does_not_wait_for_a_slow_pc_to_read_new_transcripts() {
+    let dir = scratch("slowembed");
+    let config = config(&dir, ServerRole::Embed, "slowembed.gguf", Device::Cpu);
+    let server = ManagedServer::new(config);
+    let embedder = Arc::new(LlamaEmbedder::new(Arc::clone(&server), "fake-embed-1", 8));
+    let generation = server.ensure_running().unwrap().generation;
+    let reader = {
+        let embedder = Arc::clone(&embedder);
+        std::thread::spawn(move || {
+            let docs: Vec<String> = (0..24).map(|i| format!("passage {i}")).collect();
+            embedder.embed_documents(&docs)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(1500));
+    for i in 0..3 {
+        let asked = Instant::now();
+        let _ = embedder.embed_query(&format!("question {i}"));
+        let waited = asked.elapsed();
+        assert!(
+            waited < Duration::from_secs(4),
+            "a search waited {waited:?}"
+        );
+    }
+    assert_eq!(reader.join().unwrap().unwrap().len(), 24);
+    // Giving up on a question is no reason to start the server again.
+    assert_eq!(server.ensure_running().unwrap().generation, generation);
+    assert!(embedder.embed_query("afterwards").is_ok());
+    server.stop();
+}
+
+#[test]
 fn the_server_runs_in_its_own_folder_with_the_model_by_absolute_path() {
     // ggml loads backend DLLs from the working directory, so it must never be the models folder.
     let dir = scratch("cwd");

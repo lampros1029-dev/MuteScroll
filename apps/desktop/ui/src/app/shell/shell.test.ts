@@ -13,7 +13,7 @@ import {
   type ComponentRow,
 } from "./components-model";
 import { driveOf, formatAbout, formatBytes, formatDuration, formatSpeed } from "./format";
-import { bestGpu, hardwareCard, setupPlans, shortGpuName, toHardwareProbe } from "./hardware";
+import { bestGpu, fullSetupLabel, hardwareCard, setupPlans, shortGpuName, toHardwareProbe } from "./hardware";
 import { contentWidthFor, isScreen, requestedScreen, shortcutTarget } from "./navigation";
 import { fill, shellCatalogs } from "./strings";
 
@@ -254,6 +254,19 @@ describe("hardware card", () => {
     expect(full.notEnoughSpace).toContain("Not enough space on D:");
     const slow = hardwareCard({ ...probe, tier: "t0" }, rows, "search", shellCatalogs.en, "en");
     expect(slow.deviceLine).toBe(shellCatalogs.en.obSlowPc);
+  });
+
+  it("does not call the large setup recommended on a PC where it recommends search only", () => {
+    const rows = toComponentRows(L2_ROWS);
+    const probe = toHardwareProbe(PROBE);
+    const weak = { ...probe, tier: "t0" as const };
+    expect(hardwareCard(weak, rows, "recommended", shellCatalogs.en, "en").setupLine).toBe(
+      "This setup: 1.6 GB, saved on drive D.",
+    );
+    expect(fullSetupLabel(weak, "1.6 GB", shellCatalogs.en)).toBe("With answers (1.6 GB)");
+    expect(fullSetupLabel(weak, "1,6 GB", shellCatalogs.el)).toBe("Με απαντήσεις (1,6 GB)");
+    expect(fullSetupLabel(probe, "1.6 GB", shellCatalogs.en)).toBe("Recommended (1.6 GB)");
+    expect(fullSetupLabel(null, "1.6 GB", shellCatalogs.en)).toBe("Recommended (1.6 GB)");
   });
 
   it("counts the ranking model in the setup, and never as something chat waits for", () => {

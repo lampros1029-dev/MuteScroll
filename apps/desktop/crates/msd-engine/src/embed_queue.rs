@@ -1,20 +1,25 @@
 //! Background embedding queue (ULTRAPLAN 3.7). Keyword search works the moment a file is
-//! imported; this worker then embeds chunks in batches of 32 with the embedder published in
+//! imported; this worker then embeds chunks in batches of up to 32 with the embedder published in
 //! `msd_types::models()`, writes the vectors to `chunk_vec` with the model id, and adds them to
 //! the in-memory matrix. A different model id makes every chunk pending again (re-embed); search
 //! reports `partial_hybrid` until it finishes. The worker never holds the store lock while the
 //! model runs, and exits when its engine is dropped.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use msd_index::{SqliteStore, VectorPlan, VectorRow};
 use msd_retrieve::dense::{encode, EncodedVector, VectorIndex};
+use msd_types::backend::paced_batch;
 use msd_types::{Embedder, Reranker};
 
 pub const EMBED_BATCH: usize = 32;
+/// Passages in the first batch, and how long a batch may take: its vectors are saved when all of
+/// it is done, so on a slow PC a large one would lose minutes of work when the app closes.
+const FIRST_BATCH: usize = 2;
+const BATCH_TARGET: Duration = Duration::from_secs(10);
 /// `Shared::chunk_total` before the first count.
 const CHUNKS_UNKNOWN: u64 = u64::MAX;
 const IDLE_WAIT: Duration = Duration::from_secs(5);
@@ -273,6 +278,8 @@ pub struct Shared {
     pub stop: AtomicBool,
     /// Chunks in the corpus (kept in step by imports and deletes) for the search mode.
     pub chunk_total: AtomicU64,
+    /// Passages in the next batch (see [`msd_types::backend::paced_batch`]).
+    batch: AtomicUsize,
     pub embedder: EmbedderSource,
 }
 
@@ -296,6 +303,7 @@ impl Shared {
             warmed: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             chunk_total: AtomicU64::new(chunks),
+            batch: AtomicUsize::new(FIRST_BATCH),
             embedder,
         })
     }
@@ -487,13 +495,14 @@ impl Shared {
     pub fn run_batch(&self, embedder: &dyn Embedder) -> Result<usize, String> {
         let model_id = embedder.model_id();
         self.ensure_loaded(&model_id, embedder.dim())?;
+        let size = self.batch.load(Ordering::Relaxed).clamp(1, EMBED_BATCH);
         let (pending, plan) = {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| "The library is busy.".to_string())?;
             (
-                store.pending_embeddings(&model_id, EMBED_BATCH)?,
+                store.pending_embeddings(&model_id, size)?,
                 store.vector_plan(&model_id)?,
             )
         };
@@ -518,7 +527,12 @@ impl Shared {
             return Ok(0);
         }
         let texts: Vec<String> = pending.iter().map(|chunk| chunk.text.clone()).collect();
+        let started = Instant::now();
         let vectors = embedder.embed_documents(&texts)?;
+        if texts.len() == size {
+            let next = paced_batch(size, started.elapsed(), BATCH_TARGET, EMBED_BATCH);
+            self.batch.store(next, Ordering::Relaxed);
+        }
         if vectors.len() != texts.len() {
             return Err(format!(
                 "The embedding model returned {} vectors for {} passages.",

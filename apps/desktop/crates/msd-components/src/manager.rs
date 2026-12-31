@@ -821,6 +821,7 @@ impl Manager {
                 .as_deref()
                 .map(|e| download::error_kind_of(e).to_string()),
             url: c.urls.first().cloned(),
+            in_queue: None,
         }
     }
 
