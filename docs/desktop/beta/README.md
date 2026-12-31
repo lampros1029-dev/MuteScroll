@@ -14,7 +14,7 @@ The page for testers exists on the site and answers 404 until `DESKTOP_BETA=true
 
 1. **D30: a lawyer reads the licence note, the AI label wording and the privacy text before the beta**, because testers accept the licence when they install. This is your own recorded decision. To open without it, record a new answer to D30 first.
 2. You have read the Greek texts (D24).
-3. The installer went through the laptop test, the update test and the 72-hour run (`../RELEASE.md`, test log).
+3. The installer went through the laptop test (done), the update test (done) and the 72-hour run (ends on 4 January 2027). See the test log in `../RELEASE.md`.
 
 ## Opening it (each step needs your yes)
 
