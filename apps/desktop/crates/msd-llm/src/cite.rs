@@ -23,7 +23,8 @@ const HOLDS: f32 = 0.6;
 const CLEARER_BY: f32 = 0.35;
 /// … and at least this many.
 const MIN_WORDS: usize = 4;
-/// As many are enough when the answer already used this number for that passage by mistake.
+/// As many are enough, and no part, when the answer already used this number for that passage by
+/// mistake.
 const MIN_WORDS_AGAIN: usize = 3;
 
 /// Short forms with a full stop that does not end the sentence, in the app's languages.
@@ -226,8 +227,8 @@ impl Passage {
 struct Held {
     /// The part of the sentence's words in each passage; 0 for one in another language.
     parts: Vec<f32>,
-    /// Whether each passage holds enough of it for a number moved there in another sentence.
-    again: Vec<bool>,
+    /// How many of the sentence's words each passage has; 0 for one in another language.
+    found: Vec<usize>,
     /// Whether each passage states every number of the sentence.
     numbers: Vec<bool>,
     /// The sentence states a number.
@@ -253,7 +254,7 @@ impl Held {
             })
             .collect();
         let mut parts = Vec::with_capacity(passages.len());
-        let mut again = vec![false; passages.len()];
+        let mut counts = vec![0; passages.len()];
         let mut best: Option<(usize, f32)> = None;
         for (i, passage) in passages.iter().enumerate() {
             if passage.lang != lang || wanted.is_empty() {
@@ -263,16 +264,15 @@ impl Held {
             let found = wanted.iter().filter(|w| passage.words.contains(w)).count();
             let part = found as f32 / wanted.len() as f32;
             parts.push(part);
-            let holds = part >= HOLDS && numbers[i];
-            again[i] = holds && found >= MIN_WORDS_AGAIN;
-            let enough = holds && found >= MIN_WORDS;
+            counts[i] = found;
+            let enough = found >= MIN_WORDS && part >= HOLDS && numbers[i];
             if enough && best.is_none_or(|(_, top)| part > top) {
                 best = Some((i + 1, part));
             }
         }
         Self {
             parts,
-            again,
+            found: counts,
             numbers,
             states_numbers: !stated.is_empty(),
             foreign: passages
@@ -294,14 +294,21 @@ impl Held {
         self.states_numbers && at(&self.foreign) && at(&self.numbers)
     }
 
-    /// Passage `to`, where another sentence's `n` was moved, clearly holds this sentence too. The
-    /// words of a passage `n` in another language cannot be compared: it is only known to be the
-    /// wrong one when the sentence states a number that it does not (see [`Self::told_by_numbers`]).
+    /// Passage `to`, where another sentence's `n` was moved, holds clearly more of this sentence
+    /// too. The words of a passage `n` in another language cannot be compared, so more of them
+    /// must be in `to`, unless the sentence states a number that `n` does not
+    /// (see [`Self::told_by_numbers`]).
     fn holds_again(&self, n: usize, to: usize) -> bool {
         let at = |list: &[bool], n: usize| n.checked_sub(1).and_then(|i| list.get(i).copied());
         let comparable = at(&self.foreign, n) != Some(true) || self.states_numbers;
-        comparable
-            && at(&self.again, to) == Some(true)
+        let found = to.checked_sub(1).and_then(|i| self.found.get(i).copied());
+        found.unwrap_or(0)
+            >= if comparable {
+                MIN_WORDS_AGAIN
+            } else {
+                MIN_WORDS
+            }
+            && at(&self.numbers, to) == Some(true)
             && self.part(to) >= self.part(n) + CLEARER_BY
     }
 
@@ -472,6 +479,35 @@ mod tests {
                 Lang::En
             ),
             format!("{opened} [1]. They lost money on Sundays [2].")
+        );
+    }
+
+    #[test]
+    fn a_corrected_number_moves_with_a_sentence_in_the_models_own_words() {
+        // Under six words in ten are in the passage, and the other one is in another language.
+        let talks = vec![
+            source(
+                1,
+                "pt",
+                "[01:59] A prefeitura deu 40% do dinheiro no primeiro ano e o resto veio de uma vaquinha.\n[02:13] O custo fixo é de trezentos reais por mês, para ferramentas e sementes.",
+            ),
+            source(
+                2,
+                "el",
+                "[03:24] Οι επιχειρήσεις ψάχνουν μάγειρες και σερβιτόρους από τον Μάρτιο.",
+            ),
+        ];
+        let paid = "O projeto foi financiado com 40% pela prefeitura e o restante veio de uma vaquinha, conforme relatado no ano inicial";
+        let costs = "O custo fixo é de trezentos reais para ferramentas e sementes";
+        assert_eq!(
+            repoint(&format!("{paid} [2]. {costs} [2]."), &talks, Lang::Pt),
+            format!("{paid} [1]. {costs} [1].")
+        );
+        // Not to a passage that does not state the number.
+        let other = paid.replace("40%", "70%");
+        assert_eq!(
+            repoint(&format!("{other} [2]. {costs} [2]."), &talks, Lang::Pt),
+            format!("{other} [2]. {costs} [1].")
         );
     }
 
