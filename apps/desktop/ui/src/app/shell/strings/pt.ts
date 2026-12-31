@@ -55,6 +55,8 @@ export const pt: ShellStrings = {
   obSearchAfter: "Você já pode pesquisar; a pesquisa por significado funciona depois de um download de {size}.",
   obAllReady: "A pesquisa e as respostas estão prontas neste PC.",
   obSlowPc: "As respostas seriam lentas neste PC, por isso recomendamos “Só pesquisa”.",
+  obSmallPc:
+    "Este PC tem menos de 6 GB de memória, por isso aqui só a pesquisa funciona. Um assistente conectado pode responder a partir das suas transcrições.",
   obCpuOnly: "As respostas usam o processador deste PC.",
   obFreeSpace: "{drive} {size} livres",
   obNotEnoughSpace: "Não há espaço suficiente em {drive} para esta instalação ({size}). Escolha uma instalação menor ou mova os componentes para outra unidade depois.",
@@ -99,7 +101,7 @@ export const pt: ShellStrings = {
   obHomeAction: "Ir para o Início",
   obNext: "Continuar",
   obBack: "Voltar",
-  obSkip: "Pular por enquanto",
+  obSkip: "Ignorar por enquanto",
   obDownloading: "Preparando · {received} de {total}",
 
   homeTitle: "Suas transcrições, neste PC",
@@ -118,6 +120,8 @@ export const pt: ShellStrings = {
   homeChatbotReady: "As respostas estão prontas.",
   homeChatbotGettingReady: "As respostas estão sendo preparadas · {pct}%. Você já pode pesquisar.",
   homeChatbotNeedsDownload: "As respostas precisam de um download. Você já pode pesquisar.",
+  homeChatbotSmallPc:
+    "As respostas precisam de pelo menos 6 GB de memória, por isso neste PC só a pesquisa funciona. Um assistente conectado pode responder a partir das suas transcrições.",
   homeChatbotPaused: "O download do modelo de respostas está em pausa. Você já pode pesquisar.",
   homeChatbotMetered: "O download do modelo de respostas aguarda sua autorização nesta conexão limitada. Você já pode pesquisar.",
   homeChatbotVerifying: "As respostas estão sendo preparadas · verificando o arquivo baixado. Você já pode pesquisar.",
@@ -177,6 +181,7 @@ export const pt: ShellStrings = {
   stReady: "Pronto",
   stPaused: "Em pausa",
   stWaiting: "Aguardando internet",
+  stPcTooSmall: "Sem uso: este PC tem pouca memória",
   stFailed: "Falhou",
   stFailedReason: "Falhou: {reason}",
   stOfflineMode: "Em espera · modo offline ativado",
@@ -253,7 +258,7 @@ export const pt: ShellStrings = {
   setOpenHelp: "Abrir Ajuda",
   setAdvanced: "Avançado",
   setAdvancedToggle: "Mostrar configurações avançadas",
-  setAdvancedBody: "A maioria das pessoas pode pular esta parte. O app já escolhe um modelo para este PC.",
+  setAdvancedBody: "A maioria das pessoas pode ignorar esta parte. O app já escolhe um modelo para este PC.",
   setAbout: "Sobre",
 
   advTitle: "Avançado",

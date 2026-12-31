@@ -4,7 +4,7 @@ use super::Texts;
 
 pub static TEXTS: Texts = Texts {
     // While an answer is made
-    reading: "Lecture de {count} passages",
+    reading: "Lecture des passages : {count}",
     still_reading: "Lecture des sources toujours en cours sur ce PC",
     loading_model: "Démarrage du modèle d'IA. La première réponse prend plus de temps.",
     queued: "En attente de la fin de la réponse précédente.",
@@ -49,7 +49,7 @@ pub static TEXTS: Texts = Texts {
         ("not_transcript", "Ce fichier n'est pas une transcription MuteScroll."),
         ("job_processing", "Cette tâche est encore en cours, elle n'a donc pas encore de transcription."),
         ("job_failed", "Cette tâche a échoué, elle n'a donc pas de transcription."),
-        ("damaged_archive", "Le fichier ou l'archive est endommagé."),
+        ("damaged_archive", "Ce fichier est endommagé."),
         ("passages_too_long", "Les passages sont trop longs pour une bonne recherche."),
         ("unknown_library", "Cette bibliothèque n'existe plus."),
         ("busy", "La bibliothèque est occupée. Réessayez."),

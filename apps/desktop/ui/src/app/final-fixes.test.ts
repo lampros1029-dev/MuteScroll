@@ -121,6 +121,8 @@ describe("Ask without an answer model (R2-06)", () => {
     expect(answerReadiness(summarize(notStarted), notStarted, s, false).title).toBe(s.homeChatbotNeedsDownload);
     const ready = ROWS.map((row) => ({ ...row, status: "ready" as const, received: row.total }));
     expect(answerReadiness(summarize(ready), ready, s, false).title).toBe(s.homeChatbotStarting);
+    const small = ready.filter((row) => row.role !== "chat");
+    expect(answerReadiness(summarize(small), small, s, true).title).toBe(s.homeChatbotSmallPc);
   });
 
   it("the mock answers with the core's own sentences", () => {

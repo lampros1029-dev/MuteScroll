@@ -535,6 +535,8 @@ export const copy = {
   k_repair_installer_failed: "The earlier version's installer did not start. Download it from the releases page.",
   k_runtime_low_memory: "Not enough free memory to load the answer model. Close some apps and try again. Search keeps working.",
   k_runtime_crashed: "Answers stopped after repeated crashes. Restart MuteScroll Desktop. Search and assistants keep working.",
+  k_runtime_search_crashed:
+    "Search by meaning stopped after repeated crashes. It is tried again in about 10 minutes. Search by words keeps working.",
   k_runtime_blocked:
     "Windows security or your antivirus blocked the answer engine. Allow MuteScroll Desktop there (restore it if it was quarantined), then restart the app. Search and assistants keep working.",
   k_runtime_missing_dll:

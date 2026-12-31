@@ -11,7 +11,7 @@ await page.getByText(title, { exact: true }).first().click();
 await page.waitForTimeout(1200);
 await s.shot(`${name}-reader`);
 const t0 = await page.evaluate(() => performance.now());
-await page.getByRole("button", { name: /^(Summarize this transcript|Σύνοψη)/ }).first().click();
+await page.getByRole("button", { name: /^(Summarize this transcript|Περίληψη)/ }).first().click();
 let done = null;
 for (let i = 0; i < 900 && !done; i++) {
   await page.waitForTimeout(200);

@@ -1250,6 +1250,7 @@ const PROBE: SystemProbe = {
   runtime_ready: false,
   embed_ready: false,
   answers_ready: false,
+  answers_possible: true,
 };
 
 function findJob(id: string): MockJob {

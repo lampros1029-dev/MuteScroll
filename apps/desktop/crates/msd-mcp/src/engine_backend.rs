@@ -245,7 +245,12 @@ impl LibraryBackend for EngineBackend {
             shared_only: true,
             rerank: None,
         };
-        // The reranker reads without the lock, so the app goes on meanwhile.
+        // The models read without the lock, so the app goes on meanwhile. An assistant gets the
+        // patient reading: what it does not find it reports as not said.
+        let question = self.engine.lock()?.question_job(&query, true);
+        if let Some(question) = question {
+            question.run();
+        }
         let job = self.engine.lock()?.rerank_job(&query);
         if let Some(job) = job {
             job.run();
@@ -336,6 +341,13 @@ impl EngineBackend {
             } else {
                 Some(request.libraries.clone())
             };
+            let question = self
+                .engine
+                .lock()?
+                .answer_question_job(&request.question, None);
+            if let Some(question) = question {
+                question.run();
+            }
             let job = self.engine.lock()?.answer_rerank_job(
                 &request.question,
                 None,

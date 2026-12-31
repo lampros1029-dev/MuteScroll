@@ -248,12 +248,28 @@ describe("hardware card", () => {
     const greek = hardwareCard(probe, rows, "search", shellCatalogs.el, "el");
     expect(greek.pcLine).toBe("Αυτός ο υπολογιστής: 16 GB μνήμη · GTX 1660 SUPER 6 GB");
     expect(greek.readinessLine).toBe(
-      "Η αναζήτηση λειτουργεί ήδη· η αναζήτηση νοήματος μετά από λήψη 350 MB.",
+      "Η αναζήτηση λειτουργεί ήδη· η αναζήτηση βάσει νοήματος μετά από λήψη 350 MB.",
     );
     const full = hardwareCard({ ...probe, freeDiskBytes: 100 * MB }, rows, "recommended", shellCatalogs.en, "en");
     expect(full.notEnoughSpace).toContain("Not enough space on D:");
     const slow = hardwareCard({ ...probe, tier: "t0" }, rows, "search", shellCatalogs.en, "en");
     expect(slow.deviceLine).toBe(shellCatalogs.en.obSlowPc);
+  });
+
+  it("says that a PC with too little memory runs search only, and plans no answer model there", () => {
+    const probe = toHardwareProbe({ ...PROBE, tier: "t0", answers_possible: false });
+    expect(probe.answersPossible).toBe(false);
+    expect(toHardwareProbe(PROBE).answersPossible).toBe(true);
+    const rows = toComponentRows(L2_ROWS).filter((row) => row.role !== "chat");
+    const card = hardwareCard(probe, rows, "search", shellCatalogs.en, "en");
+    expect(card.deviceLine).toBe(shellCatalogs.en.obSmallPc);
+    const done = rows.map((row) => ({ ...row, status: "ready" as const, received: row.total }));
+    expect(hardwareCard(probe, done, "search", shellCatalogs.en, "en").readinessLine).toBe("Search ready");
+    // A copy that is already on the disk is not downloaded, and not counted, either.
+    const left = toComponentRows(L2_ROWS).map((row) =>
+      row.role === "chat" ? { ...row, errorKind: "pc_too_small" as const } : row,
+    );
+    expect(setupPlans(left).recommended.ids).toEqual(setupPlans(left).search.ids);
   });
 
   it("does not call the large setup recommended on a PC where it recommends search only", () => {

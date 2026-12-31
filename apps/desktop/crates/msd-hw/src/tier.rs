@@ -117,6 +117,15 @@ pub fn best_discrete_where(
         .max_by_key(|(_, free)| *free)
 }
 
+/// Below this the PC runs search only, whatever the person chose (plan 4.3: less than 6 GB; a
+/// 6 GB PC reports a little less).
+const ANSWERS_MIN_RAM_GB: f64 = 5.5;
+
+/// False on a PC whose memory is too small for an answer model. Nothing should offer one there.
+pub fn answers_possible(hw: &HardwareProfile) -> bool {
+    hw.ram_total_mb as f64 / 1024.0 >= ANSWERS_MIN_RAM_GB
+}
+
 /// Tier choice with the compiled-in [`denylist::GPU_DENYLIST`].
 pub fn choose_tier(
     hw: &HardwareProfile,
@@ -153,7 +162,7 @@ pub fn choose_tier_by(
 ) -> (TierChoice, TierHistory) {
     let ram_gb = hw.ram_total_mb as f64 / 1024.0;
     let mut next = history.clone();
-    let choice = if ram_gb < 5.5 {
+    let choice = if !answers_possible(hw) {
         TierChoice {
             tier: Tier::T0,
             reason: "This PC has less than 6 GB of memory, so it runs search only.".into(),
@@ -303,6 +312,15 @@ mod tests {
         assert_eq!(history.last_tier, Some(Tier::T3));
         assert_eq!(Tier::T3.chat_ctx(), 8192);
         assert!(Tier::T3.eager_chat());
+    }
+
+    #[test]
+    fn less_than_6_gb_never_gets_answers_and_an_old_processor_does_when_asked() {
+        assert!(!answers_possible(&pc(4, true, vec![])));
+        assert!(answers_possible(&pc(6, false, vec![])));
+        let tier = |hw: HardwareProfile| choose_tier(&hw, &TierHistory::default(), true).0.tier;
+        assert_eq!(tier(pc(4, false, vec![])), Tier::T0);
+        assert_eq!(tier(pc(8, false, vec![])), Tier::T1);
     }
 
     #[test]

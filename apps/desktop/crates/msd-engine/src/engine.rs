@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use msd_index::fts::word_tokens;
 use msd_index::{
@@ -25,7 +25,8 @@ use msd_retrieve::diversity::{
     cap_indices, collapse, explicitly_mentioned, mmr_order, DiversityItem, MMR_LAMBDA,
 };
 use msd_retrieve::floor::{
-    answerability, confidence as judge, keep_hit, Confidence, FloorFeatures, FloorParams,
+    answerability, confidence as judge, keep_hit, keep_word_hit, Confidence, FloorFeatures,
+    FloorParams,
 };
 use msd_retrieve::fuse::hybrid;
 use msd_retrieve::rerank::{
@@ -34,7 +35,7 @@ use msd_retrieve::rerank::{
 use msd_types::api::{
     AnswerContext, AnswerSource, EngineStats, Passage, SearchQuery, SearchResponse,
 };
-use msd_types::{IndexedChunk, Normalizer, Reranker, RetrieveHit};
+use msd_types::{Embedder, IndexedChunk, Normalizer, Reranker, RetrieveHit};
 
 use crate::cite_hit::{answer_source_from_passage, build_passage, search_hit_from_candidate};
 use crate::embed_queue::{
@@ -189,9 +190,22 @@ impl Default for EvalSwitches {
 struct QueryCache {
     order: VecDeque<String>,
     map: HashMap<String, Vec<f32>>,
+    /// The last question the model did not get to in time.
+    missed: Option<(String, Instant)>,
 }
 
+/// One search asks for its question's vector up to three times (the reading without the lock, the
+/// reranker's candidates, the search itself). Within this time after a miss it goes by words
+/// instead of waiting again.
+const MISS_KEPT: Duration = Duration::from_secs(5);
+
 impl QueryCache {
+    fn just_missed(&self, key: &str) -> bool {
+        self.missed
+            .as_ref()
+            .is_some_and(|(missed, at)| missed == key && at.elapsed() < MISS_KEPT)
+    }
+
     fn get(&self, key: &str) -> Option<Vec<f32>> {
         self.map.get(key).cloned()
     }
@@ -215,7 +229,7 @@ pub struct Engine {
     sources_dir: Option<PathBuf>,
     reranker: RerankerSource,
     floor: FloorParams,
-    query_cache: Mutex<QueryCache>,
+    query_cache: Arc<Mutex<QueryCache>>,
     /// Per-install secret the persisted query-cache keys are keyed with (R1-W3-10).
     query_secret: Vec<u8>,
     /// False until the first search (which gets the longer cold-cache FTS deadline).
@@ -412,6 +426,104 @@ impl RerankJob {
     }
 }
 
+/// A question's vector, taken from the engine and made without it, for the same reason as
+/// [`RerankJob`]: a slow PC that reads new transcripts can take seconds to get to the question.
+/// The search that follows finds the vector ready, or goes by words at once when there is none.
+pub struct QuestionJob {
+    embedder: Arc<dyn Embedder>,
+    model_id: String,
+    query: String,
+    key: String,
+    patient: bool,
+    cache: Arc<Mutex<QueryCache>>,
+    shared: Arc<Shared>,
+    save_now: bool,
+}
+
+impl QuestionJob {
+    /// A failure is not reported here: the search that follows goes by words and says so.
+    pub fn run(self) {
+        let _ = self.read();
+    }
+
+    /// Like [`QuestionJob::run`], but gives control back within a moment of `cancelled`. False
+    /// when it did: the reading then ends on its own thread, and its vector is kept.
+    pub fn run_until(self, cancelled: &dyn Fn() -> bool) -> bool {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let reading = std::thread::Builder::new()
+            .name("msd-question".into())
+            .spawn(move || {
+                self.run();
+                let _ = done.send(());
+            });
+        if reading.is_err() {
+            return !cancelled();
+        }
+        loop {
+            match wait.recv_timeout(Duration::from_millis(50)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancelled() {
+                        return false;
+                    }
+                }
+                _ => return true,
+            }
+        }
+    }
+
+    fn read(self) -> Option<Vec<f32>> {
+        let made = if self.patient {
+            self.embedder.embed_query_patiently(&self.query)
+        } else {
+            self.embedder.embed_query(&self.query)
+        };
+        let Ok(vector) = made else {
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.missed = Some((self.key, Instant::now()));
+            }
+            return None;
+        };
+        keep_question(
+            &self.shared,
+            &self.cache,
+            self.key,
+            self.model_id,
+            vector.clone(),
+            self.save_now,
+        );
+        Some(vector)
+    }
+}
+
+/// Saved after the search, by the worker (`save_now`: there is none): a search never waits for
+/// the disk.
+fn keep_question(
+    shared: &Shared,
+    cache: &Mutex<QueryCache>,
+    key: String,
+    model_id: String,
+    vector: Vec<f32>,
+    save_now: bool,
+) {
+    shared.save_query_vector_later(QueryVector {
+        key: key.clone(),
+        model_id,
+        vector: vector.clone(),
+    });
+    if save_now {
+        shared.save_query_vectors();
+    }
+    if let Ok(mut cache) = cache.lock() {
+        cache.put(key, vector);
+    }
+}
+
+/// What the engine knows about a question before the model reads it.
+enum Question {
+    Known(Vec<f32>, String),
+    Open(QuestionJob),
+}
+
 impl Engine {
     /// A private in-memory engine (CLI, tests, previews). Nothing is written to disk.
     pub fn new() -> Self {
@@ -516,7 +628,7 @@ impl Engine {
             data_root,
             reranker: options.reranker,
             floor: options.floor,
-            query_cache: Mutex::new(QueryCache::default()),
+            query_cache: Arc::new(Mutex::new(QueryCache::default())),
             query_secret,
             searched: AtomicBool::new(false),
             _worker: worker,
@@ -664,6 +776,37 @@ impl Engine {
     }
 
     fn query_vector(&self, query: &str) -> Option<(Vec<f32>, String)> {
+        match self.question(query)? {
+            Question::Known(vector, model_id) => Some((vector, model_id)),
+            Question::Open(job) => {
+                let missed = self
+                    .query_cache
+                    .lock()
+                    .is_ok_and(|cache| cache.just_missed(&job.key));
+                if missed {
+                    return None;
+                }
+                let model_id = job.model_id.clone();
+                job.read().map(|vector| (vector, model_id))
+            }
+        }
+    }
+
+    /// The reading of a search's question, to run without the engine's lock before the search
+    /// (and before [`Engine::rerank_job`]). `None` when its vector is known or there is no search
+    /// by meaning. A `patient` one waits longer while the model reads transcripts.
+    pub fn question_job(&self, request: &SearchQuery, patient: bool) -> Option<QuestionJob> {
+        let query = request.query.trim();
+        if query.is_empty() {
+            return None;
+        }
+        match self.question(query)? {
+            Question::Known(..) => None,
+            Question::Open(job) => Some(QuestionJob { patient, ..job }),
+        }
+    }
+
+    fn question(&self, query: &str) -> Option<Question> {
         let embedder = (self.shared.embedder)()?;
         let model_id = embedder.model_id();
         let usable = self
@@ -691,31 +834,36 @@ impl Engine {
             .ok()
             .and_then(|cache| cache.get(&key))
         {
-            return Some((hit, model_id));
+            return Some(Question::Known(hit, model_id));
         }
+        let save_now = self._worker.is_none();
         let stored = self
             .read()
             .ok()
             .and_then(|store| store.query_cache_get(&key).ok().flatten())
             .filter(|v| v.len() == embedder.dim());
-        let vector = match stored {
-            Some(vector) => vector,
-            None => embedder.embed_query(query).ok()?,
+        let Some(vector) = stored else {
+            return Some(Question::Open(QuestionJob {
+                embedder,
+                model_id,
+                query: query.to_string(),
+                key,
+                patient: false,
+                cache: Arc::clone(&self.query_cache),
+                shared: Arc::clone(&self.shared),
+                save_now,
+            }));
         };
-        // Saved after the search, by the worker: a search never waits for the disk. A vector
-        // that was read back is saved again, which marks it as used.
-        self.shared.save_query_vector_later(QueryVector {
-            key: key.clone(),
-            model_id: model_id.clone(),
-            vector: vector.clone(),
-        });
-        if self._worker.is_none() {
-            self.shared.save_query_vectors();
-        }
-        if let Ok(mut cache) = self.query_cache.lock() {
-            cache.put(key, vector.clone());
-        }
-        Some((vector, model_id))
+        // Saved again, which marks it as used.
+        keep_question(
+            &self.shared,
+            &self.query_cache,
+            key,
+            model_id.clone(),
+            vector.clone(),
+            save_now,
+        );
+        Some(Question::Known(vector, model_id))
     }
 
     /// Forget cached query vectors (plan 3.7: on import, delete, re-embed and model change).
@@ -956,7 +1104,7 @@ impl Engine {
     /// two cannot drift.
     pub(crate) fn retrieve(&self, request: &SearchQuery) -> Result<Retrieved, String> {
         let query = request.query.trim();
-        let (filter, language, terms, bm25, keyword_partial) = {
+        let (filter, language, terms, mut bm25, mut keyword_partial) = {
             let store = self.read()?;
             let filter = self.resolve_filter(&store, request)?;
             let languages = store.query_languages(query)?;
@@ -996,6 +1144,16 @@ impl Engine {
         let mode = if query_vec.is_some() {
             self.search_mode()
         } else {
+            // Words are all there is. A list cut short on a busy PC is read again with the time
+            // the first search gets, or the passage that holds the words can be missing.
+            if keyword_partial {
+                (bm25, keyword_partial) = self.read()?.search_fts_terms(
+                    &terms,
+                    &filter,
+                    LIST_DEPTH,
+                    msd_index::FTS_FIRST_DEADLINE,
+                )?;
+            }
             "keyword_only"
         };
 
@@ -1182,7 +1340,13 @@ impl Engine {
         // Per-hit floor.
         let kept: Vec<Candidate> = candidates
             .into_iter()
-            .filter(|c| keep_hit(c.cos, c.coverage, passages, &floor))
+            .filter(|c| {
+                if query_vec.is_some() {
+                    keep_hit(c.cos, c.coverage, passages, &floor)
+                } else {
+                    keep_word_hit(c.coverage, &floor)
+                }
+            })
             .collect();
         let confidence = if kept.is_empty() {
             Confidence::None
@@ -1932,6 +2096,139 @@ mod tests {
             ..Default::default()
         };
         assert!(engine.rerank_job(&nothing).is_none());
+    }
+
+    /// A search model that is busy reading transcripts: it gets to a question only when that
+    /// waits patiently, if at all.
+    struct BusyEmbedder {
+        words: Arc<WordHashEmbedder>,
+        quick: AtomicUsize,
+        patient: AtomicUsize,
+        patient_takes: Option<Duration>,
+    }
+
+    impl Embedder for BusyEmbedder {
+        fn model_id(&self) -> String {
+            self.words.model_id()
+        }
+        fn dim(&self) -> usize {
+            self.words.dim()
+        }
+        fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+            self.words.embed_documents(texts)
+        }
+        fn embed_query(&self, _: &str) -> Result<Vec<f32>, String> {
+            self.quick.fetch_add(1, Ordering::Relaxed);
+            Err("busy".into())
+        }
+        fn embed_query_patiently(&self, text: &str) -> Result<Vec<f32>, String> {
+            self.patient.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(self.patient_takes.ok_or("busy")?);
+            self.words.embed_query(text)
+        }
+    }
+
+    fn busy_engine(patient_takes: Option<Duration>) -> (Engine, Arc<BusyEmbedder>) {
+        let busy = Arc::new(BusyEmbedder {
+            words: WordHashEmbedder::new("m-busy"),
+            quick: AtomicUsize::new(0),
+            patient: AtomicUsize::new(0),
+            patient_takes,
+        });
+        let mut options = options_with(None);
+        let source = Arc::clone(&busy);
+        options.embedder = Arc::new(move || Some(source.clone() as Arc<dyn Embedder>));
+        options.reranker = Arc::new(|| Some(Arc::new(CountingReranker) as Arc<dyn Reranker>));
+        let mut engine = Engine::new_with(options).unwrap();
+        for (name, text) in [
+            ("a.txt", "Pricing starts at ten for small teams."),
+            ("b.txt", "The harbor is quiet in the winter."),
+        ] {
+            engine
+                .import_bytes(name, format!("[00:01] {text}\n").as_bytes())
+                .unwrap();
+        }
+        engine.embed_pending().unwrap();
+        (engine, busy)
+    }
+
+    /// Scores every passage the same.
+    struct CountingReranker;
+
+    impl Reranker for CountingReranker {
+        fn model_id(&self) -> String {
+            "same".into()
+        }
+        fn rerank(&self, _: &str, passages: &[String]) -> Result<Vec<f32>, String> {
+            Ok(vec![0.0; passages.len()])
+        }
+    }
+
+    #[test]
+    fn a_search_waits_once_for_a_busy_model_and_a_patient_one_gets_the_meaning() {
+        let (engine, busy) = busy_engine(Some(Duration::ZERO));
+        let request = SearchQuery {
+            query: "pricing for teams".into(),
+            ..Default::default()
+        };
+        let counts = || {
+            let (quick, patient) = (&busy.quick, &busy.patient);
+            (
+                quick.load(Ordering::Relaxed),
+                patient.load(Ordering::Relaxed),
+            )
+        };
+        engine.question_job(&request, false).expect("open").run();
+        assert_eq!(counts(), (1, 0));
+        // The reranker's candidates and the search itself both need the vector, and neither asks
+        // the busy model again.
+        engine.rerank_job(&request).expect("words found it").run();
+        let words = engine.search_with(&request).unwrap();
+        assert_eq!(words.search_mode, "keyword_only");
+        assert_eq!(words.results.len(), 1);
+        assert_eq!(counts(), (1, 0));
+        // The second reading of the same search is worth waiting for, right after the miss.
+        engine.question_job(&request, true).expect("open").run();
+        assert_eq!(engine.search_with(&request).unwrap().search_mode, "hybrid");
+        assert_eq!(counts(), (1, 1));
+        assert!(engine.question_job(&request, true).is_none(), "known now");
+        let blank = SearchQuery::default();
+        assert!(engine.question_job(&blank, true).is_none());
+    }
+
+    #[test]
+    fn a_question_for_the_answer_model_is_read_patiently_and_can_be_stopped() {
+        let (engine, busy) = busy_engine(Some(Duration::from_secs(4)));
+        let ask = || engine.answer_question_job("pricing for teams?", None);
+        let started = Instant::now();
+        assert!(!ask().expect("open").run_until(&|| true));
+        assert!(started.elapsed() < Duration::from_secs(3), "Stop waited");
+        // What was being read is kept for the next try.
+        let until = Instant::now() + Duration::from_secs(60);
+        while ask().is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let context = engine
+            .answer_context("pricing for teams?", None, None, None, "t2", false)
+            .unwrap();
+        assert_eq!(context.search_mode, "hybrid");
+        assert_eq!(busy.quick.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_search_by_words_alone_shows_weak_matches_and_calls_them_low() {
+        // Found on a real laptop: with the search model busy, "budget de départ 145 euros" found
+        // nothing although the talk says two of the words, because the cut that goes with a
+        // cosine was used without one.
+        let mut engine = Engine::new_with(options_with(None)).unwrap();
+        engine
+            .import_bytes("a.txt", b"[00:01] The harbor is quiet in the winter.\n")
+            .unwrap();
+        let weak = engine.search("harbor violin glacier");
+        assert_eq!(weak.search_mode, "keyword_only");
+        assert_eq!((weak.results.len(), weak.confidence.as_str()), (1, "low"));
+        let none = engine.search("harbor violin glacier pepper lantern");
+        assert_eq!((none.results.len(), none.confidence.as_str()), (0, "none"));
     }
 
     #[test]

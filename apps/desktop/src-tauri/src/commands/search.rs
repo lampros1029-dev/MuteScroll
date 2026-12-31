@@ -36,7 +36,13 @@ pub fn search_query(
             .lock()
             .map_err(|_| "Search is busy. Try again.".to_string())
     };
-    // The reranker reads without the lock, so the rest of the app goes on meanwhile.
+    // The models read without the lock, so the rest of the app goes on meanwhile. The first
+    // results on the screen (`rerank: false`) do not wait long for the question's vector; the
+    // second reading, which replaces them, does.
+    let question = lock()?.question_job(&request, request.rerank != Some(false));
+    if let Some(question) = question {
+        question.run();
+    }
     let job = lock()?.rerank_job(&request);
     if let Some(job) = job {
         job.run();

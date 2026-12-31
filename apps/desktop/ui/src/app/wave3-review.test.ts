@@ -88,7 +88,7 @@ describe("Repair outcomes in the UI language (UX3-06, UX3-12)", () => {
     expect(removedNames(removed, "el")).toBe(`${shellCatalogs.el.roleEmbed}, ${shellCatalogs.el.roleChat}`);
     expect(removedNames({ ok: true, detail: "embed,chat" }, "en")).toBe("Meaning search, Answer model · starter");
     const text = repairOutcomeText("repair_remove_models", removed, el, "el")?.text ?? "";
-    expect(text).toContain("Αναζήτηση νοήματος");
+    expect(text).toContain("Αναζήτηση βάσει νοήματος");
     expect(text).not.toMatch(/Meaning search|Answer model/);
   });
 

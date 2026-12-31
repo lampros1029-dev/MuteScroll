@@ -474,7 +474,7 @@ mod tests {
             theme: Some("neon".into()),
             ..Default::default()
         })
-        .contains("Σκούρο"));
+        .contains("Σκοτεινό"));
         let greek = AppSettings {
             language: "el".into(),
             ..AppSettings::default()

@@ -15,7 +15,9 @@ pub fn probe_now() -> SystemProbe {
     // Before that, the same rule the runtime uses, compiled-in and signed GPU denylists included.
     let choice = msd_runtime::tier_choice().unwrap_or_else(|| {
         let history = tier::load_history(root);
-        tier::choose_tier_by(&hw, &history, false, &msd_runtime::gpu_denied).0
+        // An old processor runs answers only when the person asked for the answer model.
+        let asked = manager().is_ready(STARTER_ID);
+        tier::choose_tier_by(&hw, &history, asked, &msd_runtime::gpu_denied).0
     });
     let runtime = msd_runtime::status();
     let chat_device = match runtime.chat_device.as_str() {
@@ -48,6 +50,7 @@ pub fn probe_now() -> SystemProbe {
         runtime_ready: components.is_ready(RUNTIME_ID),
         embed_ready: components.is_ready(EMBED_ID),
         answers_ready: components.is_ready(STARTER_ID),
+        answers_possible: tier::answers_possible(&hw),
     }
 }
 

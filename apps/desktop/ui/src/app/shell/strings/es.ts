@@ -55,6 +55,8 @@ export const es: ShellStrings = {
   obSearchAfter: "Ya puedes buscar; la búsqueda por significado funcionará tras una descarga de {size}.",
   obAllReady: "La búsqueda y las respuestas están listas en este PC.",
   obSlowPc: "Las respuestas serían lentas en este PC, por eso se recomienda «Solo búsqueda».",
+  obSmallPc:
+    "Este PC tiene menos de 6 GB de memoria, así que aquí solo funciona la búsqueda. Un asistente conectado puede responder a partir de tus transcripciones.",
   obCpuOnly: "Las respuestas usan el procesador de este PC.",
   obFreeSpace: "{drive} {size} libres",
   obNotEnoughSpace: "No hay suficiente espacio en {drive} para esta instalación ({size}). Elige una instalación más pequeña o mueve los componentes a otra unidad más tarde.",
@@ -118,6 +120,8 @@ export const es: ShellStrings = {
   homeChatbotReady: "Las respuestas están listas.",
   homeChatbotGettingReady: "Las respuestas se están preparando · {pct}\u00A0%. Ya puedes buscar.",
   homeChatbotNeedsDownload: "Las respuestas necesitan una descarga. Ya puedes buscar.",
+  homeChatbotSmallPc:
+    "Las respuestas necesitan al menos 6 GB de memoria, así que en este PC solo funciona la búsqueda. Un asistente conectado puede responder a partir de tus transcripciones.",
   homeChatbotPaused: "La descarga del modelo de respuestas está en pausa. Ya puedes buscar.",
   homeChatbotMetered: "La descarga del modelo de respuestas espera tu permiso en esta conexión de uso medido. Ya puedes buscar.",
   homeChatbotVerifying: "Las respuestas se están preparando · verificando el archivo descargado. Ya puedes buscar.",
@@ -177,6 +181,7 @@ export const es: ShellStrings = {
   stReady: "Listo",
   stPaused: "En pausa",
   stWaiting: "Esperando conexión a internet",
+  stPcTooSmall: "Sin usar: este PC tiene poca memoria",
   stFailed: "Error",
   stFailedReason: "Error: {reason}",
   stOfflineMode: "En espera · modo sin conexión activado",

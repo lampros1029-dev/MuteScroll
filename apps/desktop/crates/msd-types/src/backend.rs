@@ -35,6 +35,11 @@ pub trait Embedder: Send + Sync {
     fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String>;
     /// Embed one search query. Implementations add the model's query prompt prefix.
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, String>;
+    /// The same for a question that is worth waiting for (an answer, an assistant, the second
+    /// reading of a search whose first results are on the screen already).
+    fn embed_query_patiently(&self, text: &str) -> Result<Vec<f32>, String> {
+        self.embed_query(text)
+    }
 }
 
 /// Optional cross-encoder reranker. Returns one relevance score per passage, same order.

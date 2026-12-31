@@ -48,7 +48,7 @@ export const copyDe: Copy = {
   askLabel: "Frag etwas zu deinen Transkripten",
   askAction: "Fragen",
   askStop: "Stopp",
-  askEnter: "Enter sendet die Frage. Shift+Enter fügt eine Zeile ein.",
+  askEnter: "Enter sendet die Frage. Umschalt+Enter fügt eine Zeile ein.",
   askHistory: "Letzte Fragen",
   askExport: "Diesen Chat exportieren",
   askExported: "Der exportierte Chat liegt auf diesem PC bereit.",
@@ -530,6 +530,8 @@ export const copyDe: Copy = {
   k_repair_installer_failed: "Das Installationsprogramm der früheren Version ist nicht gestartet. Lade es von der Versionsseite herunter.",
   k_runtime_low_memory: "Nicht genug freier Arbeitsspeicher, um das Antwortmodell zu laden. Schließe ein paar Apps und versuch es noch einmal. Die Suche funktioniert weiter.",
   k_runtime_crashed: "Antworten wurden nach mehreren Abstürzen angehalten. Starte MuteScroll Desktop neu. Suche und Assistenten funktionieren weiter.",
+  k_runtime_search_crashed:
+    "Die Bedeutungssuche wurde nach mehreren Abstürzen angehalten. In etwa 10 Minuten wird sie erneut versucht. Die Stichwortsuche funktioniert weiter.",
   k_runtime_blocked: "Die Windows-Sicherheit oder dein Virenschutz hat die Antwort-Engine blockiert. Lass MuteScroll Desktop dort zu (stell es wieder her, falls es in Quarantäne ist) und starte die App dann neu. Suche und Assistenten funktionieren weiter.",
   k_runtime_missing_dll: "Der Antwort-Engine fehlt eine Datei, die sie braucht. Installiere MuteScroll Desktop neu oder installiere das Microsoft Visual C++ Redistributable (x64). Die Suche funktioniert weiter.",
   k_runtime_missing_vc_runtime: "Die Antwort-Engine braucht die Microsoft Visual C++ Runtime. Installiere MuteScroll Desktop neu (das Installationsprogramm enthält sie) oder installiere das Microsoft Visual C++ Redistributable (x64) von der Downloadseite von Microsoft. Starte die App dann neu. Die Suche funktioniert weiter.",

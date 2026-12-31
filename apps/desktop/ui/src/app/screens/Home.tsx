@@ -41,6 +41,9 @@ export function chatbotReadiness(summary: PanelSummary, hasRows: boolean, s: She
   if (!hasRows) {
     return null;
   }
+  if (!summary.answersPossible) {
+    return { status: "info", title: s.homeChatbotSmallPc };
+  }
   if (summary.chatReady) {
     return { status: "success", title: s.homeChatbotReady };
   }
@@ -110,7 +113,7 @@ export function Home({ onAdd, onSearch, onAsk, onConnect, onComponents, onOpen, 
           status={readiness.status}
           title={readiness.title}
           endContent={
-            !summary.chatReady && onComponents ? (
+            !summary.chatReady && summary.answersPossible && onComponents ? (
               <Button label={s.homeShowDownloads} variant="secondary" onClick={onComponents} />
             ) : undefined
           }

@@ -115,6 +115,8 @@ fn a_search_does_not_wait_for_a_slow_pc_to_read_new_transcripts() {
             "a search waited {waited:?}"
         );
     }
+    // A question worth waiting for gets its turn between two passages.
+    assert!(embedder.embed_query_patiently("worth it").is_ok());
     assert_eq!(reader.join().unwrap().unwrap().len(), 24);
     // Giving up on a question is no reason to start the server again.
     assert_eq!(server.ensure_running().unwrap().generation, generation);

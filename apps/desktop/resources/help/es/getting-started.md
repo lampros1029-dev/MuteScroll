@@ -7,7 +7,7 @@ MuteScroll Desktop responde a preguntas sobre las transcripciones de este PC. Ca
 3. La búsqueda encuentra el momento en que se dijo una palabra. Los resultados muestran la marca de tiempo.
 4. Haz una pregunta. Las líneas citadas se abren en ese segundo.
 
-La búsqueda funciona en cuanto añades transcripciones. Las respuestas esperan a que el modelo de respuestas esté listo en este PC. Puedes buscar mientras se descarga.
+La búsqueda funciona en cuanto añades transcripciones. Las respuestas esperan a que el modelo de respuestas esté listo en este PC y necesitan al menos 6 GB de memoria. Puedes buscar mientras se descarga.
 
 Tus transcripciones se quedan en este PC, salvo que conectes un asistente. La app es gratis para uso no comercial. El nombre MuteScroll pertenece a MuteScroll.
 

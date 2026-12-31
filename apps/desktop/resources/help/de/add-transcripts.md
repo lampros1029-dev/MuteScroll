@@ -14,6 +14,6 @@ Bei einem kostenlosen TXT-Export kann der Dateiname als Titel dienen. Den Titel 
 
 Die Website speichert Transkripte 7 Tage lang. Importiere sie hier, um eine Kopie auf diesem PC zu behalten. Für den Dateiimport brauchst du kein Konto. Die Kopie in der App bleibt auf diesem PC.
 
-Sobald du eigene Transkripte hinzugefügt hast, kann die Beispielbibliothek aus „Frag meine Transkripte“ wegfallen. Du kannst sie löschen, wenn du sie nicht mehr brauchst.
+Sobald du eigene Transkripte hinzugefügt hast, kommt „Frag meine Transkripte“ ohne die Beispielbibliothek aus. Du kannst sie löschen, wenn du sie nicht mehr brauchst.
 
 Für weitere Transkripte nutze einen öffentlichen Videolink auf mutescroll.xyz, lade dann den Export herunter und zieh ihn hierher.

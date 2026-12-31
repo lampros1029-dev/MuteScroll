@@ -5,7 +5,7 @@ use super::Texts;
 
 pub static TEXTS: Texts = Texts {
     // While an answer is made
-    reading: "Lendo {count} trechos",
+    reading: "Lendo trechos: {count}",
     still_reading: "Ainda lendo as fontes neste PC",
     loading_model: "Iniciando o modelo de respostas. A primeira resposta demora mais.",
     queued: "Aguardando o fim da resposta anterior.",
@@ -40,7 +40,7 @@ pub static TEXTS: Texts = Texts {
     check_number_wording: "A resposta diz “{said}”, mas as linhas citadas dizem “{quoted}”. Confira as palavras ao lado do número.",
     check_sentence: "Esta frase não está no trecho que ela cita: “{quoted}”. Confira as linhas citadas.",
     check_unsupported: "Nenhum trecho citado confirma isso; confira as linhas abaixo.",
-    check_language: "Esta resposta não está em português. Peça para responder novamente em português.",
+    check_language: "Esta resposta não está em português. Pergunte novamente e peça a resposta em português.",
     // Import and library operations
     import_reasons: &[
         ("unreadable", "Não foi possível abrir ou ler o arquivo."),
@@ -83,7 +83,7 @@ pub static TEXTS: Texts = Texts {
     transcripts_filter: "Transcrições do MuteScroll",
     // Settings
     language_unknown: "Esse idioma não está disponível.",
-    theme_unknown: "O tema deve ser Sistema, Claro ou Escuro.",
+    theme_unknown: "O tema deve ser “Igual ao Windows”, “Claro” ou “Escuro”.",
     model_unknown: "Esse modelo não está disponível.",
     proxy_mode_unknown: "O proxy deve ser Sistema, Nenhum ou Manual.",
     speed_limit_low: "O limite de download deve ser de pelo menos 64 KB/s.",

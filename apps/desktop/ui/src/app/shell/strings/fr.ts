@@ -60,6 +60,8 @@ export const fr: ShellStrings = {
     "La recherche fonctionne déjà ; la recherche par le sens viendra après un téléchargement de {size}.",
   obAllReady: "La recherche et les réponses sont disponibles sur ce PC.",
   obSlowPc: "Les réponses seraient lentes sur ce PC : « Recherche seule » est donc recommandée.",
+  obSmallPc:
+    "Ce PC a moins de 6 Go de mémoire : seule la recherche fonctionne ici. Un assistant connecté peut répondre à partir de vos transcriptions.",
   obCpuOnly: "Les réponses utilisent le processeur de ce PC.",
   obFreeSpace: "{drive} {size} d'espace libre",
   obNotEnoughSpace:
@@ -132,6 +134,8 @@ export const fr: ShellStrings = {
   homeChatbotReady: "Les réponses sont disponibles.",
   homeChatbotGettingReady: "Préparation des réponses · {pct} %. Vous pouvez déjà faire des recherches.",
   homeChatbotNeedsDownload: "Les réponses nécessitent un téléchargement. La recherche fonctionne déjà.",
+  homeChatbotSmallPc:
+    "Les réponses demandent au moins 6 Go de mémoire : sur ce PC, seule la recherche fonctionne. Un assistant connecté peut répondre à partir de vos transcriptions.",
   homeChatbotPaused: "Le téléchargement du modèle d'IA est en pause. La recherche fonctionne déjà.",
   homeChatbotMetered:
     "Les réponses attendent votre accord pour un téléchargement sur cette connexion limitée. La recherche fonctionne déjà.",
@@ -197,6 +201,7 @@ export const fr: ShellStrings = {
   stReady: "Prêt",
   stPaused: "En pause",
   stWaiting: "En attente d'Internet",
+  stPcTooSmall: "Non utilisé : mémoire insuffisante sur ce PC",
   stFailed: "Échec",
   stFailedReason: "Échec : {reason}",
   stOfflineMode: "En attente · mode hors ligne activé",
@@ -236,7 +241,7 @@ export const fr: ShellStrings = {
   rtIo: "Le moteur de réponse n'a pas pu démarrer sur ce PC.",
   rtDownloading: "Le moteur de réponse est encore en cours de téléchargement.",
   rtDamaged:
-    "Certains fichiers du moteur de réponse sont endommagés. Ouvrez « Composants » et choisissez « Réparation ».",
+    "Certains fichiers du moteur de réponse sont endommagés. Ouvrez « Composants » et téléchargez de nouveau le moteur de réponse.",
   splashChecking: "Vérification de ce PC",
   splashProblem: "Quelque chose doit être réparé sur ce PC. Vos bibliothèques sont intactes.",
   splashRepair: "Ouvrir la réparation",

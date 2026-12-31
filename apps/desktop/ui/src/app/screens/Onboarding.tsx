@@ -324,7 +324,9 @@ export function Onboarding({ onDone }: OnboardingProps) {
     void invokeCommand("settings_set", { onboarding_step: step }).catch(() => undefined);
   }, [step]);
 
-  const effectiveChoice: SetupChoice = choice ?? (probe ? defaultChoice(probe) : "recommended");
+  // A choice made before the app knew that this PC cannot run answers does not count.
+  const effectiveChoice: SetupChoice =
+    probe && !probe.answersPossible ? "search" : (choice ?? (probe ? defaultChoice(probe) : "recommended"));
   const plans = useMemo(() => setupPlans(rows), [rows]);
   const card = probe ? hardwareCard(probe, rows, effectiveChoice, s, language) : null;
 
@@ -416,33 +418,36 @@ export function Onboarding({ onDone }: OnboardingProps) {
                           {card.freeLine}
                         </Text>
                       ) : null}
-                      <HStack gap={4} wrap="wrap">
-                        <Link isStandalone onClick={() => setChanging((open) => !open)}>
-                          {s.obChange}
-                        </Link>
-                        {plans.smaller.bytes > 0 && plans.smaller.bytes < plans.recommended.bytes ? (
-                          <Link
-                            isStandalone
-                            onClick={() => {
-                              setChoice("smaller");
-                              setChanging(true);
-                            }}
-                          >
-                            {fill(s.obSetupSmaller, { size: sizeOf(plans.smaller.bytes) })}
+                      {/* A PC with too little memory has one setup, so there is nothing to change. */}
+                      {probe?.answersPossible ? (
+                        <HStack gap={4} wrap="wrap">
+                          <Link isStandalone onClick={() => setChanging((open) => !open)}>
+                            {s.obChange}
                           </Link>
-                        ) : null}
-                        {plans.search.bytes > 0 && plans.search.bytes < plans.smaller.bytes ? (
-                          <Link
-                            isStandalone
-                            onClick={() => {
-                              setChoice("search");
-                              setChanging(true);
-                            }}
-                          >
-                            {fill(s.obSetupSearch, { size: sizeOf(plans.search.bytes) })}
-                          </Link>
-                        ) : null}
-                      </HStack>
+                          {plans.smaller.bytes > 0 && plans.smaller.bytes < plans.recommended.bytes ? (
+                            <Link
+                              isStandalone
+                              onClick={() => {
+                                setChoice("smaller");
+                                setChanging(true);
+                              }}
+                            >
+                              {fill(s.obSetupSmaller, { size: sizeOf(plans.smaller.bytes) })}
+                            </Link>
+                          ) : null}
+                          {plans.search.bytes > 0 && plans.search.bytes < plans.smaller.bytes ? (
+                            <Link
+                              isStandalone
+                              onClick={() => {
+                                setChoice("search");
+                                setChanging(true);
+                              }}
+                            >
+                              {fill(s.obSetupSearch, { size: sizeOf(plans.search.bytes) })}
+                            </Link>
+                          ) : null}
+                        </HStack>
+                      ) : null}
                     </VStack>
                   ) : (
                     <VStack gap={2}>
@@ -452,7 +457,7 @@ export function Onboarding({ onDone }: OnboardingProps) {
                     </VStack>
                   )}
                 </Card>
-                {changing ? (
+                {changing && probe?.answersPossible ? (
                   <RadioList
                     label={s.obSetupLabel}
                     value={effectiveChoice}

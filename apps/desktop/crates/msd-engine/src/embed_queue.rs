@@ -99,15 +99,21 @@ impl Signal {
         self.cv.notify_all();
     }
 
-    pub fn wait(&self, timeout: Duration) {
+    /// How often it was woken so far.
+    pub fn count(&self) -> u64 {
+        self.generation.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    /// Sleep until it is woken or `timeout` is over. `seen` is the [`Signal::count`] from before
+    /// the caller looked for work: a wake-up since then returns at once, so none is lost.
+    pub fn wait(&self, seen: u64, timeout: Duration) {
         let Ok(guard) = self.generation.lock() else {
             std::thread::sleep(timeout);
             return;
         };
-        let start = *guard;
         let _ = self
             .cv
-            .wait_timeout_while(guard, timeout, |generation| *generation == start);
+            .wait_timeout_while(guard, timeout, |generation| *generation == seen);
     }
 }
 
@@ -528,7 +534,11 @@ impl Shared {
         }
         let texts: Vec<String> = pending.iter().map(|chunk| chunk.text.clone()).collect();
         let started = Instant::now();
-        let vectors = embedder.embed_documents(&texts)?;
+        let vectors = embedder.embed_documents(&texts).inspect_err(|_| {
+            // Too much for this PC right now: less the next time, or the same passages could
+            // time out again and again.
+            self.batch.store((size / 2).max(1), Ordering::Relaxed);
+        })?;
         if texts.len() == size {
             let next = paced_batch(size, started.elapsed(), BATCH_TARGET, EMBED_BATCH);
             self.batch.store(next, Ordering::Relaxed);
@@ -660,19 +670,20 @@ fn worker_loop(weak: Weak<Shared>) {
         if shared.stop.load(Ordering::Relaxed) {
             return;
         }
+        let seen = shared.signal.count();
         shared.save_query_vectors();
         if !shared.warmed.load(Ordering::Relaxed) && started.elapsed() < WARM_WAIT {
-            wait(shared, Duration::from_millis(200));
+            wait(shared, seen, Duration::from_millis(200));
             continue;
         }
         if shared.paused.is_paused() {
             shared.set_state(EmbedState::Paused, None);
-            wait(shared, PAUSED_WAIT);
+            wait(shared, seen, PAUSED_WAIT);
             continue;
         }
         let Some(embedder) = (shared.embedder)() else {
             shared.set_state(EmbedState::WaitingForModel, None);
-            wait(shared, NO_MODEL_WAIT);
+            wait(shared, seen, NO_MODEL_WAIT);
             continue;
         };
         shared.set_state(EmbedState::Running, None);
@@ -681,21 +692,23 @@ fn worker_loop(weak: Weak<Shared>) {
                 shared.cleanup_old_vectors(&embedder.model_id());
                 shared.set_state(EmbedState::Idle, None);
                 drop(embedder);
-                wait(shared, IDLE_WAIT);
+                wait(shared, seen, IDLE_WAIT);
             }
             Ok(_) => continue,
             Err(err) => {
                 shared.set_state(EmbedState::Failed, Some(err));
                 drop(embedder);
-                wait(shared, FAILURE_BACKOFF);
+                // Not woken early by what came in meanwhile: the model has just failed.
+                let seen = shared.signal.count();
+                wait(shared, seen, FAILURE_BACKOFF);
             }
         }
     }
 }
 
 /// Sleep until woken or `timeout`; the strong reference ends with the wait.
-fn wait(shared: Arc<Shared>, timeout: Duration) {
-    shared.signal.wait(timeout);
+fn wait(shared: Arc<Shared>, seen: u64, timeout: Duration) {
+    shared.signal.wait(seen, timeout);
 }
 
 /// First queue version: counts only. Kept for callers.
@@ -779,11 +792,23 @@ mod tests {
     fn signal_wakes_a_waiter() {
         let signal = Arc::new(Signal::default());
         let other = signal.clone();
+        let seen = signal.count();
         let started = std::time::Instant::now();
-        let handle = std::thread::spawn(move || other.wait(Duration::from_secs(10)));
+        let handle = std::thread::spawn(move || other.wait(seen, Duration::from_secs(60)));
         std::thread::sleep(Duration::from_millis(50));
         signal.wake();
         handle.join().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_wake_up_before_the_wait_is_not_lost() {
+        // An import that ended between "nothing to do" and the sleep waited 5 s for its turn.
+        let signal = Signal::default();
+        let seen = signal.count();
+        signal.wake();
+        let started = std::time::Instant::now();
+        signal.wait(seen, Duration::from_secs(60));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 }

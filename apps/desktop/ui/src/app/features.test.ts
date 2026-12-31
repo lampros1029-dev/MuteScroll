@@ -393,4 +393,13 @@ describe("search refines its first results", () => {
     // The quick search failed or was slower: anything is better than nothing.
     expect(refineResults(null, better, true)).toBe(better);
   });
+
+  it("replaces results found by words alone with the ones found by meaning, without a reranker too", () => {
+    const words = { ...answer("none"), search_mode: "keyword_only" };
+    const meaning = answer("none");
+    expect(refineResults(words, meaning, false)).toBe(meaning);
+    expect(refineResults(words, meaning, true)).toBe(words);
+    expect(refineResults(words, { ...words }, false)).toBe(words);
+    expect(refineResults(meaning, { ...meaning }, false)).toBe(meaning);
+  });
 });

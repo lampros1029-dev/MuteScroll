@@ -4,7 +4,7 @@ use super::Texts;
 
 pub static TEXTS: Texts = Texts {
     // While an answer is made
-    reading: "Reading {count} passages",
+    reading: "Reading passages: {count}",
     still_reading: "Still reading the sources on this PC",
     loading_model: "Starting the answer model. The first answer takes longer.",
     queued: "Waiting for the previous answer to finish.",
@@ -70,7 +70,7 @@ pub static TEXTS: Texts = Texts {
         ("title_too_long", "Titles can be up to 200 characters."),
         ("choose_first", "Choose a library or transcript first."),
         ("merge_same", "Choose two different transcripts to merge."),
-        ("choose_files", "Drop the files on the window or choose them with Add files."),
+        ("choose_files", "Drop the files on the window, or use Choose files."),
         ("save_failed", "The change was not saved."),
         ("other", "That did not work. Try again."),
     ],

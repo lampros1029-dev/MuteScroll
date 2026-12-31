@@ -54,6 +54,8 @@ export type ErrorKind =
   | "source_failed"
   | "io"
   | "blocked"
+  /** An answer model on a PC with too little memory for one: it can only be removed. */
+  | "pc_too_small"
   | "other";
 
 const ERROR_KINDS: readonly ErrorKind[] = [
@@ -66,6 +68,7 @@ const ERROR_KINDS: readonly ErrorKind[] = [
   "source_failed",
   "io",
   "blocked",
+  "pc_too_small",
   "other",
 ];
 
@@ -287,6 +290,8 @@ export type PanelSummary = {
   anyWaiting: boolean;
   /** Rows held until the person says yes on a metered connection. */
   anyMetered: boolean;
+  /** False on a PC with too little memory for an answer model: search only, for good. */
+  answersPossible: boolean;
   /** False on a search-only PC: the answer model was never asked for. */
   answersAsked: boolean;
   /** The same as `busy` and `anyMetered`, for the files answers need (not the ranking model). */
@@ -307,9 +312,14 @@ export function isRankingOff(row: ComponentRow): boolean {
   return row.role === "rerank" && row.status === "failed" && row.errorKind === "blocked";
 }
 
+/** An answer model on a PC with too little memory to run it: only there to be removed. */
+export function isUnusable(row: ComponentRow): boolean {
+  return row.errorKind === "pc_too_small";
+}
+
 /** "Resume all" can do something for this row (a blocked file waits for an app update). */
 export function isResumable(row: ComponentRow): boolean {
-  return row.status === "paused" || (row.status === "failed" && row.errorKind !== "blocked");
+  return !isUnusable(row) && (row.status === "paused" || (row.status === "failed" && row.errorKind !== "blocked"));
 }
 
 /**
@@ -320,15 +330,17 @@ export function isResumable(row: ComponentRow): boolean {
 export function setupStarted(rows: ComponentRow[]): boolean {
   return rows.some(
     (row) =>
-      isBusy(row.status) ||
-      row.status === "paused" ||
-      (row.status === "failed" && row.role !== "rerank") ||
-      (row.status === "queued" && row.received > 0),
+      !isUnusable(row) &&
+      (isBusy(row.status) ||
+        row.status === "paused" ||
+        (row.status === "failed" && row.role !== "rerank") ||
+        (row.status === "queued" && row.received > 0)),
   );
 }
 
 /** Search and answers are ready; only the ranking model, which they work without, is not here. */
-export function readyWithoutRanking(rows: ComponentRow[]): boolean {
+export function readyWithoutRanking(all: ComponentRow[]): boolean {
+  const rows = all.filter((row) => !isUnusable(row));
   const missing = rows.filter((row) => row.status !== "ready");
   return (
     missing.length > 0 &&
@@ -341,7 +353,8 @@ export function readyWithoutRanking(rows: ComponentRow[]): boolean {
 }
 
 /** Header numbers for the download panel and the status footer. */
-export function summarize(rows: ComponentRow[]): PanelSummary {
+export function summarize(all: ComponentRow[]): PanelSummary {
+  const rows = all.filter((row) => !isUnusable(row));
   const offered = rows.filter((row) => !isRankingOff(row));
   // A search-only setup is not measured against the answer model nobody asked for. The answer
   // engine comes with the app, so on its own it does not mean that a setup began.
@@ -359,12 +372,13 @@ export function summarize(rows: ComponentRow[]): PanelSummary {
   const etaSecs =
     active && active.etaSecs !== null && speed && speed > 0 ? Math.round(remaining / speed) : null;
   const chat = rows.filter((row) => row.role === "chat");
+  const answersPossible = all.length === 0 || chat.length > 0;
   const chatRow = chat.find((row) => row.status === "ready") ?? chat[0] ?? null;
   const embed = rows.filter((row) => row.role === "embed");
   const runtime = rows.filter((row) => row.role === "runtime");
   const runtimeReady = runtime.length === 0 || runtime.some((row) => row.status === "ready");
   // Meaning search on its own way in says nothing about answers nobody asked for.
-  const answersAsked = !(chat.length > 0 && chat.every((row) => row.untouched));
+  const answersAsked = answersPossible && !(chat.length > 0 && chat.every((row) => row.untouched));
   const forAnswers = answersAsked ? rows.filter((row) => row.role !== "rerank") : [];
   const metered = (row: ComponentRow) => row.status === "waiting" && row.errorKind === "metered";
   return {
@@ -380,6 +394,7 @@ export function summarize(rows: ComponentRow[]): PanelSummary {
     anyPaused: rows.some((row) => row.status === "paused"),
     anyWaiting: rows.some((row) => row.status === "waiting"),
     anyMetered: rows.some(metered),
+    answersPossible,
     answersAsked,
     answersBusy: forAnswers.some((row) => isBusy(row.status)),
     answersMetered: forAnswers.some(metered),
@@ -449,6 +464,9 @@ export function rowDetails(row: ComponentRow, s: ShellStrings, language: UiLangu
 
 /** "Downloading 43% · 12.4 MB/s · 1 min 10 s left", "Paused", "Failed: reason". */
 export function statusText(row: ComponentRow, s: ShellStrings, language: UiLanguage): string {
+  if (row.errorKind === "pc_too_small") {
+    return s.stPcTooSmall;
+  }
   switch (row.status) {
     case "queued":
       return row.received > 0 ? s.stQueued : s.stNotDownloaded;
@@ -534,6 +552,9 @@ export type RowAction = "start" | "pause" | "resume" | "cancel" | "retry" | "mov
 
 /** Buttons shown on a row; the menu (verify, remove, folder, source) is separate. */
 export function rowActions(row: ComponentRow): RowAction[] {
+  if (row.errorKind === "pc_too_small") {
+    return [];
+  }
   switch (row.status) {
     case "queued":
       return row.received > 0 ? ["resume", "cancel"] : ["start"];
@@ -616,7 +637,7 @@ export function downloadMeter(rows: ComponentRow[], summary: PanelSummary, s: Sh
 
 /** A setup that has rows left to fetch, none of them moving or queued: everything waits on the person. */
 export function nothingMoving(rows: ComponentRow[]): boolean {
-  const left = rows.filter((row) => row.status !== "ready");
+  const left = rows.filter((row) => row.status !== "ready" && !isUnusable(row));
   return (
     left.length > 0 &&
     left.some((row) => row.status === "paused") &&

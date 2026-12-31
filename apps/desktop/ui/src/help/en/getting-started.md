@@ -7,7 +7,7 @@ MuteScroll Desktop asks questions about the transcripts on this PC. Every answer
 3. Search finds the moment a word was said. Results show the timestamp.
 4. Ask a question. Quoted lines open at that second.
 
-Search works as soon as transcripts are added. Answers wait until the answer model is ready on this PC. You can search while that download runs.
+Search works as soon as transcripts are added. Answers wait until the answer model is ready on this PC, and need at least 6 GB of memory. You can search while that download runs.
 
 Your transcripts stay on this PC unless you connect an assistant. The app is free for non-commercial use. The MuteScroll name stays with MuteScroll.
 

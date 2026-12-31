@@ -8,7 +8,7 @@ import { VStack } from "@astryxdesign/core/Stack";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import { invokeCommand } from "../../ipc/client";
 import { useComponents } from "../shell/components-store";
-import type { ComponentRow } from "../shell/components-model";
+import { isUnusable, type ComponentRow } from "../shell/components-model";
 import { fill, useShellStrings, type ShellStrings } from "../shell/strings";
 
 export type ModelOption = { value: string; label: string };
@@ -19,7 +19,7 @@ export type ModelOption = { value: string; label: string };
  * offered by id, with its model name (D11) and whether it is on this PC.
  */
 export function modelOptions(rows: ComponentRow[], s: ShellStrings): ModelOption[] {
-  const chat = rows.filter((row) => row.role === "chat");
+  const chat = rows.filter((row) => row.role === "chat" && !isUnusable(row));
   if (chat.length <= 1) {
     // Only answer models the manifest really lists: no "larger" until one ships.
     const starter = chat[0];
@@ -45,7 +45,7 @@ type AdvancedProps = {
 
 export function Advanced({ headingLevel = 1, isEmbedded = false }: AdvancedProps) {
   const s = useShellStrings();
-  const { rows } = useComponents();
+  const { rows, summary } = useComponents();
   const [model, setModel] = useState<string>("starter");
   const [saved, setSaved] = useState(false);
   const options = useMemo(() => modelOptions(rows, s), [rows, s]);
@@ -72,24 +72,28 @@ export function Advanced({ headingLevel = 1, isEmbedded = false }: AdvancedProps
           </Text>
         </>
       )}
-      <Selector
-        label={s.advModel}
-        description={s.advModelHint}
-        options={options}
-        value={value}
-        width="100%"
-        isDisabled={options.length < 2}
-        onChange={(next) => {
-          if (typeof next !== "string" || !next) {
-            return;
-          }
-          setModel(next);
-          setSaved(false);
-          void invokeCommand("settings_set", { model: next })
-            .then(() => setSaved(true))
-            .catch(() => undefined);
-        }}
-      />
+      {summary.answersPossible ? (
+        <Selector
+          label={s.advModel}
+          description={s.advModelHint}
+          options={options}
+          value={value}
+          width="100%"
+          isDisabled={options.length < 2}
+          onChange={(next) => {
+            if (typeof next !== "string" || !next) {
+              return;
+            }
+            setModel(next);
+            setSaved(false);
+            void invokeCommand("settings_set", { model: next })
+              .then(() => setSaved(true))
+              .catch(() => undefined);
+          }}
+        />
+      ) : (
+        <Text as="p">{s.homeChatbotSmallPc}</Text>
+      )}
       {saved ? (
         <Text type="supporting" color="secondary" aria-live="polite">
           {s.advSaved}

@@ -467,8 +467,20 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
     }
 
     let previous = history.last().map(|turn| turn.question.clone());
-    // The reranker reads first, without the lock, so the rest of the app goes on meanwhile.
+    // From here on the answer comes before the reading of new transcripts.
+    let _embed_pause = EmbedPause::for_engine(env.engine);
+    // The models read the question without the lock, so the rest of the app goes on meanwhile.
     if !summary {
+        let question_job = env
+            .engine
+            .lock()
+            .ok()
+            .and_then(|guard| guard.answer_question_job(&question, previous.as_deref()));
+        if let Some(job) = question_job {
+            if !job.run_until(&|| cancel.is_cancelled()) {
+                return stopped();
+            }
+        }
         let job = env.engine.lock().ok().and_then(|guard| {
             guard.answer_rerank_job(
                 &question,
@@ -579,7 +591,6 @@ pub fn run_ask(env: &AskEnv<'_>, args: AskArgs, sink: &dyn ChatSink) -> ChatDone
             let Some(_slot) = env.gate.enter(&request_id, &cancel, &mut on_queued) else {
                 return stopped();
             };
-            let _embed_pause = EmbedPause::for_engine(env.engine);
             let mut on_event = |event: Event<'_>| match event {
                 Event::Sources {
                     sources,

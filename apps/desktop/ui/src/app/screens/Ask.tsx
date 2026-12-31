@@ -79,10 +79,13 @@ export function answerReadiness(
   s: ShellStrings,
   offline: boolean,
 ): AnswerReadiness {
+  if (!summary.answersPossible) {
+    return { status: "info", title: s.homeChatbotSmallPc };
+  }
   if (summary.chatReady) {
     return { status: "info", title: s.homeChatbotStarting };
   }
-  if (offline) {
+  if (offline && summary.answersAsked) {
     return { status: "warning", title: s.homeChatbotOffline };
   }
   if (summary.chatStatus === "failed") {
@@ -721,7 +724,7 @@ export function Ask({ onOpen, initialLibrary = null, onComponents, onSearch }: A
           endContent={
             <HStack gap={2} wrap="wrap">
               {onSearch ? <Button label={s.homeSearchNow} variant="secondary" onClick={() => onSearch("")} /> : null}
-              {onComponents && !componentSummary.chatReady ? (
+              {onComponents && !componentSummary.chatReady && componentSummary.answersPossible ? (
                 <Button label={s.homeShowDownloads} variant="secondary" onClick={onComponents} />
               ) : null}
             </HStack>

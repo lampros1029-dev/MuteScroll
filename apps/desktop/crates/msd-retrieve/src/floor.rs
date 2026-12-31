@@ -201,6 +201,12 @@ pub fn keep_hit(cos: Option<f32>, coverage: f64, passages: usize, params: &Floor
     !(cos < least && coverage < 0.5)
 }
 
+/// The same when only words were searched: there is no cosine to speak for a passage that holds few
+/// of them, so a hit stays as long as it would be called "low" on its own.
+pub fn keep_word_hit(coverage: f64, params: &FloorParams) -> bool {
+    sigmoid(params.kw_cov * coverage + params.kw_bias) >= params.tau
+}
+
 /// Older helper: keyword confidence from hit count and coverage.
 pub fn confidence_for(hit_count: usize, top_coverage: f64) -> &'static str {
     if hit_count == 0 {
@@ -233,6 +239,22 @@ mod tests {
             foreign: false,
             passages: MOST_PASSAGES,
         }
+    }
+
+    #[test]
+    fn a_word_hit_stays_exactly_when_its_confidence_is_not_none() {
+        let params = FloorParams::default();
+        for step in 0..=100 {
+            let coverage = f64::from(step) / 100.0;
+            assert_eq!(
+                keep_word_hit(coverage, &params),
+                confidence(&kw(coverage), &params) != Confidence::None,
+                "{coverage}"
+            );
+        }
+        // One word of three is worth showing, one of four is not.
+        assert!(keep_word_hit(1.0 / 3.0, &params));
+        assert!(!keep_word_hit(0.25, &params));
     }
 
     #[test]

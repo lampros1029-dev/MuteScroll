@@ -11,7 +11,7 @@
 use msd_types::api::{AnswerContext, AnswerSource, Transcript};
 
 use crate::cite_hit::answer_source_from_passage;
-use crate::engine::{answer_request, AnswerScope, Engine, PassageWindow, RerankJob};
+use crate::engine::{answer_request, AnswerScope, Engine, PassageWindow, QuestionJob, RerankJob};
 
 /// Phase 1 flag kept for callers: local answers are on (they degrade when no model is ready).
 pub fn answers_enabled() -> bool {
@@ -80,6 +80,18 @@ impl Engine {
             shared_only,
         );
         self.retrieve_for_answer(question, &scope)
+    }
+
+    /// The reading of the question itself for [`Engine::answer_context`], to run without the
+    /// engine's lock before [`Engine::answer_rerank_job`]. It is a patient one: an answer that
+    /// goes by words alone can miss what the talks say in other words, or in another language.
+    pub fn answer_question_job(
+        &self,
+        question: &str,
+        previous_question: Option<&str>,
+    ) -> Option<QuestionJob> {
+        let scope = chat_scope(previous_question, None, None, "t2", false);
+        self.question_job(&answer_request(question, &scope), true)
     }
 
     /// The reranker's reading for [`Engine::answer_context`] with the same arguments, to run

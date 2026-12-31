@@ -56,6 +56,8 @@ export const en = {
   obSearchAfter: "Search works now; meaning search after a {size} download.",
   obAllReady: "Search and answers are ready on this PC.",
   obSlowPc: "Answers would be slow on this PC, so Search only is recommended.",
+  obSmallPc:
+    "This PC has less than 6 GB of memory, so it runs search only. An assistant you connect can still answer from your transcripts.",
   obCpuOnly: "Answers run on the processor of this PC.",
   obFreeSpace: "{drive} {size} free",
   obNotEnoughSpace:
@@ -124,6 +126,8 @@ export const en = {
   homeChatbotReady: "Answers are ready.",
   homeChatbotGettingReady: "Answers are getting ready · {pct}%. You can search now.",
   homeChatbotNeedsDownload: "Answers need a download. Search works now.",
+  homeChatbotSmallPc:
+    "Answers need at least 6 GB of memory, so this PC runs search only. An assistant you connect can still answer from your transcripts.",
   homeChatbotPaused: "The answer model download is paused. Search works now.",
   homeChatbotMetered: "Answers wait for your OK to download on this metered connection. Search works now.",
   homeChatbotVerifying: "Answers are getting ready · checking the downloaded file. You can search now.",
@@ -183,6 +187,7 @@ export const en = {
   stReady: "Ready",
   stPaused: "Paused",
   stWaiting: "Waiting for internet",
+  stPcTooSmall: "Not used: this PC has too little memory",
   stFailed: "Failed",
   stFailedReason: "Failed: {reason}",
   stOfflineMode: "Waiting · offline mode is on",

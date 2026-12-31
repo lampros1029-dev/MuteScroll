@@ -234,25 +234,85 @@ fn attach(app: &AppHandle) -> &'static Arc<Manager> {
     manager
 }
 
-/// The rows this PC can use. A search-only PC never runs the ranking model, so it is not offered
-/// there; a copy that is on the disk stays listed, so it can be removed.
-fn usable_rows(rows: Vec<ComponentState>, search_only: &dyn Fn() -> bool) -> Vec<ComponentState> {
-    let unused = |row: &ComponentState| {
-        row.role.as_deref() == Some("rerank") && row.received.unwrap_or(0) == 0 && search_only()
-    };
-    rows.into_iter().filter(|row| !unused(row)).collect()
+/// What this PC can run.
+#[derive(Clone, Copy, Debug, Default)]
+struct PcLimits {
+    /// Search only for now: no answers were asked for, or none are possible.
+    search_only: bool,
+    /// Too little memory for any answer model, whatever the person chooses.
+    no_answers: bool,
 }
 
-/// The PC's memory and processor decide this, so it is read once.
-fn search_only_pc() -> bool {
-    static SEARCH_ONLY: OnceLock<bool> = OnceLock::new();
-    *SEARCH_ONLY.get_or_init(|| crate::commands::system::probe_now().tier == "t0")
+/// The rows this PC can use. A search-only PC never runs the ranking model, and a PC with too
+/// little memory never runs an answer model, so they are not offered there. A copy that is on the
+/// disk stays listed, so it can be removed; an answer model says why it does not run.
+fn usable_rows(rows: Vec<ComponentState>, pc: &dyn Fn() -> PcLimits) -> Vec<ComponentState> {
+    let mut kept = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let unused = match row.role.as_deref() {
+            Some("rerank") => pc().search_only,
+            Some("chat") => pc().no_answers,
+            _ => false,
+        };
+        if unused && row.received.unwrap_or(0) == 0 {
+            continue;
+        }
+        if unused && row.role.as_deref() == Some("chat") {
+            row.error_kind = Some("pc_too_small".into());
+        }
+        kept.push(row);
+    }
+    kept
+}
+
+/// The rules of `msd_hw::tier`: the memory and the processor are read once, and whether an old
+/// processor was asked to answer shows on the disk.
+fn pc_limits() -> PcLimits {
+    static PC: OnceLock<(bool, bool)> = OnceLock::new();
+    let (possible, avx2) = *PC.get_or_init(|| {
+        let hw = msd_hw::probe();
+        (msd_hw::tier::answers_possible(&hw), hw.avx2)
+    });
+    PcLimits {
+        search_only: !possible || (!avx2 && !manager().is_ready(STARTER_ID)),
+        no_answers: !possible,
+    }
+}
+
+/// Whether this PC has the memory for an answer model at all.
+pub(crate) fn answers_possible() -> bool {
+    !pc_limits().no_answers
+}
+
+const PC_TOO_SMALL: &str = "This PC has too little memory for an answer model.";
+
+/// What "download everything" fetches: a leftover part of an answer model is not finished on a
+/// PC that can never run it.
+fn wanted(rows: Vec<ComponentState>, pc: &dyn Fn() -> PcLimits) -> Vec<String> {
+    usable_rows(rows, pc)
+        .into_iter()
+        .filter(|row| row.error_kind.as_deref() != Some("pc_too_small"))
+        .map(|row| row.id)
+        .collect()
+}
+
+/// Refuses the download of an answer model on a PC with too little memory for any.
+fn allowed(manager: &Manager, id: &str, pc: &dyn Fn() -> PcLimits) -> Result<(), String> {
+    let chat = || {
+        manager
+            .get(id)
+            .is_ok_and(|row| row.role.as_deref() == Some("chat"))
+    };
+    if pc().no_answers && chat() {
+        return Err(PC_TOO_SMALL.into());
+    }
+    Ok(())
 }
 
 /// The panel's rows: keyword search, then the components this PC can use.
 fn panel_rows(components: Vec<ComponentState>) -> Vec<ComponentState> {
     let mut rows = vec![search_row()];
-    rows.extend(usable_rows(components, &search_only_pc));
+    rows.extend(usable_rows(components, &pc_limits));
     mark_queue(&mut rows, &|id| manager().is_pending(id));
     rows
 }
@@ -307,10 +367,13 @@ pub fn components_start(app: AppHandle, id: Option<String>) -> Result<ComponentS
     manager.set_net(net_config());
     match id.filter(|s| !s.trim().is_empty()) {
         Some(id) if id == "search" => Ok(search_row()),
-        Some(id) => manager.start(&id),
+        Some(id) => {
+            allowed(manager, &id, &pc_limits)?;
+            manager.start(&id)
+        }
         None => {
-            for row in usable_rows(manager.list(), &search_only_pc) {
-                let _ = manager.start(&row.id);
+            for id in wanted(manager.list(), &pc_limits) {
+                let _ = manager.start(&id);
             }
             manager.get(STARTER_ID)
         }
@@ -340,6 +403,7 @@ pub fn components_resume(app: AppHandle, id: Option<String>) -> Result<Component
     }
     let manager = attach(&app);
     manager.set_net(net_config());
+    allowed(manager, &id, &pc_limits)?;
     manager.resume(&id)
 }
 
@@ -589,7 +653,11 @@ mod tests {
             ..search_row()
         };
         let ids = |rows: Vec<ComponentState>, search_only: bool| -> Vec<String> {
-            usable_rows(rows, &|| search_only)
+            let pc = PcLimits {
+                search_only,
+                no_answers: false,
+            };
+            usable_rows(rows, &|| pc)
                 .into_iter()
                 .map(|r| r.id)
                 .collect()
@@ -604,6 +672,46 @@ mod tests {
         );
         // A copy that is on the disk stays listed, so it can be removed.
         assert_eq!(ids(rows(9), true), vec!["embed", "rerank"]);
+    }
+
+    #[test]
+    fn a_pc_with_too_little_memory_is_not_offered_an_answer_model() {
+        let row = |id: &str, role: &str, received: u64| ComponentState {
+            id: id.into(),
+            role: Some(role.into()),
+            status: if received > 0 { "ready" } else { "queued" }.into(),
+            received: Some(received),
+            ..search_row()
+        };
+        let list = |no_answers: bool, received: u64| {
+            let pc = PcLimits {
+                search_only: true,
+                no_answers,
+            };
+            usable_rows(
+                vec![row("embed", "embed", 0), row("answers", "chat", received)],
+                &|| pc,
+            )
+        };
+        assert_eq!(list(true, 0).len(), 1, "1.3 GB that would never be used");
+        // An old processor may still be asked to answer, slowly.
+        assert_eq!(list(false, 0).len(), 2);
+        assert_eq!(list(false, 9)[1].error_kind, None);
+        // A copy that is on the disk can be removed, and says why it does not run.
+        assert_eq!(list(true, 9)[1].error_kind.as_deref(), Some("pc_too_small"));
+        // Nothing finishes a leftover part of it there.
+        let fetched = |no_answers: bool| {
+            let pc = PcLimits {
+                search_only: true,
+                no_answers,
+            };
+            wanted(
+                vec![row("embed", "embed", 0), row("answers", "chat", 9)],
+                &|| pc,
+            )
+        };
+        assert_eq!(fetched(true), vec!["embed"]);
+        assert_eq!(fetched(false), vec!["embed", "answers"]);
     }
 
     #[test]

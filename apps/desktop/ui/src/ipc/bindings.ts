@@ -584,6 +584,8 @@ export type SystemProbe = {
   runtime_ready: boolean;
   embed_ready: boolean;
   answers_ready: boolean;
+  /** False when this PC has too little memory for any answer model: search only. */
+  answers_possible: boolean;
 };
 
 export type RuntimeStatus = {

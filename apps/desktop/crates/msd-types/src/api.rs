@@ -578,6 +578,9 @@ pub struct SystemProbe {
     pub embed_ready: bool,
     #[serde(default)]
     pub answers_ready: bool,
+    /// False when this PC has too little memory for any answer model: search only.
+    #[serde(default)]
+    pub answers_possible: bool,
 }
 
 /// What the runtime is doing right now (from `msd_runtime::status()`).

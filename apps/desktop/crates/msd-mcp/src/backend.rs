@@ -120,6 +120,8 @@ pub struct AskOutcome {
 pub enum BackendError {
     /// The answer model is not ready (still downloading or not started).
     ModelUnavailable,
+    /// This PC has too little memory for any answer model.
+    AnswersNotPossible,
     /// The library is busy or failed to open; the message is shown to the user.
     Unavailable(String),
 }
@@ -128,6 +130,7 @@ impl BackendError {
     pub fn message(&self) -> String {
         match self {
             Self::ModelUnavailable => "The answer model in MuteScroll Desktop is not ready yet (it may still be downloading). Use search for passages until it finishes.".to_string(),
+            Self::AnswersNotPossible => "This PC has too little memory for the answer model, so MuteScroll Desktop only searches here. Use search, and answer from the passages it returns.".to_string(),
             Self::Unavailable(reason) => reason.clone(),
         }
     }

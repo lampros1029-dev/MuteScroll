@@ -7,7 +7,7 @@ MuteScroll Desktop répond à vos questions sur les transcriptions de ce PC. Cha
 3. La recherche retrouve le moment où un mot a été dit. Les résultats indiquent l'horodatage.
 4. Posez une question. Les lignes citées s'ouvrent à la bonne seconde.
 
-La recherche fonctionne dès que des transcriptions sont ajoutées. Les réponses sont possibles une fois le modèle d'IA prêt sur ce PC. Vous pouvez faire des recherches pendant ce téléchargement.
+La recherche fonctionne dès que des transcriptions sont ajoutées. Les réponses sont possibles une fois le modèle d'IA prêt sur ce PC, et demandent au moins 6 Go de mémoire. Vous pouvez faire des recherches pendant ce téléchargement.
 
 Vos transcriptions restent sur ce PC, sauf si vous connectez un assistant. L'application est gratuite pour un usage non commercial. Le nom MuteScroll reste la propriété de MuteScroll.
 
