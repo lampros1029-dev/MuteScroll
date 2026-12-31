@@ -30,9 +30,11 @@ means that the cited source opens at the line that holds the answer.
 | **Opens at the right line, now** | **66** | **23** |
 | Questions without an answer: refused | 16 of 18 | 8 of 8 |
 
-After the review fixes of 31 December the citations of the saved answers were worked out again: the
-same answers open at the right line as before the fixes. The app itself was not run through the
-questions again.
+The model words its answers a little differently every time, so these figures move by themselves.
+Asked three times each on 31 December, the app of this table opened 23, 19 and 23 of the 28 new
+questions at the right line, and the app after the review fixes 23, 22 and 21. The 74 practice
+questions, asked once more after the fixes: 65. The questions without an answer were refused as
+often as before (16 of 18 and 8 of 8). A difference of three or four in one run says nothing.
 
 The 18 of 28 is the honest figure for questions nobody had tuned on. The 23 comes after a change
 that those questions led to, so a new set is needed to confirm it.
