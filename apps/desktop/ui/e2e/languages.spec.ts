@@ -10,6 +10,9 @@ import { LANGUAGES, type Language } from "../src/languages";
  * nothing scrolls sideways, no control or label is cut, no `{placeholder}` is left, no English
  * text is left in another language, and `<html lang>` follows the choice.
  *
+ * Whether a text fits is measured on Windows only: the app runs there, in Segoe UI, and the wider
+ * font of another system cuts texts that fit. The other checks run everywhere.
+ *
  * One page is reused for the whole file. `MSD_LANG_SHOTS=<folder>` also saves a picture of each
  * stop at both sizes, for a person to look at.
  */
@@ -24,6 +27,7 @@ const nativeWindow = (
 const WIDE: Size = { width: 1280, height: 800 };
 const SIZES: Size[] = [WIDE, { width: nativeWindow.minWidth, height: nativeWindow.minHeight }];
 const SHOTS = process.env.MSD_LANG_SHOTS;
+const WINDOWS_FONTS = process.platform === "win32";
 
 test.describe.configure({ mode: "default" });
 
@@ -86,8 +90,9 @@ function englishOnly(language: Language): string[] {
 }
 
 /** Runs in the page: what a person would see as broken, as readable lines. */
-function inspect({ language, english }: { language: string; english: string[] }): string[] {
+function inspect({ language, english, fonts }: { language: string; english: string[]; fonts: boolean }): string[] {
   const found = new Set<string>();
+  const unfit = new Set<string>();
   const leaks = new Set(english);
   const root = document.scrollingElement ?? document.documentElement;
   const show = (text: string) => `"${text.trim().replace(/\s+/g, " ").slice(0, 90)}"`;
@@ -96,7 +101,7 @@ function inspect({ language, english }: { language: string; english: string[] })
     found.add(`html lang is "${document.documentElement.lang}"`);
   }
   if (root.scrollWidth - root.clientWidth > 1) {
-    found.add(`the page scrolls sideways by ${root.scrollWidth - root.clientWidth}px`);
+    unfit.add(`the page scrolls sideways by ${root.scrollWidth - root.clientWidth}px`);
   }
 
   /** Hidden, or there for screen readers only. */
@@ -124,9 +129,9 @@ function inspect({ language, english }: { language: string; english: string[] })
     const wide = element.scrollWidth - element.clientWidth;
     if (text.trim() && wide > 1 && element.clientWidth > 1) {
       if (style.overflowX === "auto" || style.overflowX === "scroll") {
-        found.add(`a part scrolls sideways by ${wide}px: ${show(text)}`);
+        unfit.add(`a part scrolls sideways by ${wide}px: ${show(text)}`);
       } else if (style.overflowX !== "visible" || style.textOverflow === "ellipsis") {
-        found.add(`cut by ${wide}px: ${show(text)}`);
+        unfit.add(`cut by ${wide}px: ${show(text)}`);
       }
     }
     // An ellipsis starts at the content box: text that only reaches into the padding (a table header)
@@ -137,12 +142,12 @@ function inspect({ language, english }: { language: string; english: string[] })
       const room = element.getBoundingClientRect().right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth);
       const over = inside.getBoundingClientRect().right - room;
       if (over > 0.1) {
-        found.add(`cut by ${over.toFixed(1)}px at its padding: ${show(text)}`);
+        unfit.add(`cut by ${over.toFixed(1)}px at its padding: ${show(text)}`);
       }
     }
     const lines = style.getPropertyValue("-webkit-line-clamp");
     if (text.trim() && lines && lines !== "none" && element.scrollHeight - element.clientHeight > 1) {
-      found.add(`cut after ${lines} line(s): ${show(text)}`);
+      unfit.add(`cut after ${lines} line(s): ${show(text)}`);
     }
   }
 
@@ -167,10 +172,10 @@ function inspect({ language, english }: { language: string; english: string[] })
     const box = range.getBoundingClientRect();
     const control = parent.closest(controls)?.getBoundingClientRect();
     if (control && (box.right > control.right + 1 || box.left < control.left - 1 || box.bottom > control.bottom + 2)) {
-      found.add(`runs out of its control: ${show(text)}`);
+      unfit.add(`runs out of its control: ${show(text)}`);
     }
     if (box.right > window.innerWidth + 1) {
-      found.add(`runs out of the window: ${show(text)}`);
+      unfit.add(`runs out of the window: ${show(text)}`);
     }
     // A word that starts on one line and ends on the next. Paths and addresses may break anywhere.
     if (range.getClientRects().length > 1 && !/[\\/]/.test(text)) {
@@ -181,7 +186,7 @@ function inspect({ language, english }: { language: string; english: string[] })
       };
       for (const word of text.matchAll(/[\p{L}\p{N}]{4,}/gu)) {
         if (lineOf(word.index) !== lineOf(word.index + word[0].length - 1)) {
-          found.add(`broken inside a word: ${show(word[0])}`);
+          unfit.add(`broken inside a word: ${show(word[0])}`);
         }
       }
     }
@@ -198,7 +203,7 @@ function inspect({ language, english }: { language: string; english: string[] })
       }
     }
   }
-  return [...found];
+  return fonts ? [...found, ...unfit] : [...found];
 }
 
 /** Matches a label by the text before its `{name}`; French writes no-break spaces inside « ». */
@@ -225,7 +230,7 @@ for (const { code, englishName } of LANGUAGES) {
           () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(null)))),
         );
         // Soft, so one run reports every screen of the language.
-        const problems = await page.evaluate(inspect, { language: code, english });
+        const problems = await page.evaluate(inspect, { language: code, english, fonts: WINDOWS_FONTS });
         expect.soft(problems, `${where} at ${size.width}x${size.height}`).toEqual([]);
         if (SHOTS) {
           mkdirSync(SHOTS, { recursive: true });
