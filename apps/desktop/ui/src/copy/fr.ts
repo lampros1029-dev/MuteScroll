@@ -52,13 +52,13 @@ export const copyFr: Copy = {
   askLabel: "Votre question sur vos transcriptions",
   askAction: "Demander",
   askStop: "Arrêter",
-  askEnter: "Enter envoie la question. Shift+Enter ajoute une ligne.",
+  askEnter: "Entrée envoie la question. Maj+Entrée ajoute une ligne.",
   askHistory: "Questions récentes",
   askExport: "Exporter cette conversation",
   askExported: "La conversation exportée est prête sur ce PC.",
   askClear: "Supprimer toutes les conversations",
   askClearTitle: "Supprimer toutes les conversations ?",
-  askClearBody: "Toutes les conversations enregistrées dans cette application seront supprimées. Vos transcriptions et vos profils de chat restent. Cette action est définitive. Les sauvegardes gardent leur copie.",
+  askClearBody: "Toutes les conversations enregistrées dans cette application seront supprimées. Vos transcriptions et vos profils de conversation restent. Cette action est définitive. Les sauvegardes gardent leur copie.",
   askRefusal: "Vos transcriptions n'en parlent pas.",
   askIdle: "Ajoutez des transcriptions, puis posez une question.",
   askReady: "Posez une question sur les transcriptions de ce PC.",
@@ -540,6 +540,8 @@ export const copyFr: Copy = {
     "Une nouvelle version existe. Elle arrivera sur ce PC à une prochaine étape du déploiement.",
   k_updateState_downloading: "Téléchargement de la version {version} en arrière-plan…",
   k_updateState_ready: "La version {version} est prête. Elle s'installera quand vous fermerez l'application.",
+  k_updateState_held:
+    "Vous avez quitté la version {version}, elle ne s'installe donc pas toute seule. Pour la récupérer, choisissez « Vérifier maintenant ».",
   k_updateState_installing: "Installation de la mise à jour…",
   k_updateState_error:
     "La vérification des mises à jour ne s'est pas terminée. Choisissez « Vérifier maintenant » pour réessayer.",
@@ -586,6 +588,8 @@ export const copyFr: Copy = {
     "Pas assez de mémoire libre pour charger le modèle d'IA. Fermez quelques applications et réessayez. La recherche continue de fonctionner.",
   k_runtime_crashed:
     "Les réponses se sont arrêtées après plusieurs plantages. Redémarrez MuteScroll Desktop. La recherche et les assistants continuent de fonctionner.",
+  k_runtime_search_crashed:
+    "La recherche par le sens s'est arrêtée après plusieurs plantages. Une nouvelle tentative aura lieu dans environ 10 minutes. La recherche par mots-clés continue de fonctionner.",
   k_runtime_blocked:
     "La sécurité Windows ou votre antivirus a bloqué le moteur de réponse. Autorisez-y MuteScroll Desktop (restaurez-le s'il a été mis en quarantaine), puis redémarrez l'application. La recherche et les assistants continuent de fonctionner.",
   k_runtime_missing_dll:
@@ -637,7 +641,7 @@ export const copyFr: Copy = {
     "Cette tâche est encore en cours : elle n'a pas encore de transcription. Exportez-la de nouveau quand elle sera terminée.",
   k_importReason_job_failed:
     "Cette tâche a échoué : elle n'a pas de transcription. Relancez-la sur mutescroll.xyz, puis exportez-la.",
-  k_importReason_damaged_archive: "Le fichier ou l'archive est endommagé. Exportez-le de nouveau.",
+  k_importReason_damaged_archive: "Ce fichier est endommagé. Exportez-le de nouveau.",
   k_importReason_passages_too_long:
     "Les passages sont trop longs pour une bonne recherche. Ajoutez des sauts de ligne ou des horodatages, ou collez plutôt le texte.",
   k_importReason_unknown_library: "Cette bibliothèque n'existe plus.",

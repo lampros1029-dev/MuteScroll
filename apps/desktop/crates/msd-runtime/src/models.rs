@@ -42,7 +42,7 @@ use crate::host;
 use crate::launch::{Device, ServerRole};
 use crate::rerank::LlamaReranker;
 use crate::startcheck::{self, StartCheck};
-use crate::supervisor::{MakeRoom, ManagedServer, ServerConfig, ServerStatus};
+use crate::supervisor::{MakeRoom, ManagedServer, ServerConfig};
 
 struct Runtime {
     data_root: PathBuf,
@@ -327,6 +327,8 @@ pub fn message_kind(message: &str) -> &'static str {
         "low_memory"
     } else if starts("Answers stopped after repeated crashes") {
         "crashed"
+    } else if starts("Search by meaning stopped after repeated crashes") {
+        "search_crashed"
     } else if starts("Windows blocked the answer engine") {
         "blocked"
     } else if starts("The answer engine is missing a Windows component") {
@@ -604,14 +606,27 @@ fn sleep_unless_stopped(rt: &Runtime, total: Duration) {
 
 fn run(rt: Arc<Runtime>) {
     let hw = msd_hw::probe();
-    let history = tier::load_history(&rt.data_root);
-    let (choice, next) = tier::choose_tier_by(&hw, &history, false, &gpu_denied);
-    let _ = tier::save_history(&rt.data_root, &next);
-    if let Ok(mut t) = rt.tier.lock() {
-        *t = Some(choice.clone());
-    }
+    let choose = |answers_asked: bool| {
+        let history = tier::load_history(&rt.data_root);
+        let (choice, next) = tier::choose_tier_by(&hw, &history, answers_asked, &gpu_denied);
+        // "Not asked for" says nothing about this PC, and saving it would make an old processor
+        // with a good graphics card lose its place on the card (the hysteresis reads this file).
+        if hw.avx2 || answers_asked {
+            let _ = tier::save_history(&rt.data_root, &next);
+        }
+        if let Ok(mut t) = rt.tier.lock() {
+            *t = Some(choice.clone());
+        }
+        choice
+    };
     let manifest = rt.manifest.clone();
     let layout = Layout::new(&rt.components_dir);
+    // Plan 4.3: a processor without AVX2 runs answers only for a person who asked for them, and
+    // on such a PC the answer model is there only when they did.
+    let mut answers_asked = manifest
+        .by_role(Role::Chat)
+        .is_some_and(|c| !msd_components::remote::is_blocked(&c.id) && quick_ready(c, &layout));
+    let mut choice = choose(answers_asked);
     let logs = paths::logs_dir(&rt.data_root);
     let mut embed_retry_at = Instant::now();
     let mut chat_retry_at = Instant::now();
@@ -686,6 +701,11 @@ fn run(rt: Arc<Runtime>) {
         let chat_c = manifest
             .by_role(Role::Chat)
             .filter(|c| !chat_blocked && quick_ready(c, &layout));
+        // The answer model came or went: on a processor without AVX2 that changes the tier.
+        if !hw.avx2 && chat_c.is_some() != answers_asked {
+            answers_asked = chat_c.is_some();
+            choice = choose(answers_asked);
+        }
         if exe.is_none() && runtime_check.failed.is_none() {
             set_message(&rt, Some(STILL_DOWNLOADING.into()));
         }
@@ -887,9 +907,6 @@ fn run(rt: Arc<Runtime>) {
                 history.force_cpu = true;
                 let _ = tier::save_history(&rt.data_root, &history);
                 forced_cpu_saved = true;
-            }
-            if matches!(server.status().0, ServerStatus::SearchOnly) {
-                set_message(&rt, server.status().2);
             }
         }
         sleep_unless_stopped(&rt, Duration::from_secs(5));
@@ -1257,6 +1274,10 @@ mod tests {
             (StartError::Io("x".into()).user_message(), "io"),
             (crate::supervisor::low_memory_text(), "low_memory"),
             (crate::supervisor::CRASHED.to_string(), "crashed"),
+            (
+                crate::supervisor::SEARCH_CRASHED.to_string(),
+                "search_crashed",
+            ),
             (STILL_DOWNLOADING.to_string(), "downloading"),
             (RUNTIME_DAMAGED.to_string(), "damaged"),
             (MISSING_VC_RUNTIME.to_string(), "missing_vc_runtime"),

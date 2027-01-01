@@ -3,10 +3,11 @@
 //! EmbeddingGemma-2 prompts (model card, retrieval): queries are sent as
 //! `task: search result | query: {query}` and documents as `title: {title | none} | text: {text}`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use msd_types::backend::Embedder;
+use msd_types::backend::{paced_batch, Embedder};
 
 use crate::http;
 use crate::supervisor::ManagedServer;
@@ -14,8 +15,19 @@ use crate::supervisor::ManagedServer;
 pub const QUERY_PREFIX: &str = "task: search result | query: ";
 pub const DOC_PREFIX_UNTITLED: &str = "title: none | text: ";
 
-/// Inputs per request.
+/// Inputs per request, at most.
 const BATCH: usize = 16;
+/// How long one request with documents may keep the server busy. The server works on one request
+/// at a time, so a search waits at least until the current one is done.
+const REQUEST_TARGET: Duration = Duration::from_millis(1500);
+/// Longest wait for a request with documents.
+const DOCUMENTS_WAIT: Duration = Duration::from_secs(180);
+/// Longest wait for a question's vector; without it the search goes by the words alone. Shorter
+/// while documents are read: a slow PC needs 12 s for one passage, and the question waits behind it.
+const QUERY_WAIT: Duration = Duration::from_secs(8);
+const QUERY_WAIT_BUSY: Duration = Duration::from_millis(2500);
+/// The same for [`Embedder::embed_query_patiently`]: time for that one passage and the question.
+const QUERY_WAIT_PATIENT: Duration = Duration::from_secs(20);
 /// Characters per input; the server runs a 2,048-token window (Greek costs about 1.7× English).
 const MAX_CHARS: usize = 3000;
 
@@ -41,6 +53,26 @@ pub struct LlamaEmbedder {
     server: Arc<ManagedServer>,
     model_id: String,
     dim: usize,
+    /// Documents in the next request (see [`paced_batch`]).
+    batch: AtomicUsize,
+    /// Calls of [`Self::embed_inputs`] that are running.
+    reading: AtomicUsize,
+}
+
+/// Counts a running call for as long as it lives.
+struct Reading<'a>(&'a AtomicUsize);
+
+impl<'a> Reading<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl LlamaEmbedder {
@@ -49,6 +81,8 @@ impl LlamaEmbedder {
             server,
             model_id: model_id.into(),
             dim,
+            batch: AtomicUsize::new(1),
+            reading: AtomicUsize::new(0),
         }
     }
 
@@ -65,35 +99,65 @@ impl LlamaEmbedder {
     }
 
     fn embed_inputs(&self, inputs: Vec<String>) -> Result<Vec<Vec<f32>>, String> {
+        let _reading = Reading::new(&self.reading);
+        // Loading the model is not part of how fast it reads.
+        self.server.ensure_running()?;
         let mut out = Vec::with_capacity(inputs.len());
-        for batch in inputs.chunks(BATCH) {
-            out.extend(self.request(batch)?);
+        while out.len() < inputs.len() {
+            let size = self.batch.load(Ordering::Relaxed).clamp(1, BATCH);
+            let batch = &inputs[out.len()..(out.len() + size).min(inputs.len())];
+            let started = Instant::now();
+            let read = self.request(batch, DOCUMENTS_WAIT, 2).inspect_err(|_| {
+                // Too much for this PC right now: less the next time.
+                self.batch.store((size / 2).max(1), Ordering::Relaxed);
+            })?;
+            out.extend(read);
+            // A short last request says nothing about how many would fit.
+            if batch.len() == size {
+                let next = paced_batch(size, started.elapsed(), REQUEST_TARGET, BATCH);
+                self.batch.store(next, Ordering::Relaxed);
+            }
         }
         Ok(out)
     }
 
-    fn request(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, String> {
+    /// `busy_wait`: how long the question may take while transcripts are read.
+    fn embed_question(&self, text: &str, busy_wait: Duration) -> Result<Vec<f32>, String> {
+        let wait = if self.reading.load(Ordering::Acquire) > 0 {
+            busy_wait
+        } else {
+            QUERY_WAIT
+        };
+        self.request(&[query_text(text)], wait, 1)?
+            .pop()
+            .ok_or_else(|| "no embedding returned".to_string())
+    }
+
+    fn request(
+        &self,
+        inputs: &[String],
+        wait: Duration,
+        tries: usize,
+    ) -> Result<Vec<Vec<f32>>, String> {
         let body = serde_json::json!({
             "input": inputs,
             "model": self.model_id,
             "encoding_format": "float",
         });
         let mut last = String::new();
-        for _ in 0..2 {
+        for _ in 0..tries {
             let ep = self.server.ensure_running()?;
-            match http::post_json(
-                ep.port,
-                &ep.api_key,
-                "/v1/embeddings",
-                &body,
-                Duration::from_secs(180),
-            ) {
+            match http::post_json(ep.port, &ep.api_key, "/v1/embeddings", &body, wait) {
                 Ok(value) => {
                     self.server.touch();
                     return parse_embeddings(&value, inputs.len(), self.dim);
                 }
                 Err(e) => {
-                    self.server.report_failure(ep.generation);
+                    // A question that gave up behind documents says nothing about the server: on
+                    // a slow PC its health check could be late too, and the work would be lost.
+                    if tries > 1 || self.reading.load(Ordering::Acquire) == 0 {
+                        self.server.report_failure(ep.generation);
+                    }
                     last = e;
                 }
             }
@@ -116,9 +180,11 @@ impl Embedder for LlamaEmbedder {
     }
 
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
-        self.request(&[query_text(text)])?
-            .pop()
-            .ok_or_else(|| "no embedding returned".to_string())
+        self.embed_question(text, QUERY_WAIT_BUSY)
+    }
+
+    fn embed_query_patiently(&self, text: &str) -> Result<Vec<f32>, String> {
+        self.embed_question(text, QUERY_WAIT_PATIENT)
     }
 }
 

@@ -501,6 +501,8 @@ export const copy = {
   k_updateState_not_yet: "A new version exists. It reaches this PC in a later step of the rollout.",
   k_updateState_downloading: "Downloading version {version} in the background…",
   k_updateState_ready: "Version {version} is ready. It installs when you close the app.",
+  k_updateState_held:
+    "You went back from version {version}, so it does not install by itself. To get it again, choose Check now.",
   k_updateState_installing: "Installing the update…",
   k_updateState_error: "The update check did not finish. Choose Check now to try again.",
   k_updateOff_unsigned_build: "This build has no update signing key yet, so it does not check for updates.",
@@ -535,6 +537,8 @@ export const copy = {
   k_repair_installer_failed: "The earlier version's installer did not start. Download it from the releases page.",
   k_runtime_low_memory: "Not enough free memory to load the answer model. Close some apps and try again. Search keeps working.",
   k_runtime_crashed: "Answers stopped after repeated crashes. Restart MuteScroll Desktop. Search and assistants keep working.",
+  k_runtime_search_crashed:
+    "Search by meaning stopped after repeated crashes. It is tried again in about 10 minutes. Search by words keeps working.",
   k_runtime_blocked:
     "Windows security or your antivirus blocked the answer engine. Allow MuteScroll Desktop there (restore it if it was quarantined), then restart the app. Search and assistants keep working.",
   k_runtime_missing_dll:

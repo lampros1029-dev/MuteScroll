@@ -44,7 +44,8 @@ test("paste import, then search finds the line and opens the reader at that seco
     .getByRole("textbox", { name: "Paste a transcript" })
     .fill("# Team call\n[00:05] Speaker 1: Hello everyone.\n[01:10] Speaker 2: Budget review comes next.");
   await page.getByRole("button", { name: "Add pasted text" }).click();
-  await expect(page.getByText("Added 1 · Updated 0 · Duplicate 0 · Rejected 0")).toBeVisible();
+  // The closed "Import finished" dialog holds the same line, out of sight.
+  await expect(page.getByText("Added 1 · Updated 0 · Duplicate 0 · Rejected 0").first()).toBeVisible();
   await expect(page.getByText("2 passages · ready to search").first()).toBeVisible();
 
   await nav(page, "Search");
@@ -82,7 +83,7 @@ test("Downloads scan asks first, then adds the found transcripts", async ({ page
   await page.getByRole("button", { name: "Look in Downloads" }).click();
   await expect(page.getByText("We found 2 MuteScroll transcripts in Downloads. Add them?")).toBeVisible();
   await page.getByRole("button", { name: "Add them" }).click();
-  await expect(page.getByText("Added 2 · Updated 0 · Duplicate 0 · Rejected 0")).toBeVisible();
+  await expect(page.getByText("Added 2 · Updated 0 · Duplicate 0 · Rejected 0").first()).toBeVisible();
 });
 
 test("search filters by library, shows search details, and offers to search all libraries", async ({ page }) => {

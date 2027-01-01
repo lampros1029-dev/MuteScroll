@@ -92,6 +92,39 @@ fn embedder_round_trip_and_key_redaction() {
 }
 
 #[test]
+fn a_search_does_not_wait_for_a_slow_pc_to_read_new_transcripts() {
+    let dir = scratch("slowembed");
+    let config = config(&dir, ServerRole::Embed, "slowembed.gguf", Device::Cpu);
+    let server = ManagedServer::new(config);
+    let embedder = Arc::new(LlamaEmbedder::new(Arc::clone(&server), "fake-embed-1", 8));
+    let generation = server.ensure_running().unwrap().generation;
+    let reader = {
+        let embedder = Arc::clone(&embedder);
+        std::thread::spawn(move || {
+            let docs: Vec<String> = (0..24).map(|i| format!("passage {i}")).collect();
+            embedder.embed_documents(&docs)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(1500));
+    for i in 0..3 {
+        let asked = Instant::now();
+        let _ = embedder.embed_query(&format!("question {i}"));
+        let waited = asked.elapsed();
+        assert!(
+            waited < Duration::from_secs(4),
+            "a search waited {waited:?}"
+        );
+    }
+    // A question worth waiting for gets its turn between two passages.
+    assert!(embedder.embed_query_patiently("worth it").is_ok());
+    assert_eq!(reader.join().unwrap().unwrap().len(), 24);
+    // Giving up on a question is no reason to start the server again.
+    assert_eq!(server.ensure_running().unwrap().generation, generation);
+    assert!(embedder.embed_query("afterwards").is_ok());
+    server.stop();
+}
+
+#[test]
 fn the_server_runs_in_its_own_folder_with_the_model_by_absolute_path() {
     // ggml loads backend DLLs from the working directory, so it must never be the models folder.
     let dir = scratch("cwd");
@@ -959,6 +992,15 @@ fn reranks(dir: &Path) -> usize {
         .count()
 }
 
+/// The same, once `count` calls are in the log: the line can land just after the answer.
+fn reranks_reach(dir: &Path, count: usize) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reranks(dir) < count && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    reranks(dir)
+}
+
 #[test]
 fn a_search_never_waits_for_the_reranker_to_load() {
     let dir = scratch("rerank");
@@ -990,11 +1032,11 @@ fn a_search_never_waits_for_the_reranker_to_load() {
     // Scores come back in the order of the passages, whatever order the server answers in.
     let scores = reranker.rerank("price per seat", &texts).unwrap();
     assert_eq!(scores, vec![-1.0, 2.0, 0.0]);
-    assert_eq!(reranks(&dir), 1);
+    assert_eq!(reranks_reach(&dir, 1), 1);
 
     // The same question again is remembered, one new passage is the only one read.
     assert_eq!(reranker.rerank("price per seat", &texts).unwrap(), scores);
-    assert_eq!(reranks(&dir), 1);
+    assert_eq!(reranks_reach(&dir, 1), 1);
     let more = passages(&["the price per seat is 20", "price per month"]);
     assert_eq!(
         reranker.rerank("price per seat", &more).unwrap(),

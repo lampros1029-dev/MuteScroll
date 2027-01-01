@@ -4,7 +4,7 @@ use super::Texts;
 
 pub static TEXTS: Texts = Texts {
     // While an answer is made
-    reading: "Leyendo {count} fragmentos",
+    reading: "Leyendo fragmentos: {count}",
     still_reading: "Sigue leyendo las fuentes en este PC",
     loading_model: "Iniciando el modelo de respuestas. La primera respuesta tarda más.",
     queued: "Esperando a que termine la respuesta anterior.",
@@ -39,7 +39,7 @@ pub static TEXTS: Texts = Texts {
     check_number_wording: "La respuesta dice «{said}», pero las líneas citadas dicen «{quoted}». Comprueba las palabras que acompañan al número.",
     check_sentence: "Esta frase no está en el fragmento que cita: «{quoted}». Comprueba las líneas citadas.",
     check_unsupported: "Ningún fragmento citado lo respalda; comprueba las líneas de abajo.",
-    check_language: "Esta respuesta no está en español. Vuelve a responder en español.",
+    check_language: "Esta respuesta no está en español. Pídela de nuevo en español.",
     // Import and library operations
     import_reasons: &[
         ("unreadable", "No se pudo abrir o leer el archivo."),

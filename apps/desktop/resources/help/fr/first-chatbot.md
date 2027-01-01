@@ -12,6 +12,6 @@ Avec la rigueur « Stricte », un profil répond seulement si les lignes cité
 
 Le résumé d'une transcription entière est rédigé sur ce PC par le modèle local ou par le modèle que vous avez choisi. Utilisez « Résumer » dans « Interroger », ou « Résumer cette transcription » dans la transcription ouverte.
 
-« Arrêter » interrompt aussitôt une réponse et garde ce qui a été écrit. Esc fait la même chose.
+« Arrêter » interrompt aussitôt une réponse et garde ce qui a été écrit. Échap fait la même chose.
 
 Une seule connexion à un assistant couvre tous les profils de conversation créés dans cette application. Rien n'est connecté tant que vous n'utilisez pas « Connecter ».

@@ -381,6 +381,15 @@ pub fn repair_move_result() -> Result<Option<crate::datamove::MoveResult>, Strin
     Ok(crate::datamove::take_result(&crate::setup::state_dir()))
 }
 
+/// The installer starts the older version itself, which would inherit this copy's safe mode:
+/// answers without the graphics card, and nothing on screen that says so.
+fn previous_installer_command(installer: &std::path::Path) -> Command {
+    let mut cmd = Command::new(installer);
+    cmd.args(["/P", "/R"])
+        .env_remove(crate::safemode::SAFE_MODE_ENV);
+    cmd
+}
+
 /// "Reinstall previous version": the kept installer of the version before this one, with the
 /// catalog copy that version made before it updated; else the releases page opens.
 #[tauri::command(async)]
@@ -425,14 +434,16 @@ pub fn repair_reinstall_previous(app: tauri::AppHandle) -> Result<RepairOutcome,
     // The installer asks this copy to quit (`--quit-running`), so the app keeps serving until
     // the installer has really started.
     let started = reinstall_with_catalog(&live, &kept, snapshot.as_deref(), || {
-        Command::new(&installer)
-            .args(["/P", "/R"])
-            .spawn()
-            .map(|_| ())
+        previous_installer_command(&installer).spawn().map(|_| ())
     });
     match started {
         Ok(()) => {
             tracing::info!(version = %previous.version, "previous version installer started");
+            // The older version must not take this one again when it closes.
+            let state_dir = crate::setup::state_dir();
+            let mut state = crate::update::UpdateState::load(&state_dir);
+            state.hold_back(env!("CARGO_PKG_VERSION"));
+            state.save(&state_dir);
             crate::setup::prepare_for_exit();
             app.exit(0);
             Ok(RepairOutcome {
@@ -488,6 +499,15 @@ fn reinstall_with_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_previous_version_does_not_inherit_safe_mode() {
+        let command = previous_installer_command(std::path::Path::new("setup.exe"));
+        assert!(command
+            .get_envs()
+            .any(|(name, value)| name == crate::safemode::SAFE_MODE_ENV && value.is_none()));
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["/P", "/R"]);
+    }
 
     #[test]
     fn repair_waits_for_answers_downloads_and_imports() {

@@ -36,20 +36,30 @@ pub enum SupervisorAction {
 #[derive(Debug, Clone)]
 pub struct Supervisor {
     pub gpu_crashes_in_10_min: u32,
-    pub cpu_crashes: u32,
+    pub cpu_crashes_in_10_min: u32,
     pub attempt: u32,
     pub backend: ChatBackend,
     gpu_crash_times: Vec<Instant>,
+    cpu_crash_times: Vec<Instant>,
+    gave_up_at: Option<Instant>,
 }
+
+/// Crashes closer together than this count as one series.
+const CRASH_WINDOW: Duration = Duration::from_secs(600);
+/// How long a server that kept crashing is left alone. Then it may be tried again: the app stays
+/// open for weeks, and what made it crash (a driver, too little memory) can be gone.
+pub const CRASH_REST: Duration = Duration::from_secs(600);
 
 impl Default for Supervisor {
     fn default() -> Self {
         Self {
             gpu_crashes_in_10_min: 0,
-            cpu_crashes: 0,
+            cpu_crashes_in_10_min: 0,
             attempt: 0,
             backend: ChatBackend::Gpu,
             gpu_crash_times: Vec::new(),
+            cpu_crash_times: Vec::new(),
+            gave_up_at: None,
         }
     }
 }
@@ -70,7 +80,7 @@ impl Supervisor {
         match self.backend {
             ChatBackend::Gpu => {
                 self.gpu_crash_times
-                    .retain(|t| now.duration_since(*t) < Duration::from_secs(600));
+                    .retain(|t| now.duration_since(*t) < CRASH_WINDOW);
                 self.gpu_crash_times.push(now);
                 self.gpu_crashes_in_10_min = self.gpu_crash_times.len() as u32;
                 if force_cpu_after_gpu_crashes(self.gpu_crashes_in_10_min) {
@@ -85,9 +95,13 @@ impl Supervisor {
                 }
             }
             ChatBackend::Cpu => {
-                self.cpu_crashes = self.cpu_crashes.saturating_add(1);
-                if search_only_after_cpu_crashes(self.cpu_crashes) {
+                self.cpu_crash_times
+                    .retain(|t| now.duration_since(*t) < CRASH_WINDOW);
+                self.cpu_crash_times.push(now);
+                self.cpu_crashes_in_10_min = self.cpu_crash_times.len() as u32;
+                if search_only_after_cpu_crashes(self.cpu_crashes_in_10_min) {
                     self.backend = ChatBackend::SearchOnly;
+                    self.gave_up_at = Some(now);
                     SupervisorAction::SearchOnly
                 } else {
                     let wait = restart_backoff_secs(self.attempt);
@@ -117,6 +131,21 @@ impl Supervisor {
             after_secs: restart_backoff_secs(0),
             backend: ChatBackend::Cpu,
         }
+    }
+
+    /// Whether the server may start: always, except for [`CRASH_REST`] after it was given up on.
+    /// After that rest it starts on the processor with a clean count.
+    pub fn may_start_at(&mut self, now: Instant) -> bool {
+        if self.backend != ChatBackend::SearchOnly {
+            return true;
+        }
+        if let Some(at) = self.gave_up_at {
+            if now.duration_since(at) < CRASH_REST {
+                return false;
+            }
+        }
+        *self = Self::starting_on(ChatBackend::Cpu);
+        true
     }
 
     /// A healthy start resets the backoff (not the crash counters).
@@ -522,10 +551,11 @@ impl ManagedServer {
                 }
                 backoff = crash?;
             }
-            if st.status == ServerStatus::SearchOnly {
-                return Err(st.message.clone().unwrap_or_else(|| {
-                    "Answers are off after repeated crashes. Search keeps working.".into()
-                }));
+            if st.status == ServerStatus::SearchOnly && !st.policy.may_start_at(Instant::now()) {
+                return Err(st
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| crashed_text(self.cfg.role).into()));
             }
             backoff = backoff.max(std::mem::take(&mut st.pending_backoff));
             st.status = ServerStatus::Starting;
@@ -635,7 +665,7 @@ impl ManagedServer {
                 Ok(after_secs)
             }
             SupervisorAction::SearchOnly => {
-                let message = CRASHED.to_string();
+                let message = crashed_text(self.cfg.role).to_string();
                 st.status = ServerStatus::SearchOnly;
                 st.message = Some(message.clone());
                 Err(message)
@@ -904,6 +934,17 @@ impl ManagedServer {
 pub const CRASHED: &str =
     "Answers stopped after repeated crashes. Search and assistants keep working; see Help → Repair.";
 
+/// The same for the server behind search by meaning.
+pub const SEARCH_CRASHED: &str =
+    "Search by meaning stopped after repeated crashes and is tried again in about 10 minutes. Search by words keeps working.";
+
+fn crashed_text(role: ServerRole) -> &'static str {
+    match role {
+        ServerRole::Embed => SEARCH_CRASHED,
+        _ => CRASHED,
+    }
+}
+
 fn low_memory_message() -> String {
     "Not enough free memory to load the answer model right now. Close some apps and try again; search keeps working.".into()
 }
@@ -935,9 +976,56 @@ mod tests {
             }
         );
         assert_eq!(supervisor.backend, ChatBackend::Cpu);
-        supervisor.cpu_crashes = 2;
+        for _ in 0..2 {
+            assert!(matches!(
+                supervisor.on_crash(),
+                SupervisorAction::Restart {
+                    backend: ChatBackend::Cpu,
+                    ..
+                }
+            ));
+        }
         assert_eq!(supervisor.on_crash(), SupervisorAction::SearchOnly);
         assert!(supervisor.search_available());
+    }
+
+    #[test]
+    fn crashes_hours_apart_never_switch_a_server_off() {
+        // Found in the long run on a real laptop: the third stop ended search by meaning until
+        // the app was restarted, although hours had gone by between them.
+        let mut s = Supervisor::starting_on(ChatBackend::Cpu);
+        let t0 = Instant::now();
+        for hour in 0..50 {
+            let at = t0 + Duration::from_secs(hour * 3600);
+            assert!(s.may_start_at(at));
+            assert_eq!(
+                s.on_crash_at(at),
+                SupervisorAction::Restart {
+                    after_secs: 1,
+                    backend: ChatBackend::Cpu
+                }
+            );
+            s.on_healthy();
+        }
+    }
+
+    #[test]
+    fn a_server_that_kept_crashing_is_tried_again_after_a_rest() {
+        let mut s = Supervisor::starting_on(ChatBackend::Cpu);
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        s.on_crash_at(at(0));
+        s.on_crash_at(at(5));
+        assert_eq!(s.on_crash_at(at(10)), SupervisorAction::SearchOnly);
+        assert!(!s.may_start_at(at(11)));
+        assert!(!s.may_start_at(at(9 * 60)));
+        assert!(s.may_start_at(at(10 + 600)));
+        assert_eq!(s.backend, ChatBackend::Cpu);
+        // From a clean count: again three before it is left alone.
+        assert!(matches!(
+            s.on_crash_at(at(700)),
+            SupervisorAction::Restart { after_secs: 1, .. }
+        ));
     }
 
     #[test]

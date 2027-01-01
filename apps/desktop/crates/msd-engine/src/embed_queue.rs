@@ -1,20 +1,25 @@
 //! Background embedding queue (ULTRAPLAN 3.7). Keyword search works the moment a file is
-//! imported; this worker then embeds chunks in batches of 32 with the embedder published in
+//! imported; this worker then embeds chunks in batches of up to 32 with the embedder published in
 //! `msd_types::models()`, writes the vectors to `chunk_vec` with the model id, and adds them to
 //! the in-memory matrix. A different model id makes every chunk pending again (re-embed); search
 //! reports `partial_hybrid` until it finishes. The worker never holds the store lock while the
 //! model runs, and exits when its engine is dropped.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use msd_index::{SqliteStore, VectorPlan, VectorRow};
 use msd_retrieve::dense::{encode, EncodedVector, VectorIndex};
+use msd_types::backend::paced_batch;
 use msd_types::{Embedder, Reranker};
 
 pub const EMBED_BATCH: usize = 32;
+/// Passages in the first batch, and how long a batch may take: its vectors are saved when all of
+/// it is done, so on a slow PC a large one would lose minutes of work when the app closes.
+const FIRST_BATCH: usize = 2;
+const BATCH_TARGET: Duration = Duration::from_secs(10);
 /// `Shared::chunk_total` before the first count.
 const CHUNKS_UNKNOWN: u64 = u64::MAX;
 const IDLE_WAIT: Duration = Duration::from_secs(5);
@@ -94,15 +99,21 @@ impl Signal {
         self.cv.notify_all();
     }
 
-    pub fn wait(&self, timeout: Duration) {
+    /// How often it was woken so far.
+    pub fn count(&self) -> u64 {
+        self.generation.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    /// Sleep until it is woken or `timeout` is over. `seen` is the [`Signal::count`] from before
+    /// the caller looked for work: a wake-up since then returns at once, so none is lost.
+    pub fn wait(&self, seen: u64, timeout: Duration) {
         let Ok(guard) = self.generation.lock() else {
             std::thread::sleep(timeout);
             return;
         };
-        let start = *guard;
         let _ = self
             .cv
-            .wait_timeout_while(guard, timeout, |generation| *generation == start);
+            .wait_timeout_while(guard, timeout, |generation| *generation == seen);
     }
 }
 
@@ -273,6 +284,8 @@ pub struct Shared {
     pub stop: AtomicBool,
     /// Chunks in the corpus (kept in step by imports and deletes) for the search mode.
     pub chunk_total: AtomicU64,
+    /// Passages in the next batch (see [`msd_types::backend::paced_batch`]).
+    batch: AtomicUsize,
     pub embedder: EmbedderSource,
 }
 
@@ -296,6 +309,7 @@ impl Shared {
             warmed: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             chunk_total: AtomicU64::new(chunks),
+            batch: AtomicUsize::new(FIRST_BATCH),
             embedder,
         })
     }
@@ -487,13 +501,14 @@ impl Shared {
     pub fn run_batch(&self, embedder: &dyn Embedder) -> Result<usize, String> {
         let model_id = embedder.model_id();
         self.ensure_loaded(&model_id, embedder.dim())?;
+        let size = self.batch.load(Ordering::Relaxed).clamp(1, EMBED_BATCH);
         let (pending, plan) = {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| "The library is busy.".to_string())?;
             (
-                store.pending_embeddings(&model_id, EMBED_BATCH)?,
+                store.pending_embeddings(&model_id, size)?,
                 store.vector_plan(&model_id)?,
             )
         };
@@ -518,7 +533,16 @@ impl Shared {
             return Ok(0);
         }
         let texts: Vec<String> = pending.iter().map(|chunk| chunk.text.clone()).collect();
-        let vectors = embedder.embed_documents(&texts)?;
+        let started = Instant::now();
+        let vectors = embedder.embed_documents(&texts).inspect_err(|_| {
+            // Too much for this PC right now: less the next time, or the same passages could
+            // time out again and again.
+            self.batch.store((size / 2).max(1), Ordering::Relaxed);
+        })?;
+        if texts.len() == size {
+            let next = paced_batch(size, started.elapsed(), BATCH_TARGET, EMBED_BATCH);
+            self.batch.store(next, Ordering::Relaxed);
+        }
         if vectors.len() != texts.len() {
             return Err(format!(
                 "The embedding model returned {} vectors for {} passages.",
@@ -646,19 +670,20 @@ fn worker_loop(weak: Weak<Shared>) {
         if shared.stop.load(Ordering::Relaxed) {
             return;
         }
+        let seen = shared.signal.count();
         shared.save_query_vectors();
         if !shared.warmed.load(Ordering::Relaxed) && started.elapsed() < WARM_WAIT {
-            wait(shared, Duration::from_millis(200));
+            wait(shared, seen, Duration::from_millis(200));
             continue;
         }
         if shared.paused.is_paused() {
             shared.set_state(EmbedState::Paused, None);
-            wait(shared, PAUSED_WAIT);
+            wait(shared, seen, PAUSED_WAIT);
             continue;
         }
         let Some(embedder) = (shared.embedder)() else {
             shared.set_state(EmbedState::WaitingForModel, None);
-            wait(shared, NO_MODEL_WAIT);
+            wait(shared, seen, NO_MODEL_WAIT);
             continue;
         };
         shared.set_state(EmbedState::Running, None);
@@ -667,21 +692,23 @@ fn worker_loop(weak: Weak<Shared>) {
                 shared.cleanup_old_vectors(&embedder.model_id());
                 shared.set_state(EmbedState::Idle, None);
                 drop(embedder);
-                wait(shared, IDLE_WAIT);
+                wait(shared, seen, IDLE_WAIT);
             }
             Ok(_) => continue,
             Err(err) => {
                 shared.set_state(EmbedState::Failed, Some(err));
                 drop(embedder);
-                wait(shared, FAILURE_BACKOFF);
+                // Not woken early by what came in meanwhile: the model has just failed.
+                let seen = shared.signal.count();
+                wait(shared, seen, FAILURE_BACKOFF);
             }
         }
     }
 }
 
 /// Sleep until woken or `timeout`; the strong reference ends with the wait.
-fn wait(shared: Arc<Shared>, timeout: Duration) {
-    shared.signal.wait(timeout);
+fn wait(shared: Arc<Shared>, seen: u64, timeout: Duration) {
+    shared.signal.wait(seen, timeout);
 }
 
 /// First queue version: counts only. Kept for callers.
@@ -765,11 +792,23 @@ mod tests {
     fn signal_wakes_a_waiter() {
         let signal = Arc::new(Signal::default());
         let other = signal.clone();
+        let seen = signal.count();
         let started = std::time::Instant::now();
-        let handle = std::thread::spawn(move || other.wait(Duration::from_secs(10)));
+        let handle = std::thread::spawn(move || other.wait(seen, Duration::from_secs(60)));
         std::thread::sleep(Duration::from_millis(50));
         signal.wake();
         handle.join().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_wake_up_before_the_wait_is_not_lost() {
+        // An import that ended between "nothing to do" and the sleep waited 5 s for its turn.
+        let signal = Signal::default();
+        let seen = signal.count();
+        signal.wake();
+        let started = std::time::Instant::now();
+        signal.wait(seen, Duration::from_secs(60));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 }

@@ -37,16 +37,24 @@ const REFINE_AFTER_MS = 700;
 /** How long to go without asking for a reranker after the app said it has none (it may still be starting). */
 const NO_RERANKER_REST_MS = 60_000;
 
+/** The search model was too busy (a slow PC reading new transcripts), or it is not here yet. */
+const byWordsOnly = (response: SearchResponse) => response.search_mode === "keyword_only";
+
 /**
- * The results to show when the reranked ones arrive: they replace the quick ones only when the
- * reranker really ran, and never under the hands of someone already using the list.
+ * The results to show when the second reading arrives: it replaces the quick ones when the
+ * reranker really ran, or when it searched by meaning and they went by words alone, and never
+ * under the hands of someone already using the list.
  */
 export function refineResults(
   quick: SearchResponse | null,
   refined: SearchResponse,
   inUse: boolean,
 ): SearchResponse | null {
-  return refined.rerank_mode === "on" && !inUse ? refined : (quick ?? refined);
+  if (quick === null) {
+    return refined;
+  }
+  const better = refined.rerank_mode === "on" || (byWordsOnly(quick) && !byWordsOnly(refined));
+  return better && !inUse ? refined : quick;
 }
 
 export function hitLine(hit: SearchHit, copy: Copy, title: string): string {
@@ -139,6 +147,38 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
         }),
       );
     let refined = false;
+    /** The results on screen are this search's, not an earlier one's. */
+    let shown = false;
+    /** The second reading was asked for, typing has stopped, and the first one went by words alone. */
+    let asked = false;
+    let settled = false;
+    let byWords = false;
+    const refine = () => {
+      if (asked) {
+        return;
+      }
+      asked = true;
+      search(true).then(
+        (better) => {
+          if (better.rerank_mode === "none" && better.results.length > 0) {
+            refineAgainAt.current = Date.now() + NO_RERANKER_REST_MS;
+          }
+          if (mine === turn.current && (better.rerank_mode === "on" || !byWordsOnly(better))) {
+            refined = true;
+            answered();
+            if (shown) {
+              setResponse((quick) => refineResults(quick, better, listInUse.current));
+            } else {
+              listInUse.current = false;
+              setResponse(better);
+            }
+            setFailed(false);
+          }
+        },
+        // The quick results stay.
+        () => undefined,
+      );
+    };
     const searchingTimer = setTimeout(() => setSearching(Boolean(query.trim())), SAY_SEARCHING_AFTER_MS);
     const answered = () => {
       clearTimeout(searchingTimer);
@@ -158,8 +198,13 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
           }
           if (mine === turn.current && !refined) {
             listInUse.current = false;
+            shown = true;
             setResponse(quick);
             setFailed(false);
+          }
+          byWords = byWordsOnly(quick);
+          if (mine === turn.current && byWords && settled) {
+            refine();
           }
         },
         () => {
@@ -173,24 +218,10 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
       );
     }, SEARCH_AFTER_MS);
     const refineTimer = setTimeout(() => {
-      if (!query.trim() || Date.now() < refineAgainAt.current) {
-        return;
+      settled = true;
+      if (query.trim() && (byWords || Date.now() >= refineAgainAt.current)) {
+        refine();
       }
-      search(true).then(
-        (better) => {
-          if (better.rerank_mode === "none" && better.results.length > 0) {
-            refineAgainAt.current = Date.now() + NO_RERANKER_REST_MS;
-          }
-          if (mine === turn.current && better.rerank_mode === "on") {
-            refined = true;
-            answered();
-            setResponse((quick) => refineResults(quick, better, listInUse.current));
-            setFailed(false);
-          }
-        },
-        // The quick results stay.
-        () => undefined,
-      );
     }, REFINE_AFTER_MS);
     return () => {
       clearTimeout(searchingTimer);

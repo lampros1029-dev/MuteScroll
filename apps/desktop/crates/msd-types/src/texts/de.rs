@@ -4,7 +4,7 @@ use super::Texts;
 
 pub static TEXTS: Texts = Texts {
     // While an answer is made
-    reading: "{count} Passagen werden gelesen",
+    reading: "Passagen werden gelesen: {count}",
     still_reading: "Die Quellen werden auf diesem PC noch gelesen",
     loading_model: "Das Antwortmodell startet. Die erste Antwort dauert länger.",
     queued: "Wartet, bis die vorherige Antwort fertig ist.",
@@ -13,7 +13,7 @@ pub static TEXTS: Texts = Texts {
     empty_question: "Stell eine Frage zu deinen Transkripten.",
     timeout: "Die Antwort hat auf diesem PC zu lange gedauert. Probiere das kleinere Modell.",
     load_timeout: "Das Antwortmodell startet auf diesem PC noch. Frag gleich noch einmal.",
-    failed: "Die Antwort wurde abgebrochen. Das Modell wird neu gestartet\u{a0}…",
+    failed: "Die Antwort wurde unterbrochen. Das Modell wird neu gestartet\u{a0}…",
     stopped: "Gestoppt",
     low_confidence: "Geringe Treffsicherheit: Diese Passagen passen nur teilweise.",
     truncated: "Diese Antwort hat die Längengrenze auf diesem PC erreicht und ist vielleicht abgeschnitten.",
@@ -52,7 +52,7 @@ pub static TEXTS: Texts = Texts {
         ("damaged_archive", "Die Datei oder das Archiv ist beschädigt."),
         ("passages_too_long", "Die Passagen sind zu lang, um sie gut zu durchsuchen."),
         ("unknown_library", "Diese Bibliothek gibt es nicht mehr."),
-        ("busy", "Die Bibliothek ist gerade beschäftigt. Versuch es noch einmal."),
+        ("busy", "Die Bibliothek wird gerade verwendet. Versuch es noch einmal."),
         ("save_failed", "Das Transkript wurde nicht gespeichert."),
         ("zip_needs_paths", "Füge die ZIP-Datei selbst hinzu, damit jede Datei darin aufgeführt wird."),
         ("unknown_transcript", "Dieses Transkript ist nicht mehr in deiner Bibliothek."),
@@ -60,7 +60,7 @@ pub static TEXTS: Texts = Texts {
         ("other", "Die Datei wurde nicht importiert."),
     ],
     library_errors: &[
-        ("busy", "Die Bibliothek ist gerade beschäftigt. Versuch es noch einmal."),
+        ("busy", "Die Bibliothek wird gerade verwendet. Versuch es noch einmal."),
         ("unknown_library", "Diese Bibliothek gibt es nicht mehr."),
         ("unknown_transcript", "Dieses Transkript ist nicht mehr in deiner Bibliothek."),
         ("name_empty", "Gib der Bibliothek einen Namen."),
@@ -85,7 +85,7 @@ pub static TEXTS: Texts = Texts {
     theme_unknown: "Das Design muss System, Hell oder Dunkel sein.",
     model_unknown: "Dieses Modell ist nicht verfügbar.",
     proxy_mode_unknown: "Der Proxy muss System, Keiner oder Manuell sein.",
-    speed_limit_low: "Die Download-Grenze muss mindestens 64 KB/s betragen.",
+    speed_limit_low: "Das Tempolimit für Downloads muss mindestens 64 KB/s betragen.",
     proxy_missing: "Gib die Proxy-Adresse ein, zum Beispiel http://proxy.example:8080.",
     proxy_scheme: "Die Proxy-Adresse muss mit http://, https:// oder socks5:// beginnen.",
     proxy_credentials: "Schreib Benutzernamen und Passwort nicht in die Proxy-Adresse.",
@@ -114,7 +114,7 @@ pub static TEXTS: Texts = Texts {
     engine_needs_runtime: "Der Antwort-Engine fehlt eine Windows-Komponente (die Microsoft Visual C++ Runtime). Installiere MuteScroll Desktop neu oder installiere das Microsoft Visual C++ Redistributable (x64).",
     engine_not_started: "Die Antwort-Engine ist nicht gestartet. Lade sie unter „Komponenten“ noch einmal herunter.",
     engine_no_answer: "Die Antwort-Engine hat nicht rechtzeitig geantwortet.",
-    library_busy: "Die Bibliothek ist gerade beschäftigt. Versuch es noch einmal.",
+    library_busy: "Die Bibliothek wird gerade verwendet. Versuch es noch einmal.",
     no_backup: "Es wurde keine Sicherung gefunden. Erstelle eine unter „Bibliotheken“ mit „Meine Bibliotheken sichern“.",
     choose_data_folder: "Wähle einen leeren Ordner für deine Daten von MuteScroll Desktop",
     report_saved: "{file} wurde im Diagnoseordner gespeichert. Es wurde nichts gesendet.",
@@ -139,7 +139,7 @@ pub static TEXTS: Texts = Texts {
         So wird zitiert: Jeder Absatz beginnt mit der Zeit, zu der er gesagt wurde, als [mm:ss] oder [hh:mm:ss]. \
         Wenn du einen Absatz verwendest, nenne den Titel des Transkripts und diese Zeit, zum Beispiel „Titel @ 12:34“. \
         Lass Zahlen genau so, wie sie dastehen. Wer spricht, heißt Speaker 1, Speaker 2 und so weiter. \
-        Absätze mit ¶ haben keinen Zeitstempel. Ein Link nach einem Absatz öffnet die Quelle genau an dieser Sekunde.\n\n",
+        Absätze mit ¶ haben keinen Zeitstempel. Ein Link nach einem Absatz öffnet die Quelle genau bei dieser Sekunde.\n\n",
     pack_part: "Teil {n}",
     pack_title_part: "{title} (Teil {n} von {count})",
     pack_source: "Quelle",

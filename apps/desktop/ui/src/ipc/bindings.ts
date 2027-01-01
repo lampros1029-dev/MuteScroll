@@ -532,6 +532,8 @@ export type ComponentRow = ComponentState & {
   error_kind?: string | null;
   /** First download address. */
   url?: string | null;
+  /** Downloading or waiting its turn; false for a `queued` row nobody asked for. */
+  in_queue?: boolean | null;
 };
 
 export type ComponentProgress = {
@@ -582,6 +584,8 @@ export type SystemProbe = {
   runtime_ready: boolean;
   embed_ready: boolean;
   answers_ready: boolean;
+  /** False when this PC has too little memory for any answer model: search only. */
+  answers_possible: boolean;
 };
 
 export type RuntimeStatus = {
@@ -601,7 +605,7 @@ export type UpdateStatus = {
   enabled: boolean;
   /** `unsigned_build` (D16), `offline`, `safe_mode`, `switched_off`. */
   off_reason: string | null;
-  /** `idle`, `checking`, `up_to_date`, `not_yet`, `downloading`, `ready`, `installing`, `error`. */
+  /** `idle`, `checking`, `up_to_date`, `not_yet`, `downloading`, `ready`, `held`, `installing`, `error`. */
   state: string;
   current_version: string;
   /** Unix milliseconds of the last check. */

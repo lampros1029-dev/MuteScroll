@@ -306,11 +306,13 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
   }
 
   const chatRow = rows.find((row) => row.role === "chat" && row.status === "ready") ?? null;
-  const device = !summary.chatReady
-    ? s.setDeviceUnknown
-    : probe?.chatDevice === "gpu"
-      ? s.setDeviceGpu
-      : s.setDeviceCpu;
+  const device = !summary.answersPossible
+    ? s.homeChatbotSmallPc
+    : !summary.chatReady
+      ? s.setDeviceUnknown
+      : probe?.chatDevice === "gpu"
+        ? s.setDeviceGpu
+        : s.setDeviceCpu;
   const folder = modelsDir ?? modelsFolder(rows);
 
   const general = (
@@ -354,9 +356,11 @@ export function Settings({ onThemeChange, onRepair, onHelp, onComponents }: Sett
       {chatRow?.modelName ? (
         <Text color="secondary">{fill(s.setAnswerModel, { name: chatRow.modelName })}</Text>
       ) : null}
-      <Text as="p" color="secondary">
-        {s.setAnswersAdvancedHint}
-      </Text>
+      {summary.answersPossible ? (
+        <Text as="p" color="secondary">
+          {s.setAnswersAdvancedHint}
+        </Text>
+      ) : null}
       {view && view.embedOnBattery !== undefined ? (
         <Switch
           label={copy.setEmbedOnBattery}

@@ -27,6 +27,7 @@ import {
   meteredRows,
   nothingMoving,
   isResumable,
+  isUnusable,
   readyWithoutRanking,
   rowActions,
   rowDetails,
@@ -92,9 +93,12 @@ export function headerLine(
     return s.compReady;
   }
   if (readyWithoutRanking(rows)) {
-    return s.obAllReady;
+    return summary.answersPossible ? s.obAllReady : s.statusSearchReady;
   }
   const started = setupStarted(rows);
+  if (!started && !summary.answersPossible) {
+    return fill(s.obSearchAfter, { size: formatBytes(summary.remaining, language) });
+  }
   if (!started) {
     return fill(s.obChatAfter, { size: formatBytes(bytesBeforeAnswers(rows), language) });
   }
@@ -163,7 +167,7 @@ export function Components() {
 
   const drive = componentsDrive(rows);
   const free = probe?.freeDiskBytes ?? null;
-  const notReady = rows.filter((row) => row.status !== "ready");
+  const notReady = rows.filter((row) => row.status !== "ready" && !isUnusable(row));
   const canPause = rows.some((row) => row.status === "downloading" || row.status === "waiting");
   const canResume = rows.some(isResumable);
   const canStart = !canPause && notReady.some((row) => row.status === "queued");
@@ -274,7 +278,7 @@ export function Components() {
       <VStack gap={2}>
         <Heading level={1}>{s.compTitle}</Heading>
         <Text as="p" color="secondary">
-          {s.compBody}
+          {summary.answersPossible ? s.compBody : s.homeChatbotSmallPc}
         </Text>
       </VStack>
 

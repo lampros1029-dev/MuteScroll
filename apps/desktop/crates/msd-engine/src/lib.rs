@@ -16,7 +16,8 @@ pub use embed_queue::{
     set_background_thread_init, EmbedderSource, PauseReason, PauseRequest, RerankerSource,
 };
 pub use engine::{
-    AnswerScope, Engine, EngineOptions, EvalSwitches, PassageWindow, RerankJob, NO_MATCH_NOTE,
+    AnswerScope, Engine, EngineOptions, EvalSwitches, PassageWindow, QuestionJob, RerankJob,
+    NO_MATCH_NOTE,
 };
 pub use msd_retrieve::floor::FloorParams;
 

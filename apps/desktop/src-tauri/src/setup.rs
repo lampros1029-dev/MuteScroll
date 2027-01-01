@@ -524,6 +524,7 @@ fn decide_mode(launch: &Launch) -> Mode {
     msd_diag::safemode::set_crash_journal(&state_dir());
     // This copy runs: an earlier handover to an installer is over.
     clear_handover_marker(data_root());
+    msd_diag::safemode::starts_of_version(&state_dir(), env!("CARGO_PKG_VERSION"));
     let decision = msd_diag::begin_startup(&state_dir(), asked);
     let mode = Mode {
         headless: launch.headless,

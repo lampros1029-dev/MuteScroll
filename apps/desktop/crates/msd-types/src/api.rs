@@ -270,6 +270,10 @@ pub struct ComponentState {
     /// The file's first download address (for "Copy source address").
     #[serde(default)]
     pub url: Option<String>,
+    /// Downloading or waiting its turn. A file nobody asked for also says `queued`; there this
+    /// is false. Only the lists of rows carry it.
+    #[serde(default)]
+    pub in_queue: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -574,6 +578,9 @@ pub struct SystemProbe {
     pub embed_ready: bool,
     #[serde(default)]
     pub answers_ready: bool,
+    /// False when this PC has too little memory for any answer model: search only.
+    #[serde(default)]
+    pub answers_possible: bool,
 }
 
 /// What the runtime is doing right now (from `msd_runtime::status()`).

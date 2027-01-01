@@ -85,6 +85,13 @@ pub fn cited_copy_text(
 
 /// Sources a query would cite (search results as passages), for Copy cited passages on Search.
 fn query_sources(query: &str) -> Result<Vec<AnswerSource>, String> {
+    let question = engine()
+        .lock()
+        .map_err(|_| busy())?
+        .answer_question_job(query, None);
+    if let Some(question) = question {
+        question.run();
+    }
     let job = engine()
         .lock()
         .map_err(|_| busy())?

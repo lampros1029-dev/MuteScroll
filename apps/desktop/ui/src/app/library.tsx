@@ -15,7 +15,7 @@ import { List, ListItem } from "@astryxdesign/core/List";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
-import { catalogs, languageOf, pluralForm, useCopy, type Copy } from "../copy";
+import { catalogs, fill, languageOf, pluralForm, useCopy, type Copy } from "../copy";
 import { kindText } from "../copy/kinds";
 import type { ImportItem, ImportReport, Library, Transcript } from "../ipc/bindings";
 import {
@@ -638,8 +638,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
               <VStack gap={3}>
                 {counts ? (
                   <Text as="p">
-                    {copy.importAdded} {counts.added} · {copy.importUpdated} {counts.updated} ·{" "}
-                    {copy.importDuplicate} {counts.duplicate} · {copy.importRejected} {counts.rejected}
+                    {fill(copy.importSummaryLine, {
+                      added: counts.added,
+                      updated: counts.updated,
+                      duplicate: counts.duplicate,
+                      rejected: counts.rejected,
+                    })}
                   </Text>
                 ) : null}
                 {/* Drops and Ctrl+V get the near-duplicate question here too (UX3-01). */}

@@ -7,7 +7,7 @@ MuteScroll Desktop beantwortet Fragen zu den Transkripten auf diesem PC. Jede An
 3. „Suchen“ findet den Moment, in dem ein Wort fiel. Die Ergebnisse zeigen den Zeitstempel.
 4. Stell eine Frage. Zitierte Zeilen öffnen sich bei der passenden Sekunde.
 
-Die Suche funktioniert, sobald Transkripte hinzugefügt sind. Antworten gibt es, sobald das Antwortmodell auf diesem PC bereit ist. Während es heruntergeladen wird, kannst du schon suchen.
+Die Suche funktioniert, sobald Transkripte hinzugefügt sind. Antworten gibt es, sobald das Antwortmodell auf diesem PC bereit ist. Sie brauchen mindestens 6 GB Arbeitsspeicher. Während es heruntergeladen wird, kannst du schon suchen.
 
 Deine Transkripte bleiben auf diesem PC, außer du verbindest einen Assistenten. Die App ist kostenlos für nicht kommerzielle Nutzung. Der Name MuteScroll bleibt bei MuteScroll.
 

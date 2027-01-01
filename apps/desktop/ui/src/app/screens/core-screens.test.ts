@@ -2,9 +2,20 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { LANGUAGES, type Language } from "../../languages";
-import { toComponentRows, summarize } from "../shell/components-model";
+import {
+  answersStatus,
+  canRemove,
+  isResumable,
+  nothingMoving,
+  rowActions,
+  setupStarted,
+  statusText,
+  summarize,
+  toComponentRows,
+} from "../shell/components-model";
 import { shellCatalogs } from "../shell/strings";
 import { modelOptions } from "./Advanced";
+import { answerReadiness } from "./Ask";
 import { headerLine } from "./Components";
 import { chatbotReadiness } from "./Home";
 import { openLabel } from "./Onboarding";
@@ -80,6 +91,53 @@ describe("Home and Components lines", () => {
     expect(headerLine(timed, summarize(timed), en, "en")).toMatch(/^Setting up · .+ · about \d+ min left$/);
   });
 
+  it("does not promise answers to a search-only setup while meaning search downloads", () => {
+    const setup = (chatInQueue: boolean, embed: Record<string, unknown> = { status: "downloading" }) =>
+      toComponentRows([
+        { id: "runtime", role: "runtime", status: "ready", total: 40 * MB, received: 40 * MB, in_queue: false },
+        { id: "embed", role: "embed", total: 310 * MB, received: 90 * MB, in_queue: true, ...embed },
+        { id: "answers", role: "chat", status: "queued", total: 1300 * MB, received: 0, in_queue: chatInQueue },
+      ]);
+    const title = (rows: typeof ROWS) => chatbotReadiness(summarize(rows), true, en)?.title;
+    expect(title(setup(false))).toBe(en.homeChatbotNeedsDownload);
+    expect(title(setup(false, { status: "waiting", error_kind: "metered" }))).toBe(en.homeChatbotNeedsDownload);
+    // Asked for and waiting its turn: they are on the way.
+    expect(title(setup(true))).toBe("Answers are getting ready · 0%. You can search now.");
+  });
+
+  it("never speaks of a download for answers on a PC with too little memory for them", () => {
+    const small = ROWS.filter((row) => row.role !== "chat");
+    const summary = summarize(small);
+    expect(summary.answersPossible).toBe(false);
+    expect(summary.answersAsked).toBe(false);
+    expect(chatbotReadiness(summary, true, en)?.title).toBe(en.homeChatbotSmallPc);
+    expect(headerLine(small, summary, en, "en")).toBe("Search works now; meaning search after a 310 MB download.");
+    // An answer model that is on the disk anyway does not make answers ready.
+    const left = ROWS.map((row) => ({
+      ...row,
+      status: "ready" as const,
+      received: row.total,
+      errorKind: row.role === "chat" ? ("pc_too_small" as const) : null,
+    }));
+    expect(summarize(left).chatReady).toBe(false);
+    expect(chatbotReadiness(summarize(left), true, en)?.title).toBe(en.homeChatbotSmallPc);
+    const row = left.find((item) => item.role === "chat")!;
+    expect(statusText(row, en, "en")).toBe(en.stPcTooSmall);
+    expect(rowActions(row)).toEqual([]);
+    expect(canRemove(row)).toBe(true);
+    // A half-downloaded one is not finished, not waited for and not counted.
+    const half = left.map((item) =>
+      item.role === "chat" ? { ...item, status: "paused" as const, received: 9 * MB } : item,
+    );
+    const rest = summarize(half);
+    expect(half.some(isResumable)).toBe(false);
+    expect([setupStarted(half), nothingMoving(half), rest.anyPaused, rest.allReady]).toEqual([false, false, false, true]);
+    expect(answersStatus(half, rest, en)?.label).toBe(en.statusSearchReady);
+    expect(modelOptions(left, en)).toEqual(modelOptions([], en));
+    // Nothing loaded yet says nothing about the PC.
+    expect(summarize([]).answersPossible).toBe(true);
+  });
+
   it("does not promise answers while only the ranking model downloads", () => {
     const rerank = (status: string, error_kind?: string) =>
       toComponentRows([{ id: "rerank", role: "rerank", status, error_kind, total: 157 * MB, received: 9 * MB }]);
@@ -90,6 +148,13 @@ describe("Home and Components lines", () => {
     // The answer model failed and the queue went on to the ranking model.
     const failed = ROWS.map((row) => (row.role === "chat" ? { ...row, status: "failed" as const } : row));
     expect(title([...failed, ...rerank("downloading")])).toBe(en.homeChatbotFailed);
+  });
+
+  it("tells a person who chose search only, and is offline, nothing about a waiting download", () => {
+    const rows = ROWS.map((row) => (row.role === "chat" ? { ...row, untouched: true } : row));
+    expect(summarize(rows).answersAsked).toBe(false);
+    expect(answerReadiness(summarize(rows), rows, en, true).title).toBe(en.homeChatbotNeedsDownload);
+    expect(answerReadiness(summarize(ROWS), ROWS, en, true).title).toBe(en.homeChatbotOffline);
   });
 
   it("says search and answers are ready when only the ranking model is not on this PC", () => {

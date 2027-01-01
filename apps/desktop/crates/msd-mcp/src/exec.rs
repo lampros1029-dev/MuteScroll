@@ -58,7 +58,9 @@ pub const UNKNOWN_TRANSCRIPT_MESSAGE: &str =
 pub const NOTHING_SHARED_MESSAGE: &str = "No library is shared with assistants yet. Open MuteScroll Desktop and turn on sharing for a library.";
 const SHORTENED_NOTE: &str = "Results were shortened. Call fetch with an id for the full passage.";
 const KEYWORD_ONLY_NOTE: &str =
-    "Keyword search only: search by meaning starts when the search model is ready.";
+    "Keyword search only: search by meaning is not ready, or busy with new transcripts. A passage that says this in other words can be missing; try other words, or search again in a minute.";
+const NO_WORDS_NOTE: &str =
+    "No passage holds enough of these words. That does not show that the transcripts do not cover it.";
 const NOT_COVERED_NOTE: &str = "Your transcripts do not cover this.";
 
 /// Runs one tool. `name` must be one of [`crate::tools::TOOL_NAMES`].
@@ -474,7 +476,11 @@ fn search(backend: &dyn LibraryBackend, args: &Map<String, Value>) -> Outcome {
     };
     let mut notes: Vec<&str> = Vec::new();
     if results.is_empty() {
-        notes.push(NOT_COVERED_NOTE);
+        notes.push(if mode == "keyword_only" {
+            NO_WORDS_NOTE
+        } else {
+            NOT_COVERED_NOTE
+        });
     }
     if mode == "keyword_only" {
         notes.push(KEYWORD_ONLY_NOTE);

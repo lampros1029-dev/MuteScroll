@@ -121,6 +121,40 @@ describe("status footer", () => {
     expect(answersStatus(later, summarize(later), en)?.label).toBe(en.statusAnswersLater);
   });
 
+  it("promises no answers to someone who chose search only", () => {
+    const setup = (embed: string) =>
+      toComponentRows([
+        { id: "embed", role: "embed", status: embed, in_queue: embed === "downloading", total: 310 * MB, received: embed === "ready" ? 310 * MB : MB },
+        { id: "qwen3.5-2b", role: "chat", status: "queued", in_queue: false, total: 1300 * MB, received: 0 },
+      ]);
+    const ready = setup("ready");
+    expect(answersStatus(ready, summarize(ready), en)).toEqual({ variant: "success", label: en.statusSearchReady });
+    const loading = setup("downloading");
+    expect(answersStatus(loading, summarize(loading), en)).toBeNull();
+  });
+
+  it("counts only what was asked for: a search-only setup is not measured against the answer model", () => {
+    const setup = (embed: string, received: number, chatInQueue: boolean) =>
+      toComponentRows([
+        { id: "runtime", role: "runtime", status: "ready", total: 30 * MB, received: 30 * MB, in_queue: false },
+        { id: "embed", role: "embed", status: embed, total: 300 * MB, received, in_queue: embed !== "ready" },
+        { id: "answers", role: "chat", status: "queued", total: 1300 * MB, received: 0, in_queue: chatInQueue },
+      ]);
+    const half = summarize(setup("downloading", 135 * MB, false));
+    expect([half.received, half.total, half.percent]).toEqual([165 * MB, 330 * MB, 50]);
+    expect(half.remaining).toBe(165 * MB);
+    const done = setup("ready", 300 * MB, false);
+    expect(summarize(done).percent).toBe(100);
+    expect(downloadMeter(done, summarize(done), en)).toBeNull();
+    // Waiting its turn counts, and so does everything while nothing was asked for yet.
+    expect(summarize(setup("downloading", 135 * MB, true)).total).toBe(1630 * MB);
+    const fresh = toComponentRows([
+      { id: "embed", role: "embed", status: "queued", total: 300 * MB, received: 0, in_queue: false },
+      { id: "answers", role: "chat", status: "queued", total: 1300 * MB, received: 0, in_queue: false },
+    ]);
+    expect(summarize(fresh).total).toBe(1600 * MB);
+  });
+
   it("does not call for attention when only the ranking model failed: search and answers work", () => {
     const rerank = (status: string, received = 0) =>
       toComponentRows([{ id: "rerank", role: "rerank", status, total: 157 * MB, received }]);

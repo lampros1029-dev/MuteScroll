@@ -151,7 +151,7 @@ pub fn import_files(
         .map(PathBuf::from)
         .collect();
     if paths.iter().any(|p| !p.is_absolute()) {
-        return Err("Drop the files on the window or choose them with Add files.".to_string());
+        return Err("Drop the files on the window, or use Choose files.".to_string());
     }
     import_each(Some(&app), &paths, library.as_deref())
 }

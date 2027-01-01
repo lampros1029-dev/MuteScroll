@@ -144,8 +144,14 @@ fn search_reports_none_and_keyword_mode() {
     assert_eq!(out.structured["confidence"], "none");
     assert_eq!(out.structured["search_mode"], "keyword_only");
     let note = out.structured["note"].as_str().unwrap();
-    assert!(note.contains("do not cover this"));
+    // Words alone cannot tell that something was never said.
+    assert!(!note.contains("Your transcripts do not cover this"));
+    assert!(note.contains("other words"));
     assert!(note.contains("Keyword search only"));
+    backend.search_mode = "hybrid".into();
+    let out = ok(&backend, "search", json!({"query": "zebra"}));
+    let note = out.structured["note"].as_str().unwrap();
+    assert_eq!(note, "Your transcripts do not cover this.");
 }
 
 #[test]

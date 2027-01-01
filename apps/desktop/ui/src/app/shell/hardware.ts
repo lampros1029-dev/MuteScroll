@@ -21,6 +21,8 @@ export type HardwareProbe = {
   physicalCores: number;
   gpus: GpuInfo[];
   tier: "t0" | "t1" | "t2" | "t3" | null;
+  /** False on a PC with too little memory for any answer model: nothing offers one there. */
+  answersPossible: boolean;
   chatDevice: "gpu" | "cpu" | null;
   freeDiskBytes: number | null;
   emulated: boolean;
@@ -57,6 +59,7 @@ export function toHardwareProbe(raw: unknown): HardwareProbe {
     physicalCores: num(item.physical_cores),
     gpus,
     tier: tier === "t0" || tier === "t1" || tier === "t2" || tier === "t3" ? tier : null,
+    answersPossible: item.answers_possible !== false,
     chatDevice: device === "gpu" || device === "cpu" ? device : null,
     freeDiskBytes: num(item.free_disk_bytes) || null,
     emulated: item.emulated === true,
@@ -133,7 +136,7 @@ export function bytesBeforeAnswers(rows: ComponentRow[]): number {
  * model, 4.3).
  */
 export function setupPlans(all: ComponentRow[]): Record<SetupChoice, SetupPlan> {
-  const rows = all.filter((row) => !isRankingOff(row));
+  const rows = all.filter((row) => !isRankingOff(row) && row.errorKind !== "pc_too_small");
   const runtime = rows.filter((row) => row.role === "runtime");
   const embed = rows.filter((row) => row.role === "embed");
   const rerank = rows.filter((row) => row.role === "rerank");
@@ -146,6 +149,11 @@ export function setupPlans(all: ComponentRow[]): Record<SetupChoice, SetupPlan> 
 
 export function defaultChoice(probe: HardwareProbe): SetupChoice {
   return probe.tier === "t0" ? "search" : "recommended";
+}
+
+/** The large setup is "Recommended", except on a PC where the card recommends search only. */
+export function fullSetupLabel(probe: HardwareProbe | null, size: string, s: ShellStrings): string {
+  return fill(probe && defaultChoice(probe) === "search" ? s.obSetupWithAnswers : s.obSetupRecommended, { size });
 }
 
 /** Drive the components live on ("D:"), from a row's folder. */
@@ -180,12 +188,15 @@ export function hardwareCard(
   const chosen = plans[choice];
   const drive = componentsDrive(rows) ?? "C:";
   const size = (bytes: number) => formatBytes(bytes, language);
-  const answersReady = rows.length > 0 && answerRows(rows).every((row) => row.status === "ready");
+  const answersReady = probe.answersPossible && rows.length > 0 && answerRows(rows).every((row) => row.status === "ready");
   let readinessLine: string;
   if (answersReady) {
     readinessLine = s.obAllReady;
   } else if (choice === "search") {
-    readinessLine = fill(s.obSearchAfter, { size: size(plans.search.bytes) });
+    readinessLine =
+      rows.length > 0 && plans.search.bytes === 0
+        ? s.statusSearchReady
+        : fill(s.obSearchAfter, { size: size(plans.search.bytes) });
   } else {
     readinessLine = fill(s.obChatAfter, { size: size(bytesBeforeAnswers(rows)) });
   }
@@ -194,14 +205,19 @@ export function hardwareCard(
     pcLine: hardwareLine(probe, s, language),
     setupLine:
       chosen.bytes > 0
-        ? fill(choice === "recommended" ? s.obRecommended : s.obSetupSize, {
+        ? fill(choice === "recommended" && defaultChoice(probe) === choice ? s.obRecommended : s.obSetupSize, {
             size: size(chosen.bytes),
             letter: drive.replace(/:$/, ""),
           })
         : null,
     readinessLine,
-    deviceLine:
-      probe.tier === "t0" ? s.obSlowPc : probe.chatDevice === "cpu" || probe.emulated ? s.obCpuOnly : null,
+    deviceLine: !probe.answersPossible
+      ? s.obSmallPc
+      : probe.tier === "t0"
+        ? s.obSlowPc
+        : probe.chatDevice === "cpu" || probe.emulated
+          ? s.obCpuOnly
+          : null,
     freeLine: free !== null ? fill(s.obFreeSpace, { drive, size: size(free) }) : null,
     notEnoughSpace:
       free !== null && chosen.bytes > free

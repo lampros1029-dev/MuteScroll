@@ -106,6 +106,9 @@ fn passage_of(source: &AnswerSource) -> Passage {
 /// Maps lane L3's answer to the MCP `ask` result.
 pub fn outcome_of(done: ChatDone) -> Result<AskOutcome, BackendError> {
     match done.status.as_str() {
+        "no_model" if !crate::commands::components::answers_possible() => {
+            return Err(BackendError::AnswersNotPossible)
+        }
         "no_model" => return Err(BackendError::ModelUnavailable),
         "failed" | "timeout" => {
             let reason = done

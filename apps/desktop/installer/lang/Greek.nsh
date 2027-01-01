@@ -34,7 +34,7 @@ LangString deleteAppData ${LANG_GREEK} "Διαγραφή και των βιβλ�
 
 ; MSD keys
 LangString msdNeeds64Bit ${LANG_GREEK} "Το MuteScroll Desktop χρειάζεται Windows 64-bit. Δες το https://mutescroll.xyz/desktop"
-LangString msdElevated ${LANG_GREEK} "Το πρόγραμμα εγκατάστασης τρέχει ως διαχειριστής. Το MuteScroll Desktop εγκαθίσταται για έναν χρήστη των Windows, οπότε μπορεί να καταλήξει στο προφίλ του διαχειριστή.$\n$\nΝα ξεκινήσει ξανά ως ο δικός σου χρήστης; (προτείνεται)"
+LangString msdElevated ${LANG_GREEK} "Το πρόγραμμα εγκατάστασης τρέχει ως διαχειριστής. Το MuteScroll Desktop εγκαθίσταται για έναν χρήστη των Windows, οπότε μπορεί να καταλήξει στο προφίλ του διαχειριστή.$\n$\nΝα ξεκινήσει ξανά με τον δικό σου λογαριασμό; (προτείνεται)"
 LangString msdDiskFull ${LANG_GREEK} "Το MuteScroll Desktop χρειάζεται τουλάχιστον 300 MB ελεύθερα σε αυτόν τον δίσκο. Ελευθέρωσε χώρο και ξεκίνα ξανά την εγκατάσταση."
 ; hooks.nsh deletes this shortcut by its name in every language.
 !define MSD_SAFEMODE_EL "MuteScroll Desktop (ασφαλής λειτουργία)"

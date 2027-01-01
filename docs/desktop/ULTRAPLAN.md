@@ -475,7 +475,7 @@ Retrieval unit: the chunk (≈ 220 tokens). Answer unit: a window of whole segme
 | rerank | R2 top 30: 0.4–1.2 s | R0 |
 | expand + snippets | < 5 ms | < 10 ms |
 | **p95 target** | **≤ 300 ms without rerank; ≤ 2 s with rerank** | **≤ 600 ms** |
-Cold start: one background warm-up at app start and in `--headless` loads vector matrices sequentially (ordered by file offset when `IOCTL_STORAGE_QUERY_PROPERTY` reports a seek penalty), touches FTS b-trees with one `fts5vocab` scan, and runs one dummy query. Targets: first query ≤ 3 s on an HDD, ≤ 1.5 s on an SSD; MCP discover/initialize ≤ 200 ms regardless. Per-call deadlines: 8 s MCP, 3 s UI search. Index size ≤ 0.6 GB per 100k chunks including vectors.
+Cold start: one background warm-up at app start and in `--headless` loads vector matrices sequentially (ordered by file offset when `IOCTL_STORAGE_QUERY_PROPERTY` reports a seek penalty), touches FTS b-trees with one `fts5vocab` scan, and runs one dummy query. Targets: first query ≤ 3 s on an HDD, ≤ 1.5 s on an SSD; MCP discover/initialize ≤ 200 ms regardless. Per-call deadlines: 8 s MCP (25 s for `search`), 3 s UI search. Index size ≤ 0.6 GB per 100k chunks including vectors.
 
 ### 3.16 Evaluation harness (R12, R11)
 **Where data lives.** Third-party speech is copyrighted and the repo is public, so the corpus and gold set live in `D:\MuteScroll-eval\` (outside the repo, with an encrypted backup), optionally mirrored to a private GitHub repo `lampros1029-dev/mutescroll-desktop-eval` **[YES]**. Nothing from it is committed to the public repo. The public CI set is `apps/desktop/eval/public/`: 12 operator-authored transcripts (6 EN, 6 EL; self-recorded or written, so they can be published) and 60 questions.
@@ -703,7 +703,7 @@ Injection defence: rules in the prompt, sanitized and escaped sources, ingest-ti
 - rmcp 3.16 inside the engine on one endpoint: **2026-07-28** (stateless `_meta` requests, `server/discover` with supportedVersions, capabilities, `serverInfo {name: "mutescroll-library", title: "MuteScroll Desktop", version}`, instructions, `ttlMs 60000`, `cacheScope "private"`) and the legacy **initialize** handshake for 2025-11-25, 2025-06-18 and 2025-03-26 (echo the client's version when supported, else our newest legacy version). Never hard-coded (a5 counted 556 requests for 2025-11-25 answered with 2024-11-05 by BabylonMax-style servers, and 85 `server/discover` probes answered "Unknown method").
 - discover and initialize answer in ≤ 200 ms warm without touching the database or models; tools/list is static, compiled in, deterministic and ordered.
 - Tool execution errors return results with `isError: true` and an actionable message; protocol errors stay JSON-RPC errors (-32602 not found, -32022 unsupported version, -32020 header mismatch on HTTP).
-- Concurrency: each call runs on its own task with a read-only connection from the pool; per-call deadline 8 s (Codex defaults: startup 10 s, tool 60 s). Progress notifications for calls over 2 s.
+- Concurrency: each call runs on its own task with a read-only connection from the pool; per-call deadline 8 s, and 25 s for `search`, because on a small PC a question can wait for the search model to finish a passage (31 December 2026) (Codex defaults: startup 10 s, tool 60 s). Progress notifications for calls over 2 s.
 - Until vectors are ready, search answers BM25-only and says so (`search_mode: "keyword_only"`).
 
 ### 5.2 Bridge `mutescroll-desktop-mcp.exe` (crate `msd-bridge`, ≈ 1.5 MB, signed)
