@@ -31,7 +31,7 @@ export default async function PrivacyPage() {
     <LegalDocument
       title="Privacy"
       lede="This explains what MuteScroll stores when you transcribe a video or an audio file, or open an account, where it goes, and how long it stays."
-      updated="16 December 2026"
+      updated="1 January 2027"
     >
       <section aria-labelledby="who">
         <h2 id="who">Who we are</h2>
@@ -108,8 +108,14 @@ export default async function PrivacyPage() {
                 <td>Kept with the account until the account is deleted.</td>
               </tr>
               <tr>
-                <td>Page views</td>
-                <td>Umami Cloud (EU, cookieless, no personal data) is used for anonymous pageview counts.</td>
+                <td>Page views, sign-ups, and purchases</td>
+                <td>
+                  Umami Cloud (EU, cookieless) counts them. It gets the page and its title, the campaign parameters above, the
+                  page the visit came from, and the browser&apos;s language and screen size. The rest of a page&apos;s address, such
+                  as a video link or a sign-in code, is removed before sending. It gets no name, email, or account number. Like
+                  any site your browser contacts, it also sees your IP address and browser type, and it works out your browser,
+                  system, device, and approximate place from them.
+                </td>
                 <td>Not stored on the account. The script does not set a cookie.</td>
               </tr>
               <tr>
@@ -202,7 +208,7 @@ export default async function PrivacyPage() {
             <a href={PADDLE_PRIVACY_URL}>Paddle&apos;s privacy notice</a>.
           </li>
           <li>
-            <strong>Umami Cloud</strong> (EU, cookieless, no personal data) is used for anonymous pageview counts. It does not set a cookie.
+            <strong>Umami Cloud</strong> (EU, cookieless) counts page views, sign-ups, and purchases, without names or emails. It does not set a cookie.
           </li>
         </ul>
         <p>
@@ -241,8 +247,8 @@ export default async function PrivacyPage() {
           </li>
         </ul>
         <p>
-          We do not use advertising trackers. Umami Cloud (EU, cookieless, no personal data) is used for anonymous pageview
-          counts. It does not set a cookie.
+          We do not use advertising trackers. Umami Cloud (EU, cookieless) counts page views, sign-ups, and purchases, without
+          names or emails. It does not set a cookie.
         </p>
       </section>
 

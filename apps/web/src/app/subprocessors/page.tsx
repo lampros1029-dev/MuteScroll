@@ -37,7 +37,7 @@ const ROWS: ReadonlyArray<{
   },
   {
     name: "Umami",
-    role: "Cookieless pageview analytics for the website.",
+    role: "Cookieless counts of page views, sign-ups, and purchases on the website.",
     where: "European Union",
     contract: "The public website loads the cookieless script from cloud.umami.is. No cookie is set.",
   },
@@ -47,6 +47,7 @@ export default function SubprocessorsPage() {
   return (
     <LegalDocument
       title="Subprocessors"
+      updated="1 January 2027"
       lede="These companies process data so MuteScroll can transcribe a video or an audio file. The contract column says how that arrangement was accepted."
     >
       <section aria-labelledby="list">
