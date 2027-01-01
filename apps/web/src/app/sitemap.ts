@@ -3,6 +3,7 @@ import type { MetadataRoute } from "next";
 import { SITE_URL } from "../lib/site";
 
 const LAST_MODIFIED = new Date("2026-12-16T00:00:00Z");
+const PRIVACY_MODIFIED = new Date("2027-01-01T00:00:00Z");
 
 export default function sitemap(): MetadataRoute.Sitemap {
   const pages: MetadataRoute.Sitemap = [
@@ -15,11 +16,11 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { url: `${SITE_URL}/signup`, lastModified: LAST_MODIFIED, changeFrequency: "monthly", priority: 0.5 },
     { url: `${SITE_URL}/login`, lastModified: LAST_MODIFIED, changeFrequency: "monthly", priority: 0.4 },
     { url: `${SITE_URL}/forgot-password`, lastModified: LAST_MODIFIED, changeFrequency: "yearly", priority: 0.3 },
-    { url: `${SITE_URL}/privacy`, lastModified: LAST_MODIFIED, changeFrequency: "yearly", priority: 0.3 },
+    { url: `${SITE_URL}/privacy`, lastModified: PRIVACY_MODIFIED, changeFrequency: "yearly", priority: 0.3 },
     { url: `${SITE_URL}/terms`, lastModified: LAST_MODIFIED, changeFrequency: "yearly", priority: 0.3 },
     { url: `${SITE_URL}/refunds`, lastModified: LAST_MODIFIED, changeFrequency: "yearly", priority: 0.3 },
     { url: `${SITE_URL}/legal`, lastModified: LAST_MODIFIED, changeFrequency: "yearly", priority: 0.2 },
-    { url: `${SITE_URL}/subprocessors`, lastModified: LAST_MODIFIED, changeFrequency: "yearly", priority: 0.2 },
+    { url: `${SITE_URL}/subprocessors`, lastModified: PRIVACY_MODIFIED, changeFrequency: "yearly", priority: 0.2 },
   ];
   return pages;
 }

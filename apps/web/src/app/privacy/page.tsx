@@ -112,7 +112,9 @@ export default async function PrivacyPage() {
                 <td>
                   Umami Cloud (EU, cookieless) counts them. It gets the page and its title, the campaign parameters above, the
                   page the visit came from, and the browser&apos;s language and screen size. The rest of a page&apos;s address, such
-                  as a video link or a sign-in code, is removed before sending. It gets no name, email, or account number.
+                  as a video link or a sign-in code, is removed before sending. It gets no name, email, or account number. Like
+                  any site your browser contacts, it also sees your IP address and browser type, and it works out your browser,
+                  system, device, and approximate place from them.
                 </td>
                 <td>Not stored on the account. The script does not set a cookie.</td>
               </tr>

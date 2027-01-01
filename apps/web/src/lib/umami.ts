@@ -17,7 +17,8 @@ const CAMPAIGN_TAGS = ["utm_source", "utm_medium", "utm_campaign", "utm_content"
 /**
  * Inline script that runs before Umami's own. Umami sends the whole address of a page, which here can hold
  * a visitor's video link, a job, a payment or the token of a reset, verification or invitation link.
- * `beforeSend` cuts the address and the referrer down to the page and its campaign tags.
+ * `beforeSend` cuts the address and the referrer down to the page and its campaign tags. A path that is not
+ * shaped like one of our pages (words, at most two deep) becomes /404, because a damaged link can hold a token.
  *
  * The website id is set here and not on the script tag: if this does not run, Umami has no id and sends
  * nothing, instead of sending whole addresses. https://docs.umami.is/docs/tracker-configuration
@@ -32,8 +33,9 @@ function clean(value,isReferrer){
     var whole=/^[a-z][a-z0-9+.-]*:/i.test(value),url=new URL(value,"https://mutescroll.xyz"),kept=new URLSearchParams();
     if(!/^(https?|android-app):$/.test(url.protocol))throw 0;
     if(!(isReferrer&&whole))tags.forEach(function(tag){var v=url.searchParams.get(tag);if(v)kept.set(tag,v)});
-    var query=kept.toString();
-    return (whole?url.protocol+"//"+url.host:"")+url.pathname+(query?"?"+query:"");
+    var ours=!isReferrer||!whole||/(^|\\.)mutescroll\\.xyz$/.test(url.hostname);
+    var path=!ours||/^(\\/[a-z-]+){0,2}\\/?$/.test(url.pathname)?url.pathname:"/404",query=kept.toString();
+    return (whole?url.protocol+"//"+url.host:"")+path+(query?"?"+query:"");
   }catch(e){return isReferrer?"":"/"}
 }
 window.umamiConfig={websiteId:${JSON.stringify(websiteId)},beforeSend:function(type,payload){

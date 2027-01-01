@@ -47,6 +47,7 @@ export default function SubprocessorsPage() {
   return (
     <LegalDocument
       title="Subprocessors"
+      updated="1 January 2027"
       lede="These companies process data so MuteScroll can transcribe a video or an audio file. The contract column says how that arrangement was accepted."
     >
       <section aria-labelledby="list">
