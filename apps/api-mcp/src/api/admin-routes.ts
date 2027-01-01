@@ -47,12 +47,16 @@ export function requireBearerToken(req: IncomingMessage, configured: string | un
  * GET /v1/admin/job-outcomes?days=N. 404 when ADMIN_STATS_TOKEN is unset.
  * Counts of finished jobs per UTC day, outcome (`succeeded` or the failure code) and client label,
  * for today and the N-1 days before it. N defaults to 14 and is held between 1 and 90.
+ * `failed_calls` counts every MCP call that got a failure as its answer, by reason. Some never became a
+ * job, and a job that failed is in both lists, so the two are not added up.
  */
 export async function jobOutcomeStats(req: IncomingMessage, res: ServerResponse, ctx: AppContext, query: URLSearchParams): Promise<void> {
   requireAdminToken(req, ctx);
   const days = outcomeDays(query.get("days"));
   const since = utcDay(ctx.now() - (days - 1) * DAY_MS);
   const outcomes = await ctx.stores.jobOutcomes.listSince(since);
+  await ctx.failedCalls.flush();
+  const failedCalls = await ctx.stores.jobOutcomes.listFailedCallsSince(since);
 
   const byDay = new Map<string, DayTotal>();
   for (const row of outcomes) {
@@ -66,7 +70,7 @@ export async function jobOutcomeStats(req: IncomingMessage, res: ServerResponse,
     });
   }
   const totals = [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day));
-  sendJson(res, 200, { days, since, outcomes, totals });
+  sendJson(res, 200, { days, since, outcomes, totals, failed_calls: failedCalls });
 }
 
 function outcomeDays(raw: string | null): number {

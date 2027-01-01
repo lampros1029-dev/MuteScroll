@@ -320,6 +320,23 @@ A link job that fails with `blocked_bot_check` is handed to the relay only when 
 - A claimed job with no result or failure within `RELAY_RESULT_TIMEOUT_SECONDS` (default 600) fails as `blocked_bot_check`. The relay state is in memory: if the API restarts mid-relay, the job is left to the active-job TTL and the stale-hold release.
 - `GET /v1/admin/job-outcomes` counts each relayed job once, by its final outcome. The handoff itself is not counted.
 
+## Operator counters: GET /v1/admin/job-outcomes?days=N
+
+Needs `Authorization: Bearer <ADMIN_STATS_TOKEN>`; `404` while that is unset. Counts per UTC day and client label (`chatgpt`, `claude`, `cursor`, `web`, `other`), for 1 to 90 days (default 14). No links, job ids, accounts or addresses.
+
+- `outcomes` and `totals`: jobs that finished, by `succeeded` or their failure code.
+- `failed_calls`: MCP calls that were answered with a failure, by `reason`, added up in memory and written every 5 seconds. A job that failed is in `outcomes` too, and asking for the same failed job again counts again, so the two lists are not added up. Reasons:
+  - an error code of the tools, for example `invalid_url`, `upload_required` (a file was given instead of a link, and an upload link was returned), `quota_exceeded`, `rate_limited`, `not_found` or a job's failure code.
+  - `arguments_<field>_<problem>`: refused by the input schema before the tool ran, for example `arguments_url_too_big` (a link over 2048 characters) or `arguments_url_invalid_type` (no link).
+  - `unknown_tool`, `rejected` (not a valid tool call), `internal_error`.
+  - `disconnected`: the host closed the connection before it had the whole answer.
+  - `unsupported_protocol_version`: the host speaks an MCP version this server does not know. Every call of that host fails.
+  - `http_<status>`: refused before any tool, for example `http_401` for an expired connection. A host that renews its token and repeats the call also leaves one.
+
+  The last three count every `POST /mcp`, also connecting and listing the tools, so they can be higher than the failed tool calls a host shows. `http_401` is labelled from the user agent alone.
+- Not counted: calls that a restart or crash of the API cut off, and calls that never reached it. Compare their time with the deploys.
+- After a rollback to a version without `failed_calls`, rows whose `outcome` starts with `call:` are failed calls and not jobs.
+
 ## Deviations from the first draft of this contract
 
 These were decided while implementing M3. Each is also called out in `README.md`.

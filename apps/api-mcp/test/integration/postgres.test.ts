@@ -311,6 +311,16 @@ describe.skipIf(!POSTGRES_AVAILABLE)("Postgres stores against a real database", 
         { day: "2026-10-15", outcome: "succeeded", client: "claude", count: 1 },
       ]);
       expect(await jobOutcomes.listSince("2026-10-01")).toHaveLength(3);
+
+      // Failed calls share the table and never mix with the jobs.
+      await Promise.all(Array.from({ length: 10 }, () => jobOutcomes.addFailedCalls({ day: "2026-10-15", reason: "blocked_bot_check", client: "chatgpt", count: 3 })));
+      await jobOutcomes.addFailedCalls({ day: "2026-10-14", reason: "invalid_url", client: "claude", count: 1 });
+      expect(await jobOutcomes.listSince("2026-10-01")).toHaveLength(3);
+      expect(await jobOutcomes.listFailedCallsSince("2026-10-01")).toEqual([
+        { day: "2026-10-14", reason: "invalid_url", client: "claude", count: 1 },
+        { day: "2026-10-15", reason: "blocked_bot_check", client: "chatgpt", count: 30 },
+      ]);
+      expect(await jobOutcomes.listFailedCallsSince("2026-10-15")).toHaveLength(1);
     } finally {
       await fixture.close();
     }
