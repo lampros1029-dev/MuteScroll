@@ -50,6 +50,7 @@ describe("GET /v1/admin/job-outcomes", () => {
         { day: "2026-12-08", outcome: "succeeded", client: "web", count: 1 },
       ],
       totals: [{ day: "2026-12-08", total: 3, succeeded: 1, failed: 2 }],
+      failed_calls: [],
     };
     expect(report.body).toEqual({ days: 14, since: "2026-11-25", ...expected });
     expect(report.text).not.toContain("203.0.113");
@@ -63,7 +64,7 @@ describe("GET /v1/admin/job-outcomes", () => {
     expect(later.body).toEqual({ days: 90, since: "2026-09-13", ...expected });
 
     const narrow = await api(server, "/v1/admin/job-outcomes?days=1", { headers: bearer(ADMIN_TOKEN) });
-    expect(narrow.body).toEqual({ days: 1, since: "2026-12-11", outcomes: [], totals: [] });
+    expect(narrow.body).toEqual({ days: 1, since: "2026-12-11", outcomes: [], totals: [], failed_calls: [] });
 
     const malformed = await api(server, "/v1/admin/job-outcomes?days=two", { headers: bearer(ADMIN_TOKEN) });
     expect(malformed.status).toBe(400);

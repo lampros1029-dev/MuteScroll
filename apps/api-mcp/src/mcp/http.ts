@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
 
 import type { Caller } from "../caller.js";
 import type { AppContext } from "../context.js";
@@ -9,9 +10,12 @@ import { ApiError } from "../api/errors.js";
 import { BodyError, readJsonBody } from "../http/body.js";
 import { headerString } from "../http/headers.js";
 import { sendJson } from "../http/respond.js";
-import { truncateUserAgent } from "../jobs/client.js";
+import { truncateUserAgent, UNKNOWN_JOB_CLIENT, type ClientLabel } from "../jobs/client.js";
+import { clientLabel } from "../jobs/job-outcomes.js";
 import type { JobClient } from "../jobs/types.js";
+import { logEvent } from "../log.js";
 import { clientIdentityFromBody, mcpSessionKey } from "./client-session.js";
+import { watchFailedCalls } from "./failed-calls.js";
 import { createMcpServer } from "./server.js";
 
 const JSON_RPC_PARSE_ERROR = -32700;
@@ -26,6 +30,29 @@ const JSON_RPC_UNAUTHORIZED = -32001;
  * The body is read here so the size limit applies before the SDK sees it.
  */
 export async function handleMcpRequest(req: IncomingMessage, res: ServerResponse, ctx: AppContext): Promise<void> {
+  let client: JobClient = { ...UNKNOWN_JOB_CLIENT, source: "mcp", userAgent: truncateUserAgent(headerString(req.headers["user-agent"])) };
+  let label: Promise<ClientLabel> | undefined;
+  let gaveUp = false;
+  let counted = false;
+  /** Fire and forget: the counter is a report, so it neither delays nor fails the answer. */
+  const countFailure = (reason: string): void => {
+    if (gaveUp) return;
+    counted = true;
+    label ??= clientLabel(ctx.stores.oauth, client);
+    label.then((name) => ctx.failedCalls.count(reason, name)).catch(() => logEvent("mcp.failed_call_not_counted", { reason }));
+  };
+  if (req.method === "POST") {
+    // Refused before any tool: a bad token, an unreadable body, or headers the transport does not accept.
+    res.once("finish", () => {
+      if (res.statusCode >= 400) countFailure(httpFailure(req, res.statusCode));
+    });
+    // The host left before the whole answer was sent. However the call ends after that, it is counted once.
+    res.once("close", () => {
+      if (!res.writableFinished && !counted) countFailure("disconnected");
+      gaveUp = true;
+    });
+  }
+
   let caller: Caller;
   let oauthScope: string | undefined;
   let oauthClientId: string | null = null;
@@ -34,6 +61,7 @@ export async function handleMcpRequest(req: IncomingMessage, res: ServerResponse
     caller = callerOf(requester);
     oauthScope = requester.kind === "account" ? requester.oauthScope : undefined;
     oauthClientId = requester.kind === "account" ? (requester.oauthClientId ?? null) : null;
+    client = { ...client, oauthClientId };
   } catch (error) {
     if (!(error instanceof ApiError)) throw error;
     sendJson(
@@ -64,8 +92,9 @@ export async function handleMcpRequest(req: IncomingMessage, res: ServerResponse
     }
   }
 
-  const client = await mcpJobClient(req, ctx, parsedBody, oauthClientId);
+  client = await mcpJobClient(req, ctx, parsedBody, oauthClientId);
   const server = createMcpServer(ctx, caller, client, oauthScope);
+  watchFailedCalls(server, countFailure);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   res.on("close", () => {
     void transport.close();
@@ -73,6 +102,13 @@ export async function handleMcpRequest(req: IncomingMessage, res: ServerResponse
   });
   await server.connect(transport);
   await transport.handleRequest(req, res, parsedBody);
+}
+
+/** A host on a protocol version this server does not know fails on every call, so it gets a reason of its own. */
+function httpFailure(req: IncomingMessage, status: number): string {
+  const version = headerString(req.headers["mcp-protocol-version"]);
+  if (status === 400 && version !== undefined && !SUPPORTED_PROTOCOL_VERSIONS.includes(version)) return "unsupported_protocol_version";
+  return `http_${status}`;
 }
 
 async function mcpJobClient(req: IncomingMessage, ctx: AppContext, body: unknown, oauthClientId: string | null): Promise<JobClient> {

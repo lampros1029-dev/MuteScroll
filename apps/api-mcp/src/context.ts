@@ -7,6 +7,7 @@ import { Billing } from "./billing/billing.js";
 import { createBillingProvider } from "./billing/create-provider.js";
 import type { BillingProvider } from "./billing/provider.js";
 import { recordJobOutcome } from "./jobs/job-outcomes.js";
+import { FailedCallCounter } from "./mcp/failed-call-counter.js";
 import { JobRunner } from "./jobs/job-runner.js";
 import type { JobStore } from "./jobs/job-store.js";
 import { TranscriptionService } from "./jobs/transcription-service.js";
@@ -48,6 +49,8 @@ export interface AppContext {
   readonly uploads: UploadTokenStore;
   /** The home relay for links the host refused this server (bot check, or HTTP 429). Inert when RELAY_TOKEN is unset. */
   readonly relay: RelayCoordinator;
+  /** MCP calls that were answered with a failure, by reason. */
+  readonly failedCalls: FailedCallCounter;
   readonly now: () => number;
   close(): Promise<void>;
 }
@@ -106,6 +109,7 @@ export function createContext(config: Config, overrides: ContextOverrides = {}):
     mediaMaxSeconds: config.mediaMaxSeconds,
     callerFor: (user) => accountCallerFor(stores, user),
   });
+  const failedCalls = new FailedCallCounter(stores.jobOutcomes, now);
   return {
     config,
     stores,
@@ -125,10 +129,12 @@ export function createContext(config: Config, overrides: ContextOverrides = {}):
     google: overrides.google ?? createGoogleAuthClient(config.google, fetch),
     uploads,
     relay,
+    failedCalls,
     now,
-    close: () => {
+    close: async () => {
       relay.close();
-      return stores.close();
+      await failedCalls.flush();
+      await stores.close();
     },
   };
 }
