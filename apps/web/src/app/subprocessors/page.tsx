@@ -37,7 +37,7 @@ const ROWS: ReadonlyArray<{
   },
   {
     name: "Umami",
-    role: "Cookieless pageview analytics for the website.",
+    role: "Cookieless counts of page views, sign-ups, and purchases on the website.",
     where: "European Union",
     contract: "The public website loads the cookieless script from cloud.umami.is. No cookie is set.",
   },
