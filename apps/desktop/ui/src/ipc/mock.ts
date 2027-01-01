@@ -1303,6 +1303,9 @@ function noModel(): boolean {
   return storage()?.getItem(NO_MODEL_KEY) === "1";
 }
 
+/** Browser tests set this to search by meaning, with the first reading this many ms late. */
+const QUICK_SEARCH_LATE_KEY = "ms_mock_quick_search_late_ms";
+
 /** Browser tests list assistant ids here whose entry points at a helper that is gone (lane L4 `needs_repair`). */
 const NEEDS_REPAIR_KEY = "ms_mock_needs_repair";
 
@@ -1536,10 +1539,15 @@ export async function mockInvoke<T>(command: CommandName | OptionalCommandName, 
     }
     case "search_query": {
       const results = search(args, 20).map(({ matched: _matched, ...hit }) => hit);
+      const late = Number(storage()?.getItem(QUICK_SEARCH_LATE_KEY) ?? 0);
+      if (late > 0 && arg<boolean>(args, "rerank") === false) {
+        await new Promise((resolve) => setTimeout(resolve, late));
+      }
       return {
         results,
         confidence: results.length === 0 ? "none" : results[0].score === 1 ? "high" : "medium",
-        search_mode: "keyword_only",
+        search_mode: late > 0 ? "hybrid" : "keyword_only",
+        rerank_mode: "none",
         note: results.length === 0 ? CORE_TEXT.noMatchNote : null,
         took_ms: 3,
       } as T;

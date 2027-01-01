@@ -147,6 +147,8 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
         }),
       );
     let refined = false;
+    /** The results on screen are this search's, not an earlier one's. */
+    let shown = false;
     /** The second reading was asked for, typing has stopped, and the first one went by words alone. */
     let asked = false;
     let settled = false;
@@ -164,7 +166,12 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
           if (mine === turn.current && (better.rerank_mode === "on" || !byWordsOnly(better))) {
             refined = true;
             answered();
-            setResponse((quick) => refineResults(quick, better, listInUse.current));
+            if (shown) {
+              setResponse((quick) => refineResults(quick, better, listInUse.current));
+            } else {
+              listInUse.current = false;
+              setResponse(better);
+            }
             setFailed(false);
           }
         },
@@ -191,6 +198,7 @@ export function Search({ onOpen, initialLibrary = null, initialQuery = "" }: Sea
           }
           if (mine === turn.current && !refined) {
             listInUse.current = false;
+            shown = true;
             setResponse(quick);
             setFailed(false);
           }

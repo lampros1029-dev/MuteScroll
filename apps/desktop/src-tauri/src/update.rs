@@ -345,9 +345,14 @@ impl UpdateState {
 
     /// "Reinstall previous version" ran on `version`: forget its download, or the older version
     /// would install it again when it closes, and leave it out of the checks that run alone.
+    /// After a second step back the newest version left stays the one held.
     pub fn hold_back(&mut self, version: &str) {
         self.pending_raw_json = None;
-        self.held_back = Some(version.to_string());
+        let newer = self
+            .held_back
+            .take()
+            .filter(|held| version_order(held, version).is_gt());
+        self.held_back = Some(newer.unwrap_or_else(|| version.to_string()));
     }
 
     /// Whether a check may download `offered`. `by_hand`: the person pressed "Check now".
@@ -741,7 +746,8 @@ async fn check_sources(app: &AppHandle, by_hand: bool) -> Result<&'static str, &
             Verdict::FallbackOnlyWhenBlocked => return Ok("up_to_date"),
         }
         if !state.takes(&update.version, by_hand, blocked) {
-            set_status(app, |s| s.version = Some(update.version.clone()));
+            // The version left behind: what the feed offers may be another, older one.
+            set_status(app, |s| s.version = state.held_back.clone());
             return Ok("held");
         }
         let auto = crate::manifest_state::effective_flags().auto_update;
@@ -1326,6 +1332,13 @@ mod tests {
             state.takes("0.3.0", false, true),
             "the version in use has a known problem"
         );
+        // A second step back, from 0.2.0: the newest version left stays away too.
+        let mut state = state;
+        state.hold_back("0.2.0");
+        assert!(!state.takes("0.3.0", false, false), "left first");
+        assert!(state.takes("0.3.1", false, false));
+        state.hold_back("0.10.0");
+        assert!(!state.takes("0.9.0", false, false), "versions, not text");
         // Without a step back every offer is taken, also with an update.json written before.
         std::fs::write(dir.join(STATE_FILE), r#"{"last_check_at":5}"#).unwrap();
         assert!(UpdateState::load(&dir).takes("0.3.0", false, false));

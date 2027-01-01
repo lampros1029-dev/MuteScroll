@@ -192,7 +192,14 @@ struct QueryCache {
     map: HashMap<String, Vec<f32>>,
     /// The last question the model did not get to in time.
     missed: Option<(String, Instant)>,
+    /// The last few questions read, for the searches that follow. An import that ends in between
+    /// clears the rest, and a slow PC would have to read the question again.
+    fresh: VecDeque<(String, Vec<f32>, Instant)>,
 }
+
+/// As many questions as may wait for the engine's lock at once, and for how long.
+const FRESH_KEPT: usize = 4;
+const FRESH_FOR: Duration = Duration::from_secs(60);
 
 /// One search asks for its question's vector up to three times (the reading without the lock, the
 /// reranker's candidates, the search itself). Within this time after a miss it goes by words
@@ -207,7 +214,27 @@ impl QueryCache {
     }
 
     fn get(&self, key: &str) -> Option<Vec<f32>> {
-        self.map.get(key).cloned()
+        self.map.get(key).cloned().or_else(|| {
+            self.fresh
+                .iter()
+                .find(|(fresh, _, at)| fresh == key && at.elapsed() < FRESH_FOR)
+                .map(|(_, vector, _)| vector.clone())
+        })
+    }
+
+    /// Forget everything but the questions whose search is still to come.
+    fn clear(&mut self) {
+        self.order.clear();
+        self.map.clear();
+        self.fresh.retain(|(_, _, at)| at.elapsed() < FRESH_FOR);
+    }
+
+    fn just_read(&mut self, key: String, vector: Vec<f32>) {
+        self.fresh.retain(|(fresh, _, _)| *fresh != key);
+        self.fresh.push_back((key, vector, Instant::now()));
+        if self.fresh.len() > FRESH_KEPT {
+            self.fresh.pop_front();
+        }
     }
 
     fn put(&mut self, key: String, value: Vec<f32>) {
@@ -483,6 +510,9 @@ impl QuestionJob {
             }
             return None;
         };
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.just_read(self.key.clone(), vector.clone());
+        }
         keep_question(
             &self.shared,
             &self.cache,
@@ -869,7 +899,7 @@ impl Engine {
     /// Forget cached query vectors (plan 3.7: on import, delete, re-embed and model change).
     pub(crate) fn invalidate_query_cache(&self) {
         if let Ok(mut cache) = self.query_cache.lock() {
-            *cache = QueryCache::default();
+            cache.clear();
         }
         self.shared.forget_query_vectors();
     }
@@ -2194,6 +2224,24 @@ mod tests {
         assert!(engine.question_job(&request, true).is_none(), "known now");
         let blank = SearchQuery::default();
         assert!(engine.question_job(&blank, true).is_none());
+    }
+
+    #[test]
+    fn an_import_between_reading_a_question_and_its_search_keeps_the_meaning() {
+        let (mut engine, busy) = busy_engine(Some(Duration::ZERO));
+        let request = SearchQuery {
+            query: "pricing for teams".into(),
+            ..Default::default()
+        };
+        engine.question_job(&request, true).expect("open").run();
+        // The importer had the lock when the question was read, and clears the cache.
+        engine
+            .import_bytes("c.txt", b"[00:01] The lantern is made of copper.\n")
+            .unwrap();
+        assert_eq!(engine.query_cache_len(), (0, 0));
+        let found = engine.search_with(&request).unwrap();
+        assert_eq!(found.search_mode, "partial_hybrid");
+        assert_eq!(busy.quick.load(Ordering::Relaxed), 0, "asked again");
     }
 
     #[test]

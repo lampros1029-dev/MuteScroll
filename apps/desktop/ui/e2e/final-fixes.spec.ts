@@ -47,6 +47,28 @@ test("nothing matched: the person sees a hint, never the note written for an ass
   await expect(page.getByText(/Tell the user/)).toHaveCount(0);
 });
 
+test("a second reading that answers first never leaves the earlier question's results", async ({ page }) => {
+  await open(page, { seed: { ms_mock_quick_search_late_ms: "1" } });
+  await nav(page, "Add transcripts");
+  await page
+    .getByRole("textbox", { name: "Paste a transcript" })
+    .fill("# Team call\n[00:05] Speaker 1: Hello everyone.\n[01:10] Speaker 2: Budget review comes next.");
+  await page.getByRole("button", { name: "Add pasted text" }).click();
+  await expect(page.getByText("2 passages · ready to search").first()).toBeVisible();
+  await nav(page, "Search");
+  const box = page.getByRole("searchbox", { name: "Search transcripts" });
+  await box.fill("hello");
+  await expect(page.getByText("Hello everyone.")).toBeVisible();
+  // The app said it has no reranker, and rests from asking for one for a minute.
+  await page.clock.install();
+  await page.clock.fastForward(61_000);
+  await page.evaluate(() => window.localStorage.setItem("ms_mock_quick_search_late_ms", "600000"));
+  await box.fill("budget");
+  await page.clock.runFor(2_000);
+  await expect(page.getByText("Budget review comes next.")).toBeVisible();
+  await expect(page.getByText("Hello everyone.")).toHaveCount(0);
+});
+
 test("no answer model: Ask says why, offers Search and the downloads, and a question gets Search instead", async ({ page }) => {
   await open(page, { seed: { ms_mock_no_model: "1" } });
   await loadSample(page);
